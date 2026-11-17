@@ -91,6 +91,12 @@ Lean's `IO.Process.Child.kill` for forced process-group termination. Server
 commands and project configuration are caller-owned. See the [Linux teardown
 contract](doc/MIGRATION.md#lean-and-verso-v4370-rc1).
 
+## Isabelle declarations
+
+The optional [Isabelle resolver](isabelle/README.md) reads a built
+Isabelle2025-2 session and exports source excerpts for exact constant and
+theorem names in Rosetta's `SourceExcerpt` format.
+
 ## Use Rosetta
 
 A Lean Lake configuration can pin the standalone repository:

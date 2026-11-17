@@ -176,6 +176,13 @@ An excerpt keeps the original supplied location. CR, LF and CRLF each count as
 one line ending. When building requests directly, supply one authored origin
 per LSP line, including the final empty line after a terminator.
 
+## Isabelle declaration exports
+
+Isabelle resolver exports now use version 2. Regenerate version 1 exports and
+decode each declaration's `excerpt` as `SourceExcerpt`. The declaration's
+`selectionRange` locates the authored name within the excerpt.
+See [Isabelle declarations](../isabelle/README.md) for the output format.
+
 ## Composing source slices
 
 Create one `SourceIndex.ofString text` for each version of an input. Pass that
