@@ -2,8 +2,9 @@
 
 VersoRosetta is the Verso authoring/rendering bridge for [Rosetta](../README.md).
 This is a separate Lake package so the core can remain dependency-free.
-Its direct dependencies are the sibling core package and Verso; its lockfile
-pins the Lean 4.35.0 Verso dependency stack. It does not depend on Blueprint.
+Its direct dependencies are the sibling core package and Verso. The lockfile
+pins the dependency stack for Lean and Verso v4.37.0-rc1. It does not depend on
+Blueprint.
 
 From this directory:
 
@@ -52,8 +53,9 @@ To pin the bridge from a Lean Lake configuration:
 require «verso-rosetta» from git "https://github.com/ejgallego/rosetta" @ "<commit>" / "verso"
 ```
 
-Use the same commit for the core and bridge. The bridge resolves the core from
-its parent directory within the Git checkout. For local development use
+Set your consumer's `lean-toolchain` to `leanprover/lean4:v4.37.0-rc1` and use
+the same commit for the core and bridge. The bridge resolves the core from its
+parent directory within the Git checkout. For local development use
 `require «verso-rosetta» from "/path/to/rosetta/verso"`.
 
 `import VersoRosetta` registers the experimental `lspCode` block and `lspRef`

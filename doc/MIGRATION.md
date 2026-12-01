@@ -6,6 +6,15 @@ Rosetta now has one source repository, `ejgallego/rosetta`, containing the root
 and bridge READMEs. Pin an exact standalone commit and remove the former
 vendored/path dependency; avoid mixing copies of the same package.
 
+## Lean and Verso v4.37.0-rc1
+
+When moving to this Rosetta revision, set your project's `lean-toolchain` to
+`leanprover/lean4:v4.37.0-rc1` and update your Rosetta dependency pins. If you
+pin both packages, use the same Rosetta commit for the core and bridge. If you
+also require Verso directly, update its pin to `v4.37.0-rc1` to match the
+bridge. Run `lake update`, then rebuild and run your tests. If your project
+needs an earlier Lean toolchain, keep a Rosetta revision built for it.
+
 ## Earlier VBP snapshots
 
 The implementation was exported from VBP `bc6c4f5af69ae8c174b93a73e68a781c0e68e073`.

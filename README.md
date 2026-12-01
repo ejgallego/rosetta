@@ -17,9 +17,8 @@ promised between revisions.
 
 The bridge references the core through `..`, so both packages share one source
 checkout. Core-only consumers do not fetch Verso. Neither package depends on
-Blueprint. Both packages default to Lean 4.35.0, matching the Verso bridge's
-dependency stack. The core also uses the module system for Lean 4.36 consumers;
-the bridge has not been migrated to a Lean 4.36 dependency stack.
+Blueprint. Both packages use Lean v4.37.0-rc1. The bridge pins the matching
+Verso release.
 
 ## Build and test
 
@@ -125,8 +124,8 @@ For Verso authoring and rendering, use the separate
 [VersoRosetta package](verso/README.md). It includes a runnable
 [analysis and offline replay example](verso/README.md#a-complete-runnable-workflow).
 
-See [migration notes](doc/MIGRATION.md) for consumers of the earlier VBP
-snapshot or the lean-mirror vendored patch, and [contributing](CONTRIBUTING.md)
-for checks and supported toolchains.
+For toolchain upgrades and earlier snapshots, see the
+[migration notes](doc/MIGRATION.md). For local and CI checks, see the
+[contribution guide](CONTRIBUTING.md).
 
 The package is licensed under [Apache 2.0](LICENSE).

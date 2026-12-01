@@ -12,14 +12,8 @@ permissions:
 jobs:
   core:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain: [v4.35.0, v4.36.0-rc2]
     steps:
       - uses: actions/checkout@v4
-      - name: Select core toolchain
-        run: echo 'leanprover/lean4:${{ matrix.toolchain }}' > lean-toolchain
       - uses: leanprover/lean-action@v1
         with:
           auto-config: false
@@ -29,7 +23,6 @@ jobs:
       - name: Build real prover acceptance targets
         run: nice -n 10 lake build RosettaProverProfiles rosetta-real-provers
       - name: Check real prover runner with mock tools
-        if: matrix.toolchain == 'v4.35.0'
         run: python3 tests/check_real_prover_harness.py
   verso:
     runs-on: ubuntu-latest

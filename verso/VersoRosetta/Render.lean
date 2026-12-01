@@ -8,7 +8,7 @@ import Verso.Doc.Html
 import Verso.Doc.TeX
 
 namespace VersoRosetta
-open Lean Verso Verso.Output Rosetta
+open Lean Verso Rosetta
 
 def css : String := "
 .hl.lsp { white-space: pre; font-family: monospace; }
@@ -55,16 +55,16 @@ private def tokenClass (kind : String) : String :=
 
 private def hoverContent (query : QuerySnapshot) : Html :=
   let content := match query.hover with
-    | .ok (some hover) => Html.tag "pre" #[("class", "lsp-hover-content")] (.text true hover.text)
+    | .ok (some hover) => Html.element "pre" #[("class", "lsp-hover-content")] (.text hover.text)
     | .ok none | .unsupported => .empty
-    | .failed message => Html.tag "p" #[] (.text true s!"Hover unavailable: {message}")
+    | .failed message => Html.element "p" #[] (.text s!"Hover unavailable: {message}")
   let definitions := match query.definitions with
-    | .ok targets => Html.tag "p" #[] <| .text true <|
+    | .ok targets => Html.element "p" #[] <| .text <|
         if targets.isEmpty then "Unresolved reference"
         else if targets.size == 1 then "Definition found"
         else s!"Multiple definition targets: {targets.size}"
-    | .unsupported => Html.tag "p" #[] (.text true "Definition lookup unsupported")
-    | .failed message => Html.tag "p" #[] (.text true s!"Definition lookup failed: {message}")
+    | .unsupported => Html.element "p" #[] (.text "Definition lookup unsupported")
+    | .failed message => Html.element "p" #[] (.text s!"Definition lookup failed: {message}")
   content ++ definitions
 
 /-- Render source from ranged overlays without encoding foreign identifiers as
@@ -103,22 +103,22 @@ def sourceHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSn
     if let some query := query? then
       let hoverId ← Code.addHover (g := g) (hoverContent query)
       attrs := attrs ++ #[("data-verso-hover", toString hoverId), ("tabindex", "0")]
-    let span := Html.tag "span" attrs (.text true text)
+    let span := Html.element "span" attrs (.text text)
     let localTarget? := query?.bind fun query => match query.definitions with
       | .ok targets => if targets.size == 1 && query.localTargets.size == 1 then query.localTargets[0]? else none
       | _ => none
     let span := match localTarget? >>= localLink with
-      | some href => Html.tag "a" #[("href", href)] span
+      | some href => Html.element "a" #[("href", href)] span
       | none => span
     out := out ++ span
   return out
 
 def diagnosticsHtml (snapshot : RequestSnapshot) : Html :=
   if snapshot.diagnostics.isEmpty then .empty else
-    Html.tag "ul" #[("class", "lsp-diagnostics")] <| .seq <| snapshot.diagnostics.map fun diagnostic =>
+    Html.element "ul" #[("class", "lsp-diagnostics")] <| .seq <| snapshot.diagnostics.map fun diagnostic =>
       let origin := (snapshot.request.authoredLocations diagnostic.range).toOption.bind (·[0]?)
       let whereText := origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
-      Html.tag "li" #[] (.text true (diagnostic.message ++ whereText))
+      Html.element "li" #[] (.text (diagnostic.message ++ whereText))
 
 def codeHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
@@ -130,15 +130,15 @@ def codeHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnap
       | .ok _ => ""
       | .unsupported => "Highlighting unsupported"
       | .failed message => s!"Highlighting failed: {message}"
-  return Html.tag "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
-    if status.isEmpty then .empty else Html.tag "p" #[("class", "lsp-status")] (.text true status),
-    Html.tag "pre" #[] <| Html.tag "code" #[("class", "hl lsp")] (← sourceHtml request snapshot? localLink),
+  return Html.element "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
+    if status.isEmpty then .empty else Html.element "p" #[("class", "lsp-status")] (.text status),
+    Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← sourceHtml request snapshot? localLink),
     snapshot?.map diagnosticsHtml |>.getD .empty]
 
 def referenceHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
     Code.HighlightHtmlM g Html := do
-  return Html.tag "code" (attrs ++ #[("class", "hl lsp lsp-reference")])
+  return Html.element "code" (attrs ++ #[("class", "hl lsp lsp-reference")])
     (← sourceHtml request snapshot? localLink)
 
 end VersoRosetta

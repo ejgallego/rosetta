@@ -57,12 +57,12 @@ block_extension Block.lspContexts (contexts : Array ContextObservation) where
     match fromJson? (α := Array ContextObservation) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok contexts =>
-      return Verso.Output.Html.tag "aside" #[("class", "lsp-contexts")] <| .seq <| contexts.map fun context =>
-        Verso.Output.Html.tag "details" #[] <| .seq #[
-          Verso.Output.Html.tag "summary" #[] (.text true s!"Analysis context: {context.key}"),
-          Verso.Output.Html.tag "p" #[] (.text true context.diagnosticCoverage),
-          Verso.Output.Html.tag "ul" #[] <| .seq <| context.generatedDiagnostics.map fun diagnostic =>
-            Verso.Output.Html.tag "li" #[] (.text true s!"Context diagnostic: {diagnostic.message}")]
+      return Lean.Html.element "aside" #[("class", "lsp-contexts")] <| .seq <| contexts.map fun context =>
+        Lean.Html.element "details" #[] <| .seq #[
+          Lean.Html.element "summary" #[] (.text s!"Analysis context: {context.key}"),
+          Lean.Html.element "p" #[] (.text context.diagnosticCoverage),
+          Lean.Html.element "ul" #[] <| .seq <| context.generatedDiagnostics.map fun diagnostic =>
+            Lean.Html.element "li" #[] (.text s!"Context diagnostic: {diagnostic.message}")]
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Array ContextObservation) data with
     | .error message => Verso.reportError message *> pure .empty
@@ -140,12 +140,12 @@ private def getAuthoredSourceIndex (source : String) : DocElabM SourceIndex := d
   modifyEnv fun env => authoredSourceIndex.setState env (some index)
   return index
 
-private def codeOrigins (contents : StrLit) : DocElabM (Array LineOrigin) := do
+private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String × Array LineOrigin) := do
   let some rawRange := contents.raw.getRange? | throwError "LSP code requires source positions"
   let fileMap ← getFileMap
   let uri := (System.Uri.pathToUri (← getFileName) : String)
   let raw := rawRange.start.extract fileMap.source rawRange.stop
-  let text := contents.getString
+  let text := contents.getVersoCodeBlock
   let rawIndex := SourceIndex.ofString raw
   let textIndex := SourceIndex.ofString text
   let fileIndex ← getAuthoredSourceIndex fileMap.source
@@ -165,15 +165,16 @@ private def codeOrigins (contents : StrLit) : DocElabM (Array LineOrigin) := do
     let offset := rawRange.start.byteIdx + rawStart + removedIndent.utf8ByteSize
     let some position := fileIndex.position? offset | throwError "invalid authored code offset"
     origins := origins.push { uri, line := position.line, character := position.character }
-  return origins
+  return (text, origins)
 
 /-- Experimental syntax: compilation records intent and never starts a server. -/
 @[code_block]
 def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do
+    let (text, origins) ← codeSource contents
     let request : Request := {
       key := requestKey config.context config.key, context := config.context
-      kind := .code, text := contents.getString, origins := ← codeOrigins contents }
+      kind := .code, text, origins }
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
 /-- Named references are compiled as inert requests in an explicitly named scope. -/
