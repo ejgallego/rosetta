@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
@@ -43,6 +44,11 @@ def worker(role, directory):
         sys.stdout.buffer.flush()
         if role == 'duplex':
             return int(sys.stdin.buffer.read() != CLIENT_FRAME)
+    elif role == 'server-eof':
+        os.close(sys.stdout.fileno())
+        await_file(directory / 'client-eof')
+        time.sleep(0.5)
+        return 17
     elif role in ('timeout', 'interrupt'):
         try:
             with runner._supervisor() as check_interrupted:
@@ -94,10 +100,16 @@ class HarnessChecks(unittest.TestCase):
 
     def test_server_eof_while_client_stays_open(self):
         with tempfile.TemporaryDirectory() as tmp:
-            peer = [sys.executable, '-c', 'raise SystemExit(17)']
-            with self.capture(Path(tmp), peer) as process:
+            directory = Path(tmp)
+            with self.capture(directory, worker_command('server-eof', directory)) as process:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(timeout=5), 'recorder stdout did not reach EOF')
+                    self.assertEqual(os.read(process.stdout.fileno(), 1), b'')
+                self.assertFalse(process.stdin.closed)
+                self.assertIsNone(process.poll())
+                (directory / 'client-eof').touch()
                 self.assertEqual(process.wait(timeout=5), 17)
-                self.assertEqual(process.stdout.read(), b'')
 
     def test_crossed_large_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

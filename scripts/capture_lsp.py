@@ -97,13 +97,8 @@ def main():
             try:
                 relay(child, log)
             finally:
-                # Propagate server EOF even if it closed stdout before exiting.
-                sys.stdout.buffer.close()
-                child.stdin.close()
-                try:
-                    child.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    child.kill()
+                # Close the stdout descriptor before Popen waits for the prover.
+                os.close(sys.stdout.fileno())
     return child.returncode
 
 
