@@ -33,6 +33,17 @@ function inc1 :: "nat \<Rightarrow> nat" where "inc1 n = Suc n"
   by pat_completeness auto
 termination by lexicographic_order
 
+definition "beta" :: "nat" where "beta \<equiv> 13"
+
+lemma "αfoo": "True"
+  by simp
+
+lemma "\<alpha>foo": "True"
+  by simp
+
+lemma "\195\169foo": "True"
+  by simp
+
 end
 '''.lstrip()
 OTHER = r'''
@@ -94,6 +105,8 @@ def main():
             [*resolver, theory, "constant", "Probe.same", theory, "theorem", "Probe.same_eq",
              theory, "constant", "Probe.length1", theory, "constant", "Probe.alias1",
              theory, "constant", "Probe.add1", theory, "constant", "Probe.inc1",
+             theory, "constant", "Probe.beta", theory, "theorem", "Probe.αfoo",
+             theory, "theorem", r"Probe.\<alpha>foo", theory, "theorem", "Probe.éfoo",
              "Rosetta_Fixture.Other", "constant", "Other.same",
              "Rosetta_Fixture.Other", "theorem", "Other.after_cr", "HOL.HOL", "theorem", "HOL.if_True"],
             cwd=REPO, capture_output=True, text=True, encoding="utf-8",
@@ -109,7 +122,8 @@ def main():
         entries = data["declarations"]
         assert [item["name"] for item in entries] == [
             "Probe.same", "Probe.same_eq", "Probe.length1", "Probe.alias1",
-            "Probe.add1", "Probe.inc1", "Other.same", "Other.after_cr", "HOL.if_True",
+            "Probe.add1", "Probe.inc1", "Probe.beta", "Probe.αfoo", r"Probe.\<alpha>foo",
+            "Probe.éfoo", "Other.same", "Other.after_cr", "HOL.if_True",
         ]
         assert entries[0]["sourceSha1"] == hashlib.sha1(probe_bytes).hexdigest()
         snippets = ["".join(piece["text"] for piece in d["excerpt"]["pieces"]) for d in entries]
@@ -122,6 +136,10 @@ def main():
             'primrec add1 :: "nat \\<Rightarrow> nat" where\r\n'
             '  "add1 0 = 1"\r\n| "add1 (Suc n) = Suc (add1 n)"',
             'function inc1 :: "nat \\<Rightarrow> nat" where "inc1 n = Suc n"',
+            'definition "beta" :: "nat" where "beta \\<equiv> 13"',
+            'lemma "αfoo": "True"',
+            'lemma "\\<alpha>foo": "True"',
+            'lemma "\\195\\169foo": "True"',
             'definition same :: "nat" where "same \\<equiv> 12"',
             'lemma after_cr: "same = 12"',
             'lemma if_True [code]: "(if True then x else y) = x"',
@@ -130,8 +148,18 @@ def main():
             "start": {"line": 7, "character": 24},
             "end": {"line": 7, "character": 31},
         }
+        for entry, command in zip(entries[6:9], snippets[6:9], strict=True):
+            line = PROBE.splitlines().index(command)
+            prefix, binding, _ = command.split('"', 2)
+            start = len(prefix) + 1
+            assert entry["selectionRange"] == {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": start + len(binding)},
+            }
+        expected_selections = json.dumps({"Probe.éfoo": r"195\169foo"})
         subprocess.run(
-            ["lake", "env", "lean", "--run", "tests/isabelle/Check.lean", str(result_path)],
+            ["lake", "env", "lean", "--run", "tests/isabelle/Check.lean", str(result_path),
+             expected_selections],
             cwd=REPO, check=True,
         )
 

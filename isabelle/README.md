@@ -44,7 +44,9 @@ The excerpt contains `location`, `languageId`, and `pieces`. Its location's URI
 names the local theory file and its range covers the outer syntax command.
 The declaration's sibling `selectionRange` covers the authored name within
 that command in the same file. Both ranges use zero-based UTF-16 positions,
-with LF, CRLF, and bare CR each counting as one line ending.
+with LF, CRLF, and bare CR each counting as one line ending. A quoted binding's
+selection uses Isabelle's reported range inside the quotes, including any
+positions within byte escapes.
 Concatenate `excerpt.pieces[*].text` for the original source, including Isabelle
 symbol escapes and line endings. Token styles come from Isabelle's outer lexer.
 A theorem excerpt ends before its proof commands. If one command declares
@@ -71,7 +73,7 @@ lake build
 python3 tests/isabelle/check.py /path/to/Isabelle2025-2/bin/isabelle
 ~~~
 
-The test builds a small temporary Isabelle session and checks exact excerpts,
-UTF-16 positions in Unicode source with LF, CRLF, and bare CR, and decoding
-through Rosetta. It also checks rejection of missing or generated names,
+The test builds a small temporary Isabelle session and checks quoted bindings,
+exact excerpts, and UTF-16 positions in Unicode source with LF, CRLF, and bare CR
+by decoding the results through Rosetta. It also checks rejection of missing or generated names,
 stale source files, and a parent-theory lookup through a failed child session.

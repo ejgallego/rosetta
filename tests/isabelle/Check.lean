@@ -9,7 +9,10 @@ import Rosetta
 open Lean Rosetta
 
 def main (args : List String) : IO Unit := do
-  let [file] := args | throw (IO.userError "usage: Check.lean EXPORT.json")
+  let (file, expectedSelections) ← match args with
+    | [file] => pure (file, Json.mkObj [])
+    | [file, selections] => pure (file, ← IO.ofExcept (Json.parse selections))
+    | _ => throw (IO.userError "usage: Check.lean EXPORT.json [EXPECTED_SELECTIONS_JSON]")
   let value ← IO.ofExcept (Json.parse (← IO.FS.readFile file))
   let declarations ← IO.ofExcept (value.getObjValAs? (Array Json) "declarations")
   for declaration in declarations do
@@ -28,8 +31,11 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError s!"Name selection falls outside the excerpt for {name}")
     let command := String.Pos.Raw.extract source ⟨start⟩ ⟨stop⟩
     let selection := String.Pos.Raw.extract source ⟨nameStart⟩ ⟨nameStop⟩
+    -- Isabelle's range can select the raw spelling of a name with byte escapes.
+    let expected ← IO.ofExcept (fromJson? (α := Option String) (expectedSelections.getObjValD name))
+    let matchesName := expected.elim
+      (name == selection || name.endsWith ("." ++ selection)) (· == selection)
     unless excerpt.languageId == "isabelle" &&
-        command == String.join (excerpt.pieces.toList.map (·.text)) &&
-        (name == selection || name.endsWith ("." ++ selection)) do
+        command == String.join (excerpt.pieces.toList.map (·.text)) && matchesName do
       throw (IO.userError s!"Source excerpt or selection differs from the theory file for {name}")
   IO.println s!"Rosetta decoded {declarations.size} Isabelle declarations and verified their source ranges"

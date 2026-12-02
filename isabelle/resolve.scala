@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 */
 
 import isabelle.*
+import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 
 object RosettaIsabelle {
   private val release = "Isabelle2025-2"
@@ -90,6 +91,17 @@ object RosettaIsabelle {
     JSON.Object("text" -> token.source, "tokenType" -> tokenType, "modifiers" -> Nil)
   }
 
+  private def bindingName(token: Token): String = {
+    if (!token.is_string) token.content
+    else {
+      // Isabelle/ML interprets numeric escapes as bytes. Present UTF-8 source to
+      // the lexer as one character per byte, then decode the result as UTF-8.
+      val byteSource = new String(token.source.getBytes(UTF_8), ISO_8859_1)
+      val content = token.copy(source = byteSource).content
+      new String(content.getBytes(ISO_8859_1), UTF_8)
+    }
+  }
+
   private def readEntities(
     reference: Reference, theory: Export.Theory_Context
   ): Map[String, List[Export_Theory.Entity0]] = {
@@ -123,9 +135,12 @@ object RosettaIsabelle {
     // Generated facts can inherit the position of a different authored binding.
     val starts = span.content.iterator.scanLeft(range.start)(_ + _.source.length)
     val binding = starts.zip(span.content.iterator).collectFirst {
-      case (start, token)
-        if token.is_name && start == selection.start && start + token.source.length == selection.stop =>
-        Symbol.encode(token.content)
+      case (start, token) if token.is_name && {
+        val stop = start + token.source.length
+        val wholeToken = start == selection.start && selection.stop == stop
+        // Isabelle can report the content range inside a quoted binding.
+        wholeToken || (token.is_string && start < selection.start && selection.stop < stop)
+      } => bindingName(token)
     }
     if (!binding.exists(name => entity.name == name || entity.name.endsWith("." + name))) {
       error(s"No matching authored name for ${reference.description}")
