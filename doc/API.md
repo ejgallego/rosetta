@@ -324,9 +324,11 @@ shared hover table; successful analysis adds no per-block status paragraph.
 Session close is bounded. The writer owns stdin exclusively and dropping it
 signals EOF. `CloseReport.workers` records reader, writer, stderr and watchdog
 completion sampled after cleanup; `workersStopped` is computed from those fields.
-On Linux, close inspects the owned process group with procfs before reaping its
-leader. Forced close and a stalled in-flight write both send `SIGKILL` to the
-group, including descendants with redirected stdio. Close keeps the group ID
-reserved until any signal sender has stopped. Failed inspection or termination
-produces an incomplete report, as do escaped descendants that keep pipes open.
-See [migration notes](MIGRATION.md).
+On Linux, close observes the leader's exit and checks procfs for live members
+of its process group, including descendants with redirected stdio. If the
+group is empty, close sends no signal. Forced termination uses `SIGKILL` on
+the group and checks for surviving members. Inspection and termination errors
+appear in `CloseReport.errors`. A descendant that leaves the group can keep a
+pipe open, in which case the report shows incomplete worker cleanup.
+Group termination after leader exit is best-effort because Linux can reuse
+the numeric group ID. See the [Lean 4.37 migration notes](MIGRATION.md#lean-and-verso-v4370-rc1).

@@ -30,10 +30,14 @@ class Page(HTMLParser):
         if tag == "section" and "lsp-panel" in attrs.get("class", "").split():
             self.panels.append(attrs.get("id"))
         if tag == "a":
-            self.links.append(attrs.get("href", ""))
-            self.link_stack.append(attrs.get("href", ""))
+            href = attrs.get("href")
+            if "href" in attrs:
+                # HTMLParser represents a bare href attribute as None.
+                href = href or ""
+                self.links.append(href)
+            self.link_stack.append(href)
             if self.in_reference:
-                self.references[-1].append(attrs.get("href", ""))
+                self.references[-1].append(href)
         if "data-verso-hover" in attrs:
             self.hovers.append(attrs["data-verso-hover"])
         if tag == "code" and "lsp" in attrs.get("class", "").split():
@@ -112,7 +116,9 @@ def check(output):
         assert len(references) == 2, references
         for links in references:
             assert len(links) == 1, f"reference must have exactly one definition link: {links}"
-            assert local_target(urlsplit(links[0])) == expected_target, (links, expected_target)
+            href = links[0]
+            assert href, f"reference must have a nonempty definition href: {links}"
+            assert local_target(urlsplit(href)) == expected_target, (links, expected_target)
     unicode = Page(output / "unicode/html-single/index.html")
     assert unicode.code == ["😀sample <>&\n  βeta\n"], unicode.code
     assert [text for classes, text in unicode.spans if "lsp-function" in classes] == ["sample"], unicode.spans
