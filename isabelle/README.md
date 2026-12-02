@@ -20,7 +20,8 @@ session-qualified theory name, entity kind, and exact exported name. The entity
 kind is `constant` or `theorem`. The theory name and the entity name come from
 different Isabelle namespaces. For a custom session, build it first and pass
 the same session directories with `-d DIR` before the session name. The resolver
-can also read theories from the session's parent heap chain.
+can also read theories from the session's parent heap chain. The requested
+session and the theory's owning session must both have successful build records.
 
 To retrieve the statement cited by the Holistcic blueprint, use the HOL
 session from Holistcic's pinned Isabelle installation:
@@ -42,7 +43,8 @@ Regenerate any version 1 exports.
 The excerpt contains `location`, `languageId`, and `pieces`. Its location's URI
 names the local theory file and its range covers the outer syntax command.
 The declaration's sibling `selectionRange` covers the authored name within
-that command in the same file. Both ranges use zero-based UTF-16 positions.
+that command in the same file. Both ranges use zero-based UTF-16 positions,
+with LF, CRLF, and bare CR each counting as one line ending.
 Concatenate `excerpt.pieces[*].text` for the original source, including Isabelle
 symbol escapes and line endings. Token styles come from Isabelle's outer lexer.
 A theorem excerpt ends before its proof commands. If one command declares
@@ -70,5 +72,6 @@ python3 tests/isabelle/check.py /path/to/Isabelle2025-2/bin/isabelle
 ~~~
 
 The test builds a small temporary Isabelle session and checks exact excerpts,
-Unicode and CRLF positions, missing and generated names, stale source rejection,
-and decoding through Rosetta.
+UTF-16 positions in Unicode source with LF, CRLF, and bare CR, and decoding
+through Rosetta. It also checks rejection of missing or generated names,
+stale source files, and a parent-theory lookup through a failed child session.

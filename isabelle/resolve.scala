@@ -38,12 +38,23 @@ object RosettaIsabelle {
 
     def lspRange(range: Text.Range): JSON.Object.T = {
       def position(offset: Int): JSON.Object.T = {
-        // Measure the raw prefix before Isabelle normalizes its line endings.
-        val pos = Line.Position.zero.advance(text.substring(0, offset))
+        // Rosetta counts CR, LF and CRLF as line endings.
+        val prefix = Line.normalize(text.substring(0, offset)).replace('\r', '\n')
+        val pos = Line.Position.zero.advance(prefix)
         JSON.Object("line" -> pos.line, "character" -> pos.column)
       }
       JSON.Object("start" -> position(range.start), "end" -> position(range.stop))
     }
+  }
+
+  private def requireSuccessfulBuild(
+    context: Export.Session_Context, session: String
+  ): SQL.Database = {
+    val db = context.session_db(session).getOrElse(error(s"Missing build database for $session"))
+    if (!context.database_context.store.read_build(db, session).exists(_.ok)) {
+      error(s"No successful build for $session")
+    }
+    db
   }
 
   private def readSource(
@@ -51,9 +62,8 @@ object RosettaIsabelle {
   ): Source = {
     val files = theory(Export.FILES)
     val owner = files.session_name
-    val db = context.session_db(owner).getOrElse(error(s"Missing build database for $owner"))
+    val db = requireSuccessfulBuild(context, owner)
     val store = context.database_context.store
-    if (!store.read_build(db, owner).exists(_.ok)) error(s"No successful build for $owner")
 
     val file = theory.files0().headOption.map(_._2)
       .getOrElse(error(s"No theory source file for ${theory.theory}"))
@@ -156,6 +166,7 @@ Usage: isabelle scala isabelle/resolve.scala [-d DIR] SESSION THEORY KIND NAME [
     val options = Options.init()
     val background = Sessions.background(options, session, dirs = dirs.result())
     val output = using(Export.open_session_context(Store(options), background)) { context =>
+      requireSuccessfulBuild(context, session)
       val sources = scala.collection.mutable.Map.empty[String, Source]
       val entities = scala.collection.mutable.Map.empty[(String, String),
         Map[String, List[Export_Theory.Entity0]]]

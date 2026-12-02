@@ -40,6 +40,10 @@ theory Other imports Main begin
 
 definition same :: "nat" where "same \<equiv> 12"
 
+(* A bare carriage return follows.\rThe comment continues here. *)
+lemma after_cr: "same = 12"
+  by (simp add: same_def)
+
 end
 '''.lstrip()
 
@@ -55,11 +59,23 @@ def main():
         probe = project / "Probe.thy"
         probe_bytes = PROBE.replace("\n", "\r\n").encode()
         probe.write_bytes(probe_bytes)
-        (project / "Other.thy").write_text(OTHER, encoding="utf-8")
+        (project / "Other.thy").write_bytes(OTHER.replace(r"\r", "\r").encode())
+        failed = project / "failed"
+        failed.mkdir()
+        (failed / "Broken.thy").write_text(
+            'theory Broken imports Main begin\n'
+            r'ML \<open>error "Intentional failed child session"\<close>' '\n'
+            'end\n',
+            encoding="utf-8",
+        )
         (project / "ROOT").write_text(
             "session Rosetta_Fixture = HOL +\n"
             "  options [document = false, export_theory = true]\n"
-            "  theories Probe Other\n",
+            "  theories Probe Other\n"
+            "\n"
+            "session Rosetta_Failed in failed = HOL +\n"
+            "  options [document = false]\n"
+            "  theories Broken\n",
             encoding="utf-8",
         )
         home = root / "user"
@@ -69,20 +85,17 @@ def main():
             f"ISABELLE_HEAPS={home / 'heaps'}",
             f"ISABELLE_BROWSER_INFO={home / 'browser_info'}", str(isabelle),
         ]
-        subprocess.run(
-            [*isolated, "build", "-j", "1", "-o", "threads=2",
-             "-d", str(project), "Rosetta_Fixture"],
-            cwd=REPO, check=True,
-        )
-        resolver = [
-            *isolated, "scala", "isabelle/resolve.scala", "-d", str(project), "Rosetta_Fixture",
-        ]
+        build = [*isolated, "build", "-j", "1", "-o", "threads=2", "-d", str(project)]
+        subprocess.run([*build, "Rosetta_Fixture"], cwd=REPO, check=True)
+        resolve = [*isolated, "scala", "isabelle/resolve.scala", "-d", str(project)]
+        resolver = [*resolve, "Rosetta_Fixture"]
         theory = "Rosetta_Fixture.Probe"
         result = subprocess.run(
             [*resolver, theory, "constant", "Probe.same", theory, "theorem", "Probe.same_eq",
              theory, "constant", "Probe.length1", theory, "constant", "Probe.alias1",
              theory, "constant", "Probe.add1", theory, "constant", "Probe.inc1",
-             "Rosetta_Fixture.Other", "constant", "Other.same", "HOL.HOL", "theorem", "HOL.if_True"],
+             "Rosetta_Fixture.Other", "constant", "Other.same",
+             "Rosetta_Fixture.Other", "theorem", "Other.after_cr", "HOL.HOL", "theorem", "HOL.if_True"],
             cwd=REPO, capture_output=True, text=True, encoding="utf-8",
         )
         if result.returncode != 0:
@@ -96,7 +109,7 @@ def main():
         entries = data["declarations"]
         assert [item["name"] for item in entries] == [
             "Probe.same", "Probe.same_eq", "Probe.length1", "Probe.alias1",
-            "Probe.add1", "Probe.inc1", "Other.same", "HOL.if_True",
+            "Probe.add1", "Probe.inc1", "Other.same", "Other.after_cr", "HOL.if_True",
         ]
         assert entries[0]["sourceSha1"] == hashlib.sha1(probe_bytes).hexdigest()
         snippets = ["".join(piece["text"] for piece in d["excerpt"]["pieces"]) for d in entries]
@@ -110,6 +123,7 @@ def main():
             '  "add1 0 = 1"\r\n| "add1 (Suc n) = Suc (add1 n)"',
             'function inc1 :: "nat \\<Rightarrow> nat" where "inc1 n = Suc n"',
             'definition same :: "nat" where "same \\<equiv> 12"',
+            'lemma after_cr: "same = 12"',
             'lemma if_True [code]: "(if True then x else y) = x"',
         ]
         assert entries[1]["selectionRange"] == {
@@ -131,7 +145,20 @@ def main():
         reject("theorem", "Probe.same_def", "No supported source command")
         probe.write_bytes(probe_bytes.replace(b"where", b"where ", 1))
         reject("constant", "Probe.same", "Source differs from the build database")
-        print("Isabelle definitions, statement ranges, exact names, and stale source checks passed")
+        failed_build = subprocess.run(
+            [*build, "Rosetta_Failed"], cwd=REPO, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+        )
+        assert failed_build.returncode != 0 and "Intentional failed child session" in failed_build.stdout, (
+            failed_build.stdout
+        )
+        failed_lookup = subprocess.run(
+            [*resolve, "Rosetta_Failed", "HOL.HOL", "theorem", "HOL.if_True"],
+            cwd=REPO, capture_output=True, text=True, encoding="utf-8",
+        )
+        assert failed_lookup.returncode != 0 and not failed_lookup.stdout, failed_lookup
+        assert "No successful build for Rosetta_Failed" in failed_lookup.stderr, failed_lookup
+        print("Isabelle definitions, statement ranges, exact names, stale source and build checks passed")
 
 
 if __name__ == "__main__":
