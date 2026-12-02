@@ -9,6 +9,7 @@ public import Rosetta.Framing
 public import Rosetta.Protocol
 public import Std.Sync.Mutex
 public import Std.Sync.CancellationToken
+import Std.Data.HashSet
 import Rosetta.FileUri
 
 public section
@@ -198,48 +199,61 @@ private def isLiveGroupMember (group : Nat) (stat : ByteArray) : IO Bool := do
   let some i := lastParen | throw <| IO.userError "invalid proc process status"
   let some fields := String.fromUTF8? (stat.extract (i + 1) stat.size)
     | throw <| IO.userError "invalid proc process fields"
-  let fields := (fields.splitOn " ").filter (· != "")
-  let (some status, some pgid, some session, some threads) :=
-    (fields[0]?, fields[2]?.bind String.toNat?, fields[3]?.bind String.toNat?,
-      fields[17]?.bind String.toNat?)
+  let fields := (fields.split ' ').filter (!·.isEmpty)
+  let header := (fields.take 4).toArray
+  let (some status, some pgid, some session) :=
+    (header[0]?, header[2]?.bind String.Slice.toNat?, header[3]?.bind String.Slice.toNat?)
     | throw <| IO.userError "invalid proc process group status"
-  -- A zombie main thread can still have live siblings.
-  let exited := (status == "Z" || status == "X") && threads ≤ 1
   -- setsid makes both identifiers equal to the original leader PID. A group
   -- formed by setpgid in another session can reuse the PGID alone.
-  return pgid == group && session == group && !exited
+  unless pgid == group && session == group do return false
+  unless status == "Z".toSlice || status == "X".toSlice do return true
+  -- A zombie main thread can still have live siblings.
+  let some threads := (fields.atIdxSlow? 17).bind String.Slice.toNat?
+    | throw <| IO.userError "invalid proc process thread count"
+  return threads > 1
 
-/-- A vanished entry could have forked after the directory read. A scan that
-finds no live member under such churn is inconclusive. -/
-private def scanGroup (group : Nat) (deadline : Nat) : IO (Option Bool) := do
-  let mut vanished := false
-  for entry in ← System.FilePath.readDir "/proc" do
-    if (← IO.monoMsNow) ≥ deadline then
-      throw <| IO.userError "process-group inspection timed out"
-    let some _ := entry.fileName.toNat? | continue
-    let stat? ← try
-      pure <| some (← IO.FS.readBinFile (entry.path / "stat"))
-    catch error =>
-      match error with
-      -- A proc entry can vanish before open (ENOENT) or between open and read (ESRCH).
-      | .noFileOrDirectory .. | .noSuchThing _ 3 _ => pure none
-      | _ => throw error
-    let some stat := stat? | do
-      vanished := true
-      continue
-    if ← isLiveGroupMember group stat then return some true
-  return if vanished then none else some false
+private def readProcStat? (path : System.FilePath) : IO (Option ByteArray) := do
+  try
+    let handle ← IO.FS.Handle.mk path .read
+    -- Procfs emits a short stat record and reports a file size of zero.
+    let stat ← handle.read 4096
+    return if stat.isEmpty then none else some stat
+  catch error =>
+    match error with
+    -- A proc entry can vanish before open (ENOENT) or between open and read (ESRCH).
+    | .noFileOrDirectory .. | .noSuchThing _ 3 _ => return none
+    | _ => throw error
 
+/-- A member can fork after a directory read and then exit or leave the session
+before its stat is inspected. On a negative scan, check for newly visible PIDs
+without reopening entries already inspected in this observation. -/
 private def hasLiveGroupMember (group : UInt32) (deadline : Nat) : IO Bool := do
-  repeat
+  let group := group.toNat
+  let mut inspected : Std.HashSet String := {}
+  let checkDeadline : IO Unit := do
     if (← IO.monoMsNow) ≥ deadline then
       throw <| IO.userError "process-group inspection timed out"
-    if let some live ← scanGroup group.toNat deadline then return live
-    IO.sleep 2
+  repeat
+    checkDeadline
+    let mut foundNewPid := false
+    for entry in ← System.FilePath.readDir "/proc" do
+      if inspected.contains entry.fileName || entry.fileName.toNat?.isNone then continue
+      checkDeadline
+      inspected := inspected.insert entry.fileName
+      foundNewPid := true
+      if let some stat ← readProcStat? (entry.path / "stat") then
+        if ← isLiveGroupMember group stat then return true
+    unless foundNewPid do
+      checkDeadline
+      return false
   return false
 
+private def groupScanTimeoutMs : Nat := 500
+private def groupStopTimeoutMs : Nat := 500
+
 private def groupHasStopped (group : UInt32) : IO Bool := do
-  let deadline := (← IO.monoMsNow) + 500
+  let deadline := (← IO.monoMsNow) + groupStopTimeoutMs
   repeat
     unless ← hasLiveGroupMember group deadline do return true
     if (← IO.monoMsNow) ≥ deadline then return false
@@ -282,7 +296,7 @@ private def watchWrites {cfg : IO.Process.StdioConfig} (child : IO.Process.Child
     if expired then
       return ← forceTerminate child do
         if System.Platform.isLinux then
-          hasLiveGroupMember child.pid ((← IO.monoMsNow) + 100)
+          hasLiveGroupMember child.pid ((← IO.monoMsNow) + groupScanTimeoutMs)
         else
           pure (← child.tryWait).isNone
     if stopped then return (false, #[])
@@ -702,20 +716,23 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
   discard <| (client.requestCore "shutdown" none 500 none none true).toBaseIO
   discard <| (client.notifyCore "exit" none true).toBaseIO
   client.state.atomically do modify fun s => { s with stopWriter := true }
-  let (forced, errors) ← if ← waitFor 800 (IO.hasFinished client.watchdog) then do
+  let watchdogWaitMs := groupScanTimeoutMs + groupStopTimeoutMs + 200
+  let watchdogJoined ← waitFor watchdogWaitMs (IO.hasFinished client.watchdog)
+  let (forced, errors) ← if watchdogJoined then do
     let (forced, watchdogErrors) ← IO.wait client.watchdog
     if forced then pure (true, watchdogErrors)
     else
       let (forced, errors) ← forceTerminate client.child do
-        unless ← waitForChildExit client.child 500 do return true
-        -- A descendant can redirect every stdio handle, or escape the group
-        -- and keep all of them open. Stream state cannot justify a signal.
+        let leaderExited ← waitForChildExit client.child 500
+        -- On Linux, require a live member even after a timeout because the
+        -- runtime's exit callback may be delayed. An escaped descendant can
+        -- keep pipes open after the entire group has exited.
         if System.Platform.isLinux then
-          hasLiveGroupMember client.child.pid ((← IO.monoMsNow) + 100)
+          hasLiveGroupMember client.child.pid ((← IO.monoMsNow) + groupScanTimeoutMs)
         else
-          pure false
+          pure !leaderExited
       pure (forced, watchdogErrors ++ errors)
-  else pure (false, #["termination watchdog did not stop"])
+  else pure (false, #["termination watchdog exceeded its join deadline"])
   let mut errors := errors
   let reaped ← match ← (waitForChildExit client.child 500).toBaseIO with
     | .ok reaped => pure reaped
@@ -723,7 +740,11 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
       errors := errors.push s!"could not confirm child exit: {error}"
       pure false
   discard <| waitFor 500 client.pipesStopped
-  return { reaped, workers := ← client.workerStatus, forced, errors }
+  let workers ← client.workerStatus
+  if !watchdogJoined && workers.watchdog then
+    let (forced, watchdogErrors) ← IO.wait client.watchdog
+    return { reaped, workers, forced, errors := errors ++ watchdogErrors }
+  return { reaped, workers, forced, errors }
 
 /-- One caller owns cleanup; concurrent and repeated callers share its report.
 Closing rejects new work and invalidates all document handles immediately. -/
