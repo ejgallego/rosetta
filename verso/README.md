@@ -47,6 +47,50 @@ or editing the example source can require a new analysis. The optional
 `AnalysisOptions` controls query budgets, request deadlines and cancellation.
 `analyzeWithClient` reuses a caller-owned initialized server for one profile.
 
+## Real Rust and Rocq acceptance
+
+[RealProverWorkflow.lean](examples/RealProverWorkflow.lean) uses the optional
+`RosettaProverProfiles` library for rust-analyzer and coq-lsp. A code block and
+an explicit reference for each prover occur on two pages. Acceptance requires
+hover and definition results for the references, Rust semantic tokens, and no
+error diagnostics. It checks Rust process quiescence and the admitted version
+for native pull diagnostics, plus Rocq final diagnostics and completion
+`Yes` for the admitted version. The pinned coq-lsp reports semantic tokens
+as unsupported, and the Rocq source still renders.
+
+From the repository root on Linux, provide the tools from the
+[acceptance pins](../tests/real_provers/pins.json) and a fresh output directory.
+
+```sh
+python3 verso/tests/check_real_workflow.py \
+  --rust-analyzer "$(rustup which rust-analyzer)" \
+  --rustc "$(rustup which rustc)" --cargo "$(rustup which cargo)" \
+  --coq-lsp /path/to/rocq-switch/bin/coq-lsp \
+  --rocq /path/to/rocq-switch/bin/rocq \
+  --output _out/real-workflow
+```
+
+The runner verifies versions and hashes, copies the pinned fixtures into
+temporary projects, and configures the verified tools. It saves the tool
+identities, live bundle, LSP frame metadata and stage logs. It removes the
+projects and replays with an empty `PATH` directory. The bundle and complete
+`html-single/` and `html-multi/` trees must match byte for byte. The runner
+shares Linux process supervision with the
+[core acceptance](../README.md#build-and-test), which also tests cancellation
+and reuse on the same connection. The real runs are opt-in.
+
+For configured projects, run the executable directly from the `verso/` directory.
+
+```sh
+lake exe real-verso-workflow analyze /path/to/rust-analyzer /path/to/coq-lsp \
+  /path/to/rust-project /path/to/rocq-project _out/live
+lake exe real-verso-workflow replay _out/live/analysis.json _out/replayed
+```
+
+The example expects `src/lib.rs` and `Probe.v` to be project members. The mock
+and real examples share bundle IO and rendering in
+[RosettaWorkflow/Support.lean](examples/RosettaWorkflow/Support.lean).
+
 To pin the bridge from a Lean Lake configuration:
 
 ```lean

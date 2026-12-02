@@ -35,7 +35,8 @@ Earlier development remains in VBP history. See [origin](ORIGIN.md).
 
 VBP owns its Blueprint-specific generator, offline rendering tests and browser
 fixtures. This repository owns the protocol/lifecycle tests, mock peer, real
-server fixture sources, and the pure Verso bridge collection smoke test.
+server fixture sources, and live and offline acceptance for the standalone
+Verso bridge.
 
 ## Vendored lean-mirror readiness patch
 
@@ -187,3 +188,13 @@ For a diagnostic or definition range received from a server, use
 `projection.mapServerRange range`. It returns the normalized range in the
 composed document and the corresponding source locations. Use
 `projection.mapRange range` for a range that already uses exact coordinates.
+
+## Real prover Manual workflow
+
+The [Verso example](../verso/README.md#real-rust-and-rocq-acceptance) uses
+`Rosetta.ProverProfiles.rustProfile` and `coqProfile` with the same tool and
+fixture pins as the core acceptance. The Manual acceptance requires
+`completion.completed.status == ["Yes"]` for Rocq and records Rust process
+quiescence separately from the overlay version used for pull diagnostics.
+Those are consumer acceptance checks on the profile evidence. The bundle format
+remains revision 2.
