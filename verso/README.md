@@ -79,6 +79,10 @@ shares Linux process supervision with the
 [core acceptance](../README.md#build-and-test), which also tests cancellation
 and reuse on the same connection. The real runs are opt-in.
 
+To check the generated pages in Chromium, hover each reference and follow its
+definition in both the live and replayed Manuals using the
+[browser acceptance instructions](tests/REAL_BROWSER.md).
+
 For configured projects, run the executable directly from the `verso/` directory.
 
 ```sh
