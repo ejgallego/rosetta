@@ -27,3 +27,12 @@ srcDir = "examples"
 name = "rosetta-workflow"
 srcDir = "examples"
 root = "WorkflowMain"
+
+[[lean_lib]]
+name = "RealProverWorkflow"
+srcDir = "examples"
+
+[[lean_exe]]
+name = "real-verso-workflow"
+srcDir = "examples"
+root = "RealWorkflowMain"
