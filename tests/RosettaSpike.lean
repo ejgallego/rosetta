@@ -181,6 +181,9 @@ private def cleanupFailureChecks (server : String) : EIO ClientError Unit := do
       | .error (.cleanup report original?) =>
         check (report.reaped && !report.workersStopped && !report.complete)
           "incomplete cleanup falsely claimed successful resource ownership"
+        if System.Platform.isLinux then
+          check (!report.forced && report.errors.isEmpty && report.workers.watchdog)
+            s!"unexpected cleanup report for an exited group with escaped pipes: {repr report}"
         if failAction then
           check (original? matches some (.server (-32097) "server-specific" none))
             "cleanup erased the original typed server error"
@@ -233,10 +236,10 @@ private def stuckWriteDescendantChecks (server large : String) : EIO ClientError
         checkDescendantStopped server descendant "stuck-write watchdog before close" 2000
       let before ← IO.monoMsNow
       let report ← client.close
-      check report.complete s!"stuck write left incomplete cleanup: {repr report}"
+      check (report.complete && report.forced)
+        s!"stuck write did not force and complete cleanup: {repr report}"
       check ((← IO.monoMsNow) - before < 3000) "stuck-write cleanup exceeded its deadline"
       if closeDuringWrite then
-        check report.forced "close reported graceful cleanup while the write was stuck"
         checkDescendantStopped server descendant "close during a stuck write"
         check ((← IO.wait pending) matches .error .closed) "close did not interrupt the stuck write"
     finally

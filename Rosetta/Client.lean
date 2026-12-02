@@ -72,7 +72,6 @@ private structure State where
   droppedNotifications : Nat := 0
   failure? : Option ClientError := none
   closing : Bool := false
-  writeTerminationRequested : Bool := false
 
 structure Client where
   private mk ::
@@ -80,9 +79,7 @@ structure Client where
   private state : Std.Mutex State
   private reader : Task (Except ClientError Unit)
   private writer : Task (Except ClientError Unit)
-  private watchdog : Task Bool
-  private finishWatchdog : IO.Promise Bool
-  private terminationErrors : IO.Ref (Array String)
+  private watchdog : Task (Bool × Array String)
   private stderrReader : Task (Except IO.Error Unit)
   private stderrBytes : IO.Ref ByteArray
   private initializeResult : IO.Ref Json
@@ -184,68 +181,113 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State) :
   catch error => state.atomically do
     modify fun s => { (fail s error) with active? := none }
 
-/-- Return whether the termination helper is known to have stopped. The watchdog
-retains the helper while it is live, even if close runs out of time waiting for it. -/
-private def forceTerminate {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
-    (errors : IO.Ref (Array String)) : BaseIO Bool := do
-  if System.Platform.isWindows then
-    if let .error error ← child.kill.toBaseIO then
-      errors.modify (·.push s!"force termination failed: {error}")
-    return true
-  -- `takeStdin` rebuilds the child handle without the Unix `setsid` flag.
-  let result ← (IO.Process.spawn {
-    cmd := "kill", args := #["-KILL", "--", s!"-{child.pid}"]
-    stdin := .null, stdout := .null, stderr := .null }).toBaseIO
-  let .ok killer := result | do
-    if let .error error := result then errors.modify (·.push s!"force termination failed: {error}")
-    return true
-  let deadline := (← IO.monoMsNow) + 500
-  let mut stopping := false
+private def waitForChildExit {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
+    (timeoutMs : Nat) : IO Bool := do
+  let deadline := (← IO.monoMsNow) + timeoutMs
   repeat
-    match ← killer.tryWait.toBaseIO with
-    | .ok (some code) =>
-      if code != 0 && !stopping then
-        errors.modify (·.push s!"force-termination helper exited with status {code}")
-      return true
-    | .ok none | .error (.interrupted ..) => pure ()
-    | .error error =>
-      -- Without an exit status we cannot prove the helper has stopped. Do
-      -- not signal its PID or let close release the session's group ID.
-      errors.modify (·.push s!"could not wait for force-termination helper: {error}")
-      return false
-    if !stopping && (← IO.monoMsNow) ≥ deadline then
-      errors.modify (·.push "force-termination helper did not exit")
-      if let .error error ← killer.kill.toBaseIO then
-        errors.modify (·.push s!"could not stop force-termination helper: {error}")
-      stopping := true
-    IO.sleep (if stopping then 50 else 2)
+    if (← child.tryWait).isSome then return true
+    if (← IO.monoMsNow) ≥ deadline then return false
+    IO.sleep 2
   return false
 
+private def isLiveGroupMember (group : Nat) (stat : ByteArray) : IO Bool := do
+  -- The process name may contain parentheses and arbitrary non-UTF-8 bytes.
+  let mut lastParen := none
+  for i in [:stat.size] do
+    if stat[i]! == ')'.toUInt8 then lastParen := some i
+  let some i := lastParen | throw <| IO.userError "invalid proc process status"
+  let some fields := String.fromUTF8? (stat.extract (i + 1) stat.size)
+    | throw <| IO.userError "invalid proc process fields"
+  let fields := (fields.splitOn " ").filter (· != "")
+  let (some status, some pgid, some session, some threads) :=
+    (fields[0]?, fields[2]?.bind String.toNat?, fields[3]?.bind String.toNat?,
+      fields[17]?.bind String.toNat?)
+    | throw <| IO.userError "invalid proc process group status"
+  -- A zombie main thread can still have live siblings.
+  let exited := (status == "Z" || status == "X") && threads ≤ 1
+  -- setsid makes both identifiers equal to the original leader PID. A group
+  -- formed by setpgid in another session can reuse the PGID alone.
+  return pgid == group && session == group && !exited
+
+/-- A vanished entry could have forked after the directory read. A scan that
+finds no live member under such churn is inconclusive. -/
+private def scanGroup (group : Nat) (deadline : Nat) : IO (Option Bool) := do
+  let mut vanished := false
+  for entry in ← System.FilePath.readDir "/proc" do
+    if (← IO.monoMsNow) ≥ deadline then
+      throw <| IO.userError "process-group inspection timed out"
+    let some _ := entry.fileName.toNat? | continue
+    let stat? ← try
+      pure <| some (← IO.FS.readBinFile (entry.path / "stat"))
+    catch error =>
+      match error with
+      -- A proc entry can vanish before open (ENOENT) or between open and read (ESRCH).
+      | .noFileOrDirectory .. | .noSuchThing _ 3 _ => pure none
+      | _ => throw error
+    let some stat := stat? | do
+      vanished := true
+      continue
+    if ← isLiveGroupMember group stat then return some true
+  return if vanished then none else some false
+
+private def hasLiveGroupMember (group : UInt32) (deadline : Nat) : IO Bool := do
+  repeat
+    if (← IO.monoMsNow) ≥ deadline then
+      throw <| IO.userError "process-group inspection timed out"
+    if let some live ← scanGroup group.toNat deadline then return live
+    IO.sleep 2
+  return false
+
+private def groupHasStopped (group : UInt32) : IO Bool := do
+  let deadline := (← IO.monoMsNow) + 500
+  repeat
+    unless ← hasLiveGroupMember group deadline do return true
+    if (← IO.monoMsNow) ≥ deadline then return false
+    IO.sleep 2
+  return false
+
+/-- Returns whether a signal was attempted and any errors. Lean 4.37 reaps the
+leader in the background. Group signaling is best effort because Linux can
+reuse the PGID once the last member exits, including between inspection and
+signaling (leanprover/lean4#16418). Each session attempts the signal at most once. -/
+private def forceTerminate {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
+    (needed : IO Bool) : BaseIO (Bool × Array String) := do
+  match ← needed.toBaseIO with
+  | .error error => return (false, #[s!"could not determine whether to terminate: {error}"])
+  | .ok false => return (false, #[])
+  | .ok true =>
+    if let .error error ← child.kill.toBaseIO then
+      return (true, #[s!"force termination failed: {error}"])
+    if System.Platform.isLinux then
+      match ← (groupHasStopped child.pid).toBaseIO with
+      | .ok true => pure ()
+      | .ok false => return (true, #["could not confirm the process group stopped"])
+      | .error error => return (true, #[s!"process-group inspection failed: {error}"])
+    return (true, #[])
+
 /-- A partially written frame cannot be cancelled and followed by another frame.
-The watchdog retires the transport and owns any group signal, including the
-forced-close fallback. `finish` resolves to true when close requires that signal. -/
+The watchdog retires the transport and may signal an observed live group. Close
+waits for the watchdog to stop before deciding whether to send a signal itself. -/
 private def watchWrites {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
-    (state : Std.Mutex State) (finish : Task (Option Bool))
-    (errors : IO.Ref (Array String)) : BaseIO Bool := do
+    (state : Std.Mutex State) : BaseIO (Bool × Array String) := do
   repeat
     let now ← IO.monoMsNow
     let (expired, stopped) ← state.atomically do
       let s ← get
-      -- Closing seals the autonomous signal path before the graceful reap.
       if s.closing then return (false, true)
       if s.active?.any (fun frame => s.failure?.isSome || now ≥ frame.deadline) then
-        set { (fail s (.deadline "write")) with writeTerminationRequested := true }
+        set (fail s (.deadline "write"))
         return (true, false)
       return (false, s.stopWriter && s.active?.isNone)
     if expired then
-      unless ← forceTerminate child errors do return false
-      if (← errors.get).isEmpty then return true
-      -- The helper stopped, so close may retry without overlapping signals.
-      break
-    if stopped then break
+      return ← forceTerminate child do
+        if System.Platform.isLinux then
+          hasLiveGroupMember child.pid ((← IO.monoMsNow) + 100)
+        else
+          pure (← child.tryWait).isNone
+    if stopped then return (false, #[])
     IO.sleep 2
-  if (← IO.wait finish).getD false then return ← forceTerminate child errors
-  return true
+  return (false, #[])
 
 private def configurationResult (config : ClientConfig) (params : Json) : Json :=
   let items := (params.getObjValAs? (Array Json) "items").toOption.getD #[]
@@ -650,72 +692,6 @@ private def Client.pipesStopped (client : Client) : BaseIO Bool := do
   let workers ← client.workerStatus
   return workers.reader && workers.writer && workers.stderr
 
-private def Client.stopWatchdog (client : Client) : BaseIO Bool := do
-  client.finishWatchdog.resolve false
-  waitFor 100 (IO.hasFinished client.watchdog)
-
-private def Client.reapChild (client : Client) (timeoutMs : Nat) : IO Bool := do
-  let deadline := (← IO.monoMsNow) + timeoutMs
-  repeat
-    try
-      if (← client.child.tryWait).isSome then return true
-    catch error =>
-      match error with
-      | .interrupted .. => if (← IO.monoMsNow) ≥ deadline then throw error
-      | _ => throw error
-    if (← IO.monoMsNow) ≥ deadline then return false
-    IO.sleep 2
-  return false
-
-private def processGroupStatus (stat : ByteArray) : IO (Nat × Bool) := do
-  -- The process name may contain parentheses and arbitrary non-UTF-8 bytes.
-  let mut lastParen := none
-  for i in [:stat.size] do
-    if stat[i]! == ')'.toUInt8 then lastParen := some i
-  let some i := lastParen | throw <| IO.userError "invalid proc process status"
-  let some fields := String.fromUTF8? (stat.extract (i + 1) stat.size)
-    | throw <| IO.userError "invalid proc process fields"
-  let fields := (fields.splitOn " ").filter (· != "")
-  let (some status, some group, some threads) :=
-    (fields[0]?, fields[2]?.bind String.toNat?, fields[17]?.bind String.toNat?)
-    | throw <| IO.userError "invalid proc process group status"
-  -- A zombie main thread can still have live siblings.
-  return (group, (status == "Z" || status == "X") && threads ≤ 1)
-
-/-- The unreaped leader reserves the group ID. Before a graceful reap, confirm
-that the leader has exited before taking the proc directory snapshot. Any other
-member or vanished entry could have forked since the snapshot. After SIGKILL,
-check that no live member remains. -/
-private def Client.groupQuiet (client : Client) (deadline : Nat) (graceful : Bool) : IO Bool := do
-  let leader := client.child.pid.toNat
-  if graceful then
-    let (group, exited) ← processGroupStatus (← IO.FS.readBinFile s!"/proc/{leader}/stat")
-    unless group == leader do throw <| IO.userError "child no longer owns its process group"
-    unless exited do return false
-  for entry in ← System.FilePath.readDir "/proc" do
-    let some pid := entry.fileName.toNat? | continue
-    if (← IO.monoMsNow) ≥ deadline then return false
-    let stat? ← try
-      pure <| some (← IO.FS.readBinFile (entry.path / "stat"))
-    catch error =>
-      match error with
-      -- A proc entry can vanish before open (ENOENT) or between open and read (ESRCH).
-      | .noFileOrDirectory .. | .noSuchThing _ 3 _ => pure none
-      | _ => throw error
-    let some stat := stat? | if graceful then return false else continue
-    let (group, exited) ← processGroupStatus stat
-    if group == leader && (!exited || graceful && pid != leader) then
-      return false
-  return true
-
-private def Client.waitGroupQuiet (client : Client) (timeoutMs : Nat) (graceful : Bool) : IO Bool := do
-  let deadline := (← IO.monoMsNow) + timeoutMs
-  repeat
-    if ← client.groupQuiet deadline graceful then return true
-    if (← IO.monoMsNow) ≥ deadline then return false
-    IO.sleep 2
-  return false
-
 private def Client.closeCore (client : Client) : IO CloseReport := do
   let uris ← client.state.atomically do
     let s ← get
@@ -726,52 +702,28 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
   discard <| (client.requestCore "shutdown" none 500 none none true).toBaseIO
   discard <| (client.notifyCore "exit" none true).toBaseIO
   client.state.atomically do modify fun s => { s with stopWriter := true }
-  let mut errors := #[]
-  let writeTerminationRequested ← client.state.atomically do return (← get).writeTerminationRequested
-  -- Descendants can redirect all inherited stdio. On Linux, pipe EOF must be
-  -- followed by a group check before reaping the leader.
-  let pipesStopped ← if writeTerminationRequested then pure false else waitFor 500 client.pipesStopped
-  if pipesStopped then
-    let groupQuiet ← if System.Platform.isLinux then
-      try client.waitGroupQuiet 100 true
-      catch error => do
-        errors := errors.push s!"process-group inspection failed: {error}"
-        pure false
-    else pure true
-    if groupQuiet then
-      if System.Platform.isLinux then
-        -- Procfs confirmed the leader's exit. Join the watchdog before reap.
-        unless ← client.stopWatchdog do
-          return {
-            workers := ← client.workerStatus
-            errors := errors.push "termination watchdog did not stop; child not reaped" }
-      match ← (client.reapChild 100).toBaseIO with
-      | .ok false =>
+  let (forced, errors) ← if ← waitFor 800 (IO.hasFinished client.watchdog) then do
+    let (forced, watchdogErrors) ← IO.wait client.watchdog
+    if forced then pure (true, watchdogErrors)
+    else
+      let (forced, errors) ← forceTerminate client.child do
+        unless ← waitForChildExit client.child 500 do return true
+        -- A descendant can redirect every stdio handle, or escape the group
+        -- and keep all of them open. Stream state cannot justify a signal.
         if System.Platform.isLinux then
-          return { workers := ← client.workerStatus, errors := errors.push "could not reap exited process-group leader" }
-      | result =>
-        unless System.Platform.isLinux do discard client.stopWatchdog
-        if let .error error := result then errors := errors.push s!"could not reap child: {error}"
-        return { reaped := result.isOk, workers := ← client.workerStatus, errors }
-  client.finishWatchdog.resolve true
-  -- Keep the group ID reserved until its only signal sender and its helper stop.
-  let terminationStopped ← if ← waitFor 600 (IO.hasFinished client.watchdog) then
-    IO.wait client.watchdog
-  else pure false
-  errors := errors ++ (← client.terminationErrors.get)
-  unless terminationStopped do
-    return {
-      workers := ← client.workerStatus, forced := true
-      errors := errors.push "termination may still be in progress; child not reaped" }
-  if System.Platform.isLinux then
-    try
-      unless ← client.waitGroupQuiet 500 false do
-        errors := errors.push "could not confirm the owned process group stopped"
-    catch error => errors := errors.push s!"process-group inspection failed: {error}"
+          hasLiveGroupMember client.child.pid ((← IO.monoMsNow) + 100)
+        else
+          pure false
+      pure (forced, watchdogErrors ++ errors)
+  else pure (false, #["termination watchdog did not stop"])
+  let mut errors := errors
+  let reaped ← match ← (waitForChildExit client.child 500).toBaseIO with
+    | .ok reaped => pure reaped
+    | .error error =>
+      errors := errors.push s!"could not confirm child exit: {error}"
+      pure false
   discard <| waitFor 500 client.pipesStopped
-  let result ← (client.reapChild 500).toBaseIO
-  if let .error error := result then errors := errors.push s!"could not reap child: {error}"
-  return { reaped := result.toOption.getD false, workers := ← client.workerStatus, forced := true, errors }
+  return { reaped, workers := ← client.workerStatus, forced, errors }
 
 /-- One caller owns cleanup; concurrent and repeated callers share its report.
 Closing rejects new work and invalidates all document handles immediately. -/
@@ -799,13 +751,11 @@ def Client.start (config : ClientConfig) : EIO ClientError Client := do
   let reader ← EIO.asTask
     (receiveLoop config (IO.FS.Stream.ofHandle child.stdout) state) .dedicated
   let writer ← EIO.asTask (writeLoop input state) .dedicated
-  let finishWatchdog ← IO.Promise.new
-  let terminationErrors ← IO.mkRef #[]
-  let watchdog ← BaseIO.asTask (watchWrites child state finishWatchdog.result? terminationErrors) .dedicated
+  let watchdog ← BaseIO.asTask (watchWrites child state) .dedicated
   let cleanup ← IO.Promise.new
   let initializeResult ← IO.mkRef Json.null
   let client : Client := {
-    child, state, reader, writer, watchdog, finishWatchdog, terminationErrors,
+    child, state, reader, writer, watchdog,
     stderrReader, stderrBytes, initializeResult, config, cleanup }
   try
     let rootUri := (System.Uri.pathToUri config.root : String)

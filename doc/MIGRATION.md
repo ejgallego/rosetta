@@ -15,6 +15,17 @@ also require Verso directly, update its pin to `v4.37.0-rc1` to match the
 bridge. Run `lake update`, then rebuild and run your tests. If your project
 needs an earlier Lean toolchain, keep a Rosetta revision built for it.
 
+Lean 4.37 reaps the prover in the background. On Linux, Rosetta observes its
+exit with `Child.tryWait`, then checks procfs for live members of its process
+group, including descendants that redirected their stdio. When the group is
+empty, Rosetta sends no signal. If the leader or a group member is still
+running when Rosetta forces shutdown, `Child.kill` signals the group.
+
+Group termination after the leader exits is best-effort. If the last member
+exits and Linux reuses the process-group ID, a signal addressed to that ID can
+reach an unrelated group. Race-free signaling after reap requires upstream
+support in `IO.Process`. [Lean runtime change #16418](https://github.com/leanprover/lean4/pull/16418)
+
 ## Earlier VBP snapshots
 
 The implementation was exported from VBP `bc6c4f5af69ae8c174b93a73e68a781c0e68e073`.
@@ -133,11 +144,6 @@ overlay with a different language ID with `ClientError.invalidInput`.
 Borrowed scopes validate the version at release and leave the owner's overlay
 in place. An edit or close during the callback produces
 `ClientError.documentCleanup`. A callback error is preserved in `original?`.
-
-On Linux, session close checks the owned process group through readable procfs
-before reaping its leader. Descendants with redirected stdio require
-termination and set `CloseReport.forced`. Inspection and termination errors
-appear in `CloseReport.errors`.
 
 ## Named symbols and source excerpts
 
