@@ -96,9 +96,14 @@ object RosettaIsabelle {
     else {
       // Isabelle/ML interprets numeric escapes as bytes. Present UTF-8 source to
       // the lexer as one character per byte, then decode the result as UTF-8.
-      val byteSource = new String(token.source.getBytes(UTF_8), ISO_8859_1)
+      // Symbol.explode normalizes literal line endings before scanning.
+      val spelling = Line.normalize(token.source).replace('\r', '\n')
+      val byteSource = new String(spelling.getBytes(UTF_8), ISO_8859_1)
       val content = token.copy(source = byteSource).content
-      new String(content.getBytes(ISO_8859_1), UTF_8)
+      // Input.source_content normalizes escaped CR and discards DEL padding.
+      // Separately escaped CR and LF occupy separate symbol positions.
+      val name = content.replace('\r', '\n').filterNot(_ == '\u007f')
+      new String(name.getBytes(ISO_8859_1), UTF_8)
     }
   }
 

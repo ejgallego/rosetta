@@ -44,6 +44,16 @@ lemma "\<alpha>foo": "True"
 lemma "\195\169foo": "True"
   by simp
 
+lemma "multi
+line": "True"
+  by simp
+
+lemma "q\127DEL": "True"
+  by simp
+
+lemma "escaped\013\010line": "True"
+  by simp
+
 end
 '''.lstrip()
 OTHER = r'''
@@ -107,6 +117,8 @@ def main():
              theory, "constant", "Probe.add1", theory, "constant", "Probe.inc1",
              theory, "constant", "Probe.beta", theory, "theorem", "Probe.αfoo",
              theory, "theorem", r"Probe.\<alpha>foo", theory, "theorem", "Probe.éfoo",
+             theory, "theorem", "Probe.multi\nline", theory, "theorem", "Probe.qDEL",
+             theory, "theorem", "Probe.escaped\n\nline",
              "Rosetta_Fixture.Other", "constant", "Other.same",
              "Rosetta_Fixture.Other", "theorem", "Other.after_cr", "HOL.HOL", "theorem", "HOL.if_True"],
             cwd=REPO, capture_output=True, text=True, encoding="utf-8",
@@ -123,7 +135,8 @@ def main():
         assert [item["name"] for item in entries] == [
             "Probe.same", "Probe.same_eq", "Probe.length1", "Probe.alias1",
             "Probe.add1", "Probe.inc1", "Probe.beta", "Probe.αfoo", r"Probe.\<alpha>foo",
-            "Probe.éfoo", "Other.same", "Other.after_cr", "HOL.if_True",
+            "Probe.éfoo", "Probe.multi\nline", "Probe.qDEL", "Probe.escaped\n\nline",
+            "Other.same", "Other.after_cr", "HOL.if_True",
         ]
         assert entries[0]["sourceSha1"] == hashlib.sha1(probe_bytes).hexdigest()
         snippets = ["".join(piece["text"] for piece in d["excerpt"]["pieces"]) for d in entries]
@@ -140,6 +153,9 @@ def main():
             'lemma "αfoo": "True"',
             'lemma "\\<alpha>foo": "True"',
             'lemma "\\195\\169foo": "True"',
+            'lemma "multi\r\nline": "True"',
+            'lemma "q\\127DEL": "True"',
+            'lemma "escaped\\013\\010line": "True"',
             'definition same :: "nat" where "same \\<equiv> 12"',
             'lemma after_cr: "same = 12"',
             'lemma if_True [code]: "(if True then x else y) = x"',
@@ -156,7 +172,12 @@ def main():
                 "start": {"line": line, "character": start},
                 "end": {"line": line, "character": start + len(binding)},
             }
-        expected_selections = json.dumps({"Probe.éfoo": r"195\169foo"})
+        expected_selections = json.dumps({
+            "Probe.éfoo": r"195\169foo",
+            "Probe.multi\nline": "multi\r\nline",
+            "Probe.qDEL": r"q\127DEL",
+            "Probe.escaped\n\nline": r"escaped\013\010line",
+        })
         subprocess.run(
             ["lake", "env", "lean", "--run", "tests/isabelle/Check.lean", str(result_path),
              expected_selections],

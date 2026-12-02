@@ -46,7 +46,8 @@ The declaration's sibling `selectionRange` covers the authored name within
 that command in the same file. Both ranges use zero-based UTF-16 positions,
 with LF, CRLF, and bare CR each counting as one line ending. A quoted binding's
 selection uses Isabelle's reported range inside the quotes, including any
-positions within byte escapes.
+positions within byte escapes. The exported name uses Isabelle/ML's decoded
+spelling, with normalized line endings and DEL padding removed.
 Concatenate `excerpt.pieces[*].text` for the original source, including Isabelle
 symbol escapes and line endings. Token styles come from Isabelle's outer lexer.
 A theorem excerpt ends before its proof commands. If one command declares
