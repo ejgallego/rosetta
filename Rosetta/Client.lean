@@ -429,7 +429,8 @@ private def cancellationRequested (cancel? : Option Std.CancellationToken) : IO 
 
 private def Client.requestCore (client : Client) (method : String) (params? : Option Json)
     (timeoutMs : Nat) (cancel? : Option Std.CancellationToken)
-    (document? : Option (String × Int) := none) (internal : Bool := false) : EIO ClientError Json := do
+    (document? : Option (String × Int) := none) (internal : Bool := false)
+    (cancelOnWire : Bool := true) : EIO ClientError Json := do
   let deadline := (← IO.monoMsNow) + timeoutMs
   if ← cancellationRequested cancel? then throw <| ClientError.cancelled method
   -- Reserve only the ID so encoding can run outside the state mutex.
@@ -461,7 +462,7 @@ private def Client.requestCore (client : Client) (method : String) (params? : Op
       IO.sleep 2
     throw <| ClientError.protocol "unreachable request loop"
   catch error =>
-    client.cancel id
+    if cancelOnWire then client.cancel id
     throw error
 
 /-- Workspace/session operation. Document operations require a versioned handle.
@@ -759,9 +760,16 @@ def Client.close (client : Client) : BaseIO CloseReport := do
   client.cleanup.resolve report
   return report
 
-def Client.start (config : ClientConfig) : EIO ClientError Client := do
+/-- Start and initialize a session. Cancellation during startup reports
+`ClientError.cancelled "initialize"` and closes any spawned server. -/
+def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError Client := do
+  let checkCancelled : EIO ClientError Unit := do
+    if ← cancellationRequested cancel? then throw <| ClientError.cancelled "initialize"
+  checkCancelled
   let root ← IO.FS.realPath config.root
   let config := { config with root }
+  checkCancelled
   let (inputHandle, child) ← (← IO.Process.spawn {
     toStdioConfig := stdio, cmd := config.command, args := config.args,
     cwd := some config.root, env := config.env, setsid := true }).takeStdin
@@ -778,9 +786,9 @@ def Client.start (config : ClientConfig) : EIO ClientError Client := do
   let client : Client := {
     child, state, reader, writer, watchdog,
     stderrReader, stderrBytes, initializeResult, config, cleanup }
-  try
+  let handshake : EIO ClientError Unit := do
     let rootUri := (System.Uri.pathToUri config.root : String)
-    let result ← client.request "initialize" <| Json.mkObj [
+    let params := Json.mkObj [
       ("processId", toJson (← IO.Process.getPID).toNat), ("clientInfo", Json.mkObj [("name", "Rosetta")]),
       ("rootUri", toJson rootUri),
       ("workspaceFolders", toJson #[Json.mkObj [("uri", toJson rootUri), ("name", "project")]]),
@@ -806,19 +814,31 @@ def Client.start (config : ClientConfig) : EIO ClientError Client := do
             ("formats", toJson #["relative"]), ("overlappingTokenSupport", toJson false),
             ("multilineTokenSupport", toJson false)]),
           ("hover", Json.mkObj [("contentFormat", toJson #["plaintext", "markdown"])])])])]
+    let result ← client.requestCore "initialize" (some params) config.timeoutMs cancel? (cancelOnWire := false)
+    checkCancelled
     initializeResult.set result
     let caps ← client.capabilities
     let encoding := (caps.getObjValAs? String "positionEncoding").toOption.getD "utf-16"
     unless encoding == "utf-16" do throw <| ClientError.unsupported s!"position encoding: {encoding}"
+    checkCancelled
     client.notify "initialized" (Json.mkObj [])
+  try
+    try handshake
+    catch error =>
+      -- Retire the transport before close can send shutdown or exit on an incomplete handshake.
+      state.atomically do modify (fail · error)
+      throw error
+    checkCancelled
     return client
   catch error =>
     let report ← client.close
     EIO.ofExcept <| report.finish (.error error)
 
-/-- Preserve the action's failure if cleanup also fails. -/
-def Client.withSession (config : ClientConfig) (action : Client → EIO ClientError α) : EIO ClientError α := do
-  let client ← Client.start config
+/-- Scope an initialized session. The token controls startup. Preserve the
+action's failure if cleanup also fails. -/
+def Client.withSession (config : ClientConfig) (action : Client → EIO ClientError α)
+    (cancel? : Option Std.CancellationToken := none) : EIO ClientError α := do
+  let client ← Client.start config cancel?
   let result ← (action client).toBaseIO
   let report ← client.close
   EIO.ofExcept <| report.finish result

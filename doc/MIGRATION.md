@@ -6,6 +6,14 @@ Rosetta now has one source repository, `ejgallego/rosetta`, containing the root
 and bridge READMEs. Pin an exact standalone commit and remove the former
 vendored/path dependency; avoid mixing copies of the same package.
 
+## Cancellable client startup
+
+If you use a delayed process kill to interrupt a slow LSP handshake, replace
+it with `Client.start config (cancel? := some token)` and cancel the token
+when the caller stops waiting. Rosetta owns teardown while startup is in
+progress. `Client.withSession` accepts the same optional argument, and
+`analyze` now forwards `AnalysisOptions.cancel?` to each session it starts.
+
 ## Lean and Verso v4.37.0-rc1
 
 When moving to this Rosetta revision, set your project's `lean-toolchain` to
