@@ -30,9 +30,62 @@ if len(sys.argv) > 1 and sys.argv[1] == "--check-descendant":
     deadline = time.monotonic() + int(timeout_ms) / 1000
     while descendant_running(pid, group, started):
         if time.monotonic() >= deadline:
-            raise SystemExit("detached-stdio descendant is still running")
+            raise SystemExit(f"process {pid} is still running")
         time.sleep(0.01)
     sys.exit(0)
+
+
+if sys.argv[1:] == ["--mark-spawn"]:
+    Path("spawned").touch()
+
+
+def process_identity(pid):
+    fields = process_fields(pid)
+    assert fields[0] not in ("Z", "X")
+    return {"pid": pid, "group": fields[2], "started": fields[19]}
+
+
+def wait_for_test_cleanup(path, traffic=None):
+    deadline = time.monotonic() + 15
+    while path.parent.exists() and not path.exists() and time.monotonic() < deadline:
+        if traffic is not None:
+            data = sys.stdin.buffer.read1()
+            if data:
+                traffic.write(data)
+        time.sleep(0.01)
+
+
+def spawn_descendant(*, escaped=False, detached=False, release=None):
+    ready_read, ready_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(ready_read)
+        if escaped:
+            os.setsid()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if detached:
+            with open("/proc/self/comm", "wb") as comm:
+                comm.write(b"lsp)child\xff")
+            with open(os.devnull, "r+b", buffering=0) as null:
+                for fd in (0, 1, 2):
+                    os.dup2(null.fileno(), fd)
+        os.write(ready_write, b"r")
+        os.close(ready_write)
+        if release is not None:
+            wait_for_test_cleanup(release)
+        elif detached:
+            # Bound the lifetime even when cleanup under test is broken.
+            time.sleep(30)
+        else:
+            while True:
+                time.sleep(60)
+        os._exit(0)
+    os.close(ready_write)
+    try:
+        assert os.read(ready_read, 1) == b"r"
+    finally:
+        os.close(ready_read)
+    return pid
 
 
 write_lock = threading.Lock()
@@ -237,6 +290,22 @@ while True:
         target_uri = options.get("targetUri")
         token_mode = options.get("tokenMode")
         expected_token_range = options.get("expectedTokenRange")
+        if mode == "hold-initialize":
+            release = Path.cwd() / "release-initialize"
+            descendant = spawn_descendant(detached=True, release=release)
+            prover = process_identity(os.getpid())
+            child = process_identity(descendant)
+            assert prover["group"] == child["group"] == str(prover["pid"])
+            ready = Path("initialize-ready")
+            pending = ready.with_suffix(".tmp")
+            # Capture buffered input too, and keep the trace if the prover is killed.
+            os.set_blocking(sys.stdin.fileno(), False)
+            with Path("initialize-traffic").open("xb", buffering=0) as traffic:
+                pending.write_text(json.dumps({"prover": prover, "descendant": child}))
+                pending.replace(ready)
+                wait_for_test_cleanup(release, traffic)
+            os.waitpid(descendant, 0)
+            sys.exit(0)
         if mode == "workspace":
             assert params["capabilities"]["textDocument"]["semanticTokens"]["requests"]["range"] is True
             send({"method": "test/status", "params": {"ready": False}})
@@ -469,35 +538,9 @@ while True:
         sys.stderr.flush()
         reply(request_id, True)
     elif method in ("test/descendant", "test/escaped-descendant", "test/detached-descendant"):
-        ready_read, ready_write = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            os.close(ready_read)
-            if method == "test/escaped-descendant":
-                os.setsid()
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            if method == "test/detached-descendant":
-                with open("/proc/self/comm", "wb") as comm:
-                    comm.write(b"lsp)child\xff")
-                with open(os.devnull, "r+b", buffering=0) as null:
-                    for fd in (0, 1, 2):
-                        os.dup2(null.fileno(), fd)
-            os.write(ready_write, b"r")
-            os.close(ready_write)
-            if method == "test/detached-descendant":
-                # Bound the lifetime even when cleanup under test is broken.
-                time.sleep(30)
-                os._exit(0)
-            while True:
-                time.sleep(60)
-        os.close(ready_write)
-        assert os.read(ready_read, 1) == b"r"
-        os.close(ready_read)
-        if method == "test/detached-descendant":
-            fields = process_fields(pid)
-            reply(request_id, {"pid": pid, "group": fields[2], "started": fields[19]})
-            continue
-        reply(request_id, pid)
+        detached = method == "test/detached-descendant"
+        pid = spawn_descendant(escaped=method == "test/escaped-descendant", detached=detached)
+        reply(request_id, process_identity(pid) if detached else pid)
         if method == "test/descendant":
             sys.exit(0)
     elif method == "test/bad-envelope":

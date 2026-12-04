@@ -43,7 +43,8 @@ structure AnalysisOptions where
   maxQueriesPerCodeBlock : Nat := 32
   /-- Deadline for each feature request, defaulting to `ClientConfig.timeoutMs`. -/
   requestTimeoutMs? : Option Nat := none
-  /-- Checked between analysis phases and passed to diagnostic collection and feature requests. -/
+  /-- Checked between analysis phases and passed to session startup, diagnostic collection,
+  and feature requests. -/
   cancel? : Option Std.CancellationToken := none
 
 private def AnalysisOptions.checkCancelled (options : AnalysisOptions) : EIO ClientError Unit := do
@@ -280,7 +281,7 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
 /-- Analyze a complete plan once at the generator boundary. Duplicate identical
 requests are shared; conflicting identities and unregistered contexts fail.
 Prepare all used contexts before creating sessions. Initialization uses the
-client configuration, and diagnostic callbacks own their waits.
+client configuration and observes the analysis token. Diagnostic callbacks own their waits.
 Use `analyzeWithClient` to reuse an initialized session. -/
 def analyze (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
@@ -290,7 +291,7 @@ def analyze (profiles : Array ContextProfile) (requests : Array Request)
   let mut bundle : Bundle := { requests := #[], contexts := #[] }
   for prepared in plan do
     options.checkCancelled
-    let (snapshots, observation) ← Client.withSession prepared.profile.client fun client =>
+    let (snapshots, observation) ← Client.withSession prepared.profile.client (cancel? := options.cancel?) fun client =>
       analyzeContext client prepared options
     bundle := { requests := bundle.requests ++ snapshots, contexts := bundle.contexts.push observation }
   checkedBundle bundle options

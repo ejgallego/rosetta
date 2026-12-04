@@ -73,7 +73,7 @@ Both analysis calls accept an optional `AnalysisOptions` argument.
 | --- | --- |
 | `maxQueriesPerCodeBlock` | Select up to this many eligible semantic token positions per code block for hover and definition requests. The default is 32. Zero still collects diagnostics and coloring, and authored references are queried separately. |
 | `requestTimeoutMs?` | Set a fresh deadline in milliseconds for each semantic token, hover, or definition request. The default uses the client's request timeout. |
-| `cancel?` | Check cancellation between phases and pass the token to the diagnostic callback and feature requests. A pre-cancelled call to `analyze` exits before launching a server. |
+| `cancel?` | Check cancellation between phases and pass the token to the diagnostic callback and feature requests. `analyze` also passes it to each session it starts. A pre-cancelled call exits before launching a server. |
 
 A profile supplies `collectDiagnostics document cancel?`. Forward `cancel?`
 to diagnostic requests, `document.sourceExcerpt` when reading highlighted source,
@@ -97,8 +97,8 @@ arrive under the original wire URI.
 
 | Entry point | Contract |
 | --- | --- |
-| `Client.withSession config action` | Run an `EIO ClientError` action and own cleanup on success/failure |
-| `Client.start config` | Acquire a manually owned client; returns `EIO ClientError Client` |
+| `Client.withSession config action cancel?` | Start a client, run the action, and close the session on success or failure |
+| `Client.start config cancel?` | Acquire a manually owned client in `EIO ClientError` |
 | `client.request method params timeoutMs cancel?` | Workspace/session RPC; return the JSON result or throw `ClientError` |
 | `client.notify method params` | Admit a workspace/session notification to the bounded queue |
 | `client.latestNotification method` | Observe retained params for a configured general notification method (`BaseIO`) |
@@ -114,6 +114,16 @@ arrive under the original wire URI.
 | `owner.close` | Close the owned version |
 | `client.retryDocumentClose uri version` | Retry release of a temporary scope whose close could not enter the writer queue |
 | `client.close` | Return a shared `CloseReport` in `BaseIO`, including incomplete cleanup |
+
+Pass `(cancel? := some token)` to either startup call to cancel the LSP
+handshake. If the token is already cancelled, Rosetta returns
+`ClientError.cancelled "initialize"` before spawning the prover. If Rosetta
+observes cancellation while the prover is still handling `initialize`, it
+closes the transport and cleans up the process group before returning that
+error. The prover receives no further LSP requests or notifications during
+that wait. Incomplete teardown returns `ClientError.cleanup` with
+the close report and the original cancellation. Once startup succeeds, pass
+the token explicitly to any requests or waits you want to cancel.
 
 Fallible operations above use `EIO ClientError`. Deadlines and caller-owned
 cancellation tokens remain optional request parameters. The client-wide

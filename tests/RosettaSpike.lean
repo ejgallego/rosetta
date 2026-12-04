@@ -203,6 +203,71 @@ private def checkDescendantStopped (server : String) (value : Json) (operation :
     cmd := "python3", args := #[server, "--check-descendant", toString pid, group, started, toString timeoutMs] }
   check (result.exitCode == 0) s!"{operation}: {result.stderr}"
 
+private def startupCancellationChecks (server : String) : EIO ClientError Unit := do
+  let server := (← IO.FS.realPath server).toString
+  let startAndClose (config : ClientConfig) (cancel : Std.CancellationToken) : EIO ClientError Unit := do
+    let client ← Client.start config (cancel? := some cancel)
+    discard <| client.close
+  let cancelled := fun error => error matches ClientError.cancelled "initialize"
+  IO.FS.withTempDir fun root => do
+    let config : ClientConfig := { command := "python3", args := #[server, "--mark-spawn"], root }
+    let cancel ← Std.CancellationToken.new
+    cancel.cancel
+    check (← failsWith (startAndClose config cancel) cancelled)
+      "pre-cancelled startup did not return initialize cancellation"
+    check (!(← (root / "spawned").pathExists)) "pre-cancelled startup spawned the mock prover"
+    check (← failsWith (startAndClose { config with root := root / "missing" } cancel) cancelled)
+      "pre-cancelled startup did not short-circuit root resolution"
+  unless System.Platform.isLinux do return
+  for throughAnalysis in #[false, true] do
+    IO.FS.withTempDir fun root => do
+      let config : ClientConfig := {
+        command := "python3", args := #[server], root, timeoutMs := 30000
+        initializationOptions := Json.mkObj [("mode", "hold-initialize")] }
+      let cancel ← Std.CancellationToken.new
+      let operation := if throughAnalysis then "analysis startup" else "client startup"
+      let start : EIO ClientError Unit := if throughAnalysis then do
+        let profile : ContextProfile := {
+          key := "held-initialize", languageId := "mock", client := config
+          document := "sample.mock", referencePrefix := "", referenceSuffix := ""
+          collectDiagnostics := fun _ _ =>
+            throw <| ClientError.invalidInput "analysis reached diagnostics after cancelled initialization" }
+        let request : Request := {
+          key := "sample", context := profile.key, kind := .code
+          text := "sample", origins := #[⟨"authored", 0, 0⟩] }
+        discard <| analyze #[profile] #[request] { cancel? := some cancel }
+      else
+        startAndClose config cancel
+      let ready := root / "initialize-ready"
+      let startup ← EIO.asTask start .dedicated
+      try
+        let deadline := (← IO.monoMsNow) + 5000
+        while !(← ready.pathExists) do
+          check (!(← IO.hasFinished startup)) s!"{operation} ended before the mock held initialize"
+          check ((← IO.monoMsNow) < deadline) s!"{operation} did not reach initialize"
+          IO.sleep 2
+        check (!(← IO.hasFinished startup)) s!"{operation} completed before cancellation"
+        let deadline := (← IO.monoMsNow) + 5000
+        cancel.cancel
+        while !(← IO.hasFinished startup) do
+          check ((← IO.monoMsNow) < deadline) s!"{operation} did not stop promptly after cancellation"
+          IO.sleep 2
+        let result ← IO.wait startup
+        check (result matches .error (.cancelled "initialize"))
+          (match result with
+           | .error error => s!"{operation} reported {error} after cancellation"
+           | .ok _ => s!"{operation} succeeded after cancellation")
+        let identities ← IO.ofExcept <| Json.parse (← IO.FS.readFile ready)
+        checkDescendantStopped server (identities.getObjValD "prover") "mock prover after cancellation"
+        checkDescendantStopped server (identities.getObjValD "descendant") "detached-stdio descendant after cancellation"
+        let traffic ← IO.FS.readFile (root / "initialize-traffic")
+        check traffic.isEmpty s!"{operation} sent traffic before initialize completed: {repr traffic}"
+      catch error =>
+        cancel.cancel
+        IO.FS.writeFile (root / "release-initialize") ""
+        discard <| IO.wait startup
+        throw error
+
 /-- Even when all three stdio handles are redirected, the owned descendant
 must be dead before close completes. -/
 private def detachedDescendantChecks (server : String) : EIO ClientError Unit := do
@@ -317,6 +382,7 @@ private def incrementalChangeChecks (server : String) : EIO ClientError Unit :=
     document.close
 
 private def mockChecks (server : String) : EIO ClientError Unit := do
+  startupCancellationChecks server
   incrementalChangeChecks server
   let strictClient ← Client.start {
     command := "python3", args := #[server], root := "."
