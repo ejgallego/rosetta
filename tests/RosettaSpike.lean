@@ -1533,6 +1533,38 @@ private def analysisDiagnosticInterruptionCheck (profile : ContextProfile) (code
     check (state.getObjValD "pid" == before.getObjValD "pid" &&
       state.getObjValD "openUris" == .arr #[]) "retry restarted the session or leaked its document"
 
+private def suppliedTokensChecks (client : Client) (profile : ContextProfile) (code reference : Request) :
+    EIO ClientError Unit := do
+  let withTokens := fun tokens? => { profile with
+    collectDiagnostics := fun _ _ => pure { coverage := "profile tokens", diagnostics := #[], tokens? } }
+  let tokenRequests := fun state : Json =>
+    ((state.getObjValAs? (Array Json) "requests").toOption.getD #[]).filter
+      (fun request => request.getObjValD "method" == toJson "textDocument/semanticTokens/full")
+  let count := fun state => (tokenRequests state).size
+  let token := fun range => ({ range, tokenType := "keyword", modifiers := #[] } : SemanticSpan)
+  let spans := #[token (range 0 0 0 3), token (range 2 0 2 5), token (range 2 6 2 12)]
+  let before := count (← client.request "test/analysis-state" .null)
+  let bundle ← analyzeWithClient client (withTokens (some (.ok spans))) #[code, reference]
+  let body ← IO.ofExcept (bundle.find code)
+  let ref ← IO.ofExcept (bundle.find reference)
+  check (match body.tokens, ref.tokens with
+    | .ok #[body], .ok #[ref] =>
+      body.range == range 0 0 0 3 && ref.range == range 0 0 0 6 &&
+        body.tokenType == "keyword" && ref.tokenType == "keyword"
+    | _, _ => false) "profile tokens were not projected or included generated text"
+  let invalid := withTokens (some (.ok #[token (range 2 0 2 5), token (range 2 1 2 2)]))
+  check (← failsWith (analyzeWithClient client invalid #[code, reference])
+    (fun error => error matches .protocol "overlapping or unordered semantic tokens"))
+    "analysis did not validate supplied spans before excluding generated text"
+  let unsupported ← analyzeWithClient client (withTokens (some .unsupported)) #[code, reference]
+  check (unsupported.requests.all (fun request => request.tokens matches .unsupported))
+    "analysis ignored an explicit unsupported outcome"
+  check (count (← client.request "test/analysis-state" .null) == before)
+    "supplied token outcomes issued a standard semantic-token request"
+  discard <| analyzeWithClient client (withTokens none) #[code, reference]
+  check (count (← client.request "test/analysis-state" .null) == before + 1)
+    "absent token outcome did not use the standard semantic-token request"
+
 private def analysisChecks (server : String) : EIO ClientError Unit := do
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun temporary => do
@@ -1633,6 +1665,7 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
         (fun error => error matches .invalidInput _)) "session analysis accepted a different context"
       check ((← client.request "test/analysis-state" .null) == beforeMismatch)
         "analysis sent document traffic before validating the session or context"
+      suppliedTokensChecks client profile code reference
       analysisAliasChecks client withoutDiagnostics code reference
       documentIdentityChecks client uri (System.Uri.pathToUri (root / "src/./lib.rs"))
       danglingDocumentChecks client.config

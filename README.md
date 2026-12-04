@@ -62,8 +62,8 @@ runner terminates the probe and reaps its remaining descendants before removing
 the temporary projects. The output directory retains any evidence written by
 that point.
 
-The optional `RosettaProverProfiles` library supplies two profiles for an
-existing member of a project. Pass a `Rosetta.ProverProfiles.Config` with the
+The optional `RosettaProverProfiles` library supplies Rust and Rocq profiles
+for an existing member of a project. Pass a `Rosetta.ProverProfiles.Config` with the
 client configuration, optional provenance, and a readiness timeout (60 seconds
 by default) to `rustProfile config key document` or `coqProfile config key document`.
 
@@ -80,6 +80,29 @@ by default) to `rustProfile config key document` or `coqProfile config key docum
   Rocq reaches its error limit.
 
 Both profiles forward cancellation through their waits and requests.
+
+The same library provides `isabelleProfile config key` for Isabelle2025-2.
+Supply an Isabelle executable and project directory in `IsabelleConfig`.
+With the defaults it loads the built `HOL` session and imports `Main`. Write
+theory commands in `lspCode` and omit the outer `theory … begin … end`.
+In `lspRef`, write a fact name such as `HOL.if_True` for a `thm` query, or set
+`termReferences := true` for term expressions such as `Suc`. The profile
+generates a fresh theory overlay and uses Isabelle's semantic decorations,
+hover, definitions and diagnostics to produce a replayable `Bundle`.
+
+The opt-in Linux acceptance runs the live profile and replays its saved bundle
+through `VersoRosetta.enrich` and Manual HTML rendering with an empty `PATH`.
+
+```sh
+python3 verso/tests/check_isabelle_workflow.py \
+  --isabelle "$HOME/research/holistcic/.tools/Isabelle2025-2/bin/isabelle" \
+  --output /tmp/rosetta-isabelle-evidence
+```
+
+On Linux the Isabelle JVM can launch Poly/ML in a separate process group.
+Forced Rosetta teardown is scoped to the server's group. The acceptance runner
+uses a subreaper to collect descendants after hung and abrupt shutdown tests.
+See the [Isabelle profile API](doc/API.md#isabelle-profile).
 
 Consumers can share `verify_tools`, `copy_fixtures`, and the
 `tool_environment(evidence)` context manager from the Python runner. Keep the

@@ -36,3 +36,8 @@ srcDir = "examples"
 name = "real-verso-workflow"
 srcDir = "examples"
 root = "RealWorkflowMain"
+
+[[lean_exe]]
+name = "isabelle-verso-workflow"
+srcDir = "examples"
+root = "IsabelleWorkflow"

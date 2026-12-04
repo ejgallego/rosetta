@@ -17,6 +17,14 @@ structure DiagnosticEvidence where
   coverage : String
   completion : Json := .null
   diagnostics : Array Lsp.Diagnostic
+  /-- Semantic spans in the admitted overlay. None requests standard LSP tokens. -/
+  tokens? : Option (Outcome (Array SemanticSpan)) := none
+
+/-- An analysis document and generated text enclosing the composed requests. -/
+structure AnalysisOverlay where
+  document : System.FilePath
+  preamble : String := ""
+  postamble : String := ""
 
 /-- Profiles supply valid project membership, reference syntax, and diagnostic
 readiness. No language switch or process defaults live in the analysis core.
@@ -33,6 +41,9 @@ structure ContextProfile where
   /-- The UTF-8 byte offset of a character inside the authored reference. -/
   referenceQueryOffset : String → Nat := fun _ => 0
   provenance : Json := .null
+  /-- Optionally allocate a document and its envelope for each analysis. The
+  factory runs during preparation. Paths follow the same rules as document. -/
+  makeOverlay? : Option (EIO ClientError AnalysisOverlay) := none
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
 
@@ -57,13 +68,14 @@ private structure Placement where
 
 private structure PreparedContext where
   profile : ContextProfile
+  document : System.FilePath
   projection : Projection
   placements : Array Placement
 
-private def prepare (profile : ContextProfile) (requests : Array Request) :
-    Except String PreparedContext := do
-  let mut pieces := #[]
-  let mut offset := 0
+private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
+    (requests : Array Request) : Except String PreparedContext := do
+  let mut pieces := #[.generated overlay.preamble]
+  let mut offset := overlay.preamble.utf8ByteSize
   let mut pending : Array (Request × Option (Nat × Lsp.Range)) := #[]
   for request in requests do
     let sourceIndex ← request.checkedSourceIndex
@@ -85,14 +97,19 @@ private def prepare (profile : ContextProfile) (requests : Array Request) :
       uri := request.key, source := sourceIndex, range })
     pieces := pieces.push (.generated (suffix ++ "\n"))
     offset := offset + request.text.utf8ByteSize + suffix.utf8ByteSize + 1
-  let projection ← compose pieces
+  let projection ← compose (pieces.push (.generated overlay.postamble))
   let placements ← pending.mapM fun (request, reference?) => do
     let reference? ← reference?.mapM fun (offset, range) => do
       let some position := projection.position? offset
         | throw "reference query offset is not an LSP character boundary"
       pure (position, range)
     return { request, reference? }
-  return { profile, projection, placements }
+  return { profile, document := overlay.document, projection, placements }
+
+private def prepareContext (profile : ContextProfile) (requests : Array Request) :
+    EIO ClientError PreparedContext := do
+  let overlay ← profile.makeOverlay?.getD (pure { document := profile.document })
+  EIO.ofExcept <| (prepare profile overlay requests).mapError ClientError.invalidInput
 
 private def attempt (action : EIO ClientError α) : EIO ClientError (Outcome α) := do
   try return .ok (← action)
@@ -166,9 +183,9 @@ private def ProjectedEvidence.addSpan (result : ProjectedEvidence) (projection :
 
 private def analyzeContext (client : Client) (prepared : PreparedContext) (options : AnalysisOptions) :
     EIO ClientError (Array RequestSnapshot × ContextObservation) := do
-  let ⟨profile, projection, placements⟩ := prepared
+  let ⟨profile, path, projection, placements⟩ := prepared
   options.checkCancelled
-  let path := if profile.document.isAbsolute then profile.document else client.config.root / profile.document
+  let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
   client.withDocument uri profile.languageId projection.text fun document => do
     options.checkCancelled
@@ -176,8 +193,14 @@ private def analyzeContext (client : Client) (prepared : PreparedContext) (optio
     options.checkCancelled
     let caps ← client.capabilities
     let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
-    let tokens ← attempt <| document.semanticTokens (timeoutMs := timeoutMs) (cancel? := options.cancel?)
-      (sourceIndex? := some projection.sourceIndex)
+    let tokens ← match evidence.tokens? with
+      | some outcome => do
+        if let .ok spans := outcome then
+          EIO.ofExcept <| (projection.sourceIndex.validateSemanticSpans spans).mapError ClientError.protocol
+        pure outcome
+      | none =>
+        attempt <| document.semanticTokens (timeoutMs := timeoutMs) (cancel? := options.cancel?)
+          (sourceIndex? := some projection.sourceIndex)
     options.checkCancelled
     let mut projected : ProjectedEvidence := {}
     for diagnostic in evidence.diagnostics do
@@ -242,8 +265,7 @@ private def preparePlan (profiles : Array ContextProfile) (requests : Array Requ
     options.checkCancelled
     let #[profile] := profiles.filter (·.key == context)
       | throw <| ClientError.invalidInput s!"expected one profile for context {context}"
-    let prepared ← EIO.ofExcept <|
-      (prepare profile (groups[context]?.getD []).reverse.toArray).mapError ClientError.invalidInput
+    let prepared ← prepareContext profile (groups[context]?.getD []).reverse.toArray
     plan := plan.push prepared
   return plan
 
@@ -274,7 +296,7 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
   unless unique.all (·.context == profile.key) do
     throw <| ClientError.invalidInput "analysis requests must match the session profile context"
   if unique.isEmpty then return ← checkedBundle { requests := #[], contexts := #[] } options
-  let prepared ← EIO.ofExcept <| (prepare profile unique).mapError ClientError.invalidInput
+  let prepared ← prepareContext profile unique
   let (snapshots, observation) ← analyzeContext client prepared options
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
