@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 import RosettaWorkflow.Support
 import RosettaProverProfiles
+import Rosetta.FileUri
 
 open Lean Rosetta Rosetta.ProverProfiles Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -38,7 +39,8 @@ private def checkedUri (bundle : Bundle) : EIO ClientError String := do
 
 private def request (context key text : String) (kind : RequestKind := .code) : Request :=
   { context, key, text, kind
-    origins := (text.splitOn "\n" |>.toArray).mapIdx fun line _ => ⟨"authored://isabelle", line, 0⟩ }
+    origins := Array.ofFn (n := (SourceIndex.ofString text).lineCount)
+      fun line => ⟨"authored://isabelle", line.val, 0⟩ }
 
 private def validate (bundle : Bundle) : EIO ClientError Unit := do
   discard <| checkedUri bundle
@@ -88,6 +90,13 @@ private def analyzeManual (config : IsabelleConfig) : EIO ClientError Bundle := 
     let finalUri ← checkedUri again
     check (first != badUri && badUri != finalUri && first != finalUri)
       "Isabelle repeated an overlay URI on the same connection"
+    check (#[first, badUri, finalUri].all (·.contains "/root%2Bdir/"))
+      "expected an encoded plus in the HOL overlay URIs"
+    for text in #["typedecl bare_ending\rtypedecl following", "typedecl bare_ending\r"] do
+      let rejected ← (analyzeWithClient client profile #[request "isabelle" "bare" text]).toBaseIO
+      check (match rejected with
+        | .error (.invalidInput message) => message.contains "bare CR"
+        | _ => false) "bare CR should be rejected before opening a theory"
     let termProfile ← isabelleProfile { config with termReferences := true } "term"
     let term := request "term" "successor" "Suc" .reference
     let terms ← analyzeWithClient client termProfile #[term]
@@ -96,9 +105,23 @@ private def analyzeManual (config : IsabelleConfig) : EIO ClientError Bundle := 
       | .ok (some hover), .ok #[target] =>
         hover.text.contains "Nat.Suc" && target.uri.endsWith "/src/HOL/Nat.thy"
       | _, _ => false) "Isabelle term reference did not resolve"
-    IO.println (Json.mkObj [("overlays", toJson #[first, badUri, finalUri]),
-      ("diagnostic", toJson badSnap.diagnostics)]).compress
+    IO.println (Json.mkObj [("holOverlays", toJson #[first, badUri, finalUri]),
+      ("diagnostic", toJson badSnap.diagnostics), ("bareCrRejected", toJson true)]).compress
     return valid
+
+private def analyzePure (config : IsabelleConfig) : EIO ClientError Unit := do
+  let profile ← isabelleProfile { config with logic := "Pure", imports := #["Pure"] } "pure"
+  let declaration := request "pure" "type" "typedecl zebra\r\n"
+  let bundle ← analyze #[profile] #[declaration]
+  let uri ← checkedUri bundle
+  let snapshot ← EIO.ofExcept <| (bundle.find declaration).mapError ClientError.protocol
+  check (snapshot.diagnostics.isEmpty && bundle.contexts.all (·.generatedDiagnostics.isEmpty))
+    "Pure theory had diagnostics"
+  check (match snapshot.tokens with
+    | .ok spans => spans.any (fun span =>
+        span.tokenType == "keyword" && span.range == ⟨⟨0, 0⟩, ⟨0, 8⟩⟩)
+    | _ => false) "missing Pure typedecl color in CRLF source"
+  IO.println (Json.mkObj [("pureOverlay", toJson uri), ("crlfAccepted", toJson true)]).compress
 
 private def exerciseClose (config : IsabelleConfig) (hang : Bool) : EIO ClientError Unit := do
   let profile ← isabelleProfile config "isabelle"
@@ -111,10 +134,13 @@ private def exerciseClose (config : IsabelleConfig) (hang : Bool) : EIO ClientEr
     let doc ← client.openDocument uri "isabelle" theory
     if hang then
       discard <| client.waitForNotification "PIDE/decoration" (fun params =>
-        params.getObjValD "uri" == toJson doc.uri &&
+        (params.getObjValAs? String "uri").toOption.any (sameDocumentUri doc.uri) &&
           ((params.getObjValAs? (Array Json) "entries").toOption.getD #[]).any (fun entry =>
             entry.getObjValD "type" == toJson "background_running1" &&
-              !((entry.getObjValAs? (Array Json) "content").toOption.getD #[]).isEmpty)) 12000
+              ((entry.getObjValAs? (Array Json) "content").toOption.getD #[]).any (fun item =>
+                match (item.getObjValAs? (Array Nat) "range").toOption with
+                | some #[1, start, endLine, stop] => endLine > 1 || start < stop
+                | _ => false))) 12000
     else
       -- The acceptance launcher records the leader of this Client's own group.
       let label ← IO.FS.readFile (config.root / "server.pid")
@@ -135,7 +161,8 @@ private def exerciseClose (config : IsabelleConfig) (hang : Bool) : EIO ClientEr
   let ms := (← IO.monoMsNow) - start
   IO.println (Json.mkObj [("mode", toJson (if hang then "hung" else "abrupt")),
     ("closeMs", toJson ms), ("reaped", toJson report.reaped), ("forced", toJson report.forced),
-    ("complete", toJson report.complete), ("errors", toJson report.errors)]).compress
+    ("complete", toJson report.complete), ("errors", toJson report.errors),
+    ("observedRunningMl", toJson (hang && experiment.isOk))]).compress
   EIO.ofExcept experiment
   check (report.reaped && ms < 10000) "Isabelle close did not reap the leader within the test bound"
 
@@ -145,7 +172,11 @@ open IsabelleWorkflow in
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["analyze", isabelle, root, output] =>
-    let bundle ← (analyzeManual { executable := isabelle, root }).toIO (IO.userError ∘ toString)
+    let config : IsabelleConfig := { executable := isabelle, root }
+    let bundle ← (do
+      let bundle ← analyzeManual config
+      analyzePure config
+      pure bundle).toIO (IO.userError ∘ toString)
     IO.FS.createDirAll output
     RosettaWorkflow.saveBundle (System.FilePath.mk output / "analysis.json") bundle
     RosettaWorkflow.renderDocument bundle document.toPart output

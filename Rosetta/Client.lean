@@ -336,11 +336,15 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
         unless s.stopWriter do set (← enqueue config s { payload, deadline })
     else if method == "textDocument/publishDiagnostics" then
       let params ← protocol <| fromJson? (α := Lsp.PublishDiagnosticsParams) params
-      -- Resolve only against paths captured at didOpen. Unversioned evidence
-      -- must use the wire URI, as it cannot identify an admitted version.
+      -- Unversioned evidence can vary the URI encoding of the admitted path.
+      -- Only versioned evidence can also address its canonical filesystem alias.
       let canonicalPath? := params.version?.bind fun _ => localFileUriPath? params.uri
       state.atomically do
-        modify fun s => match s.findOverlay? params.uri canonicalPath? with
+        modify fun s =>
+          let target? := (s.documents[params.uri]?.map (params.uri, ·)) <|>
+            s.documents.toList.find? (sameDocumentUri params.uri ·.1) <|>
+            s.findOverlay? params.uri canonicalPath?
+          match target? with
           | none => s
           | some (uri, doc) =>
             let doc := { doc with toOpenDocument := doc.toOpenDocument.publish params }

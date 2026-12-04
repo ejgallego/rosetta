@@ -1727,12 +1727,51 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
     check ((← IO.FS.readFile file) == "on disk") "analysis changed the project file"
   IO.println "Analysis projection, replay, root paths, budgets, cancellation and session reuse passed"
 
+private def isabelleDecorationChecks (server : String) : EIO ClientError Unit := do
+  let server ← IO.FS.realPath server
+  IO.FS.withTempDir fun temporary => do
+    let root := temporary / "root+dir"
+    IO.FS.createDir root
+    let profile ← Rosetta.ProverProfiles.isabelleProfile {
+      executable := "isabelle", root, readinessTimeoutMs := 1000 } "isabelle"
+    let profile := { profile with client := { profile.client with
+      command := "python3", args := #[server.toString]
+      initializationOptions := Json.mkObj [("mode", "isabelle")] } }
+    Client.withSession profile.client fun client => do
+      let code : Request := {
+        context := profile.key, key := "body", text := "typedecl ready"
+        origins := #[⟨"authored-isabelle", 0, 0⟩], kind := .code }
+      let run := fun (request : Request) =>
+        analyzeWithClient client profile #[request] { maxQueriesPerCodeBlock := 0 }
+      let bundle ← run code
+      let snapshot ← IO.ofExcept (bundle.find code)
+      check (match snapshot.tokens with
+        | .ok #[span] => span.tokenType == "keyword" && span.range == range 0 0 0 8
+        | _ => false) "Isabelle readiness lost decoration deltas or kept a replaced class"
+      check (snapshot.diagnostics.map (·.message) == #["plus diagnostic"] &&
+        snapshot.diagnostics.all (·.range == range 0 0 0 8))
+        "unversioned diagnostic lost the plus URI or accepted an unrelated resource"
+      for name in #["no_marker", "running"] do
+        check (← failsWith (run { code with text := "typedecl " ++ name })
+          (fun error => error matches .deadline "PIDE/decoration"))
+          s!"Isabelle readiness accepted an incomplete overlay in the {name} case"
+      let before ← client.request "test/isabelle-opens" .null
+      check (before == toJson (3 : Nat)) "expected three Isabelle didOpen notifications"
+      check (← failsWith (run { code with text := "typedecl rejected\r" })
+        (fun error => match error with
+          | .invalidInput message => message.contains "bare CR"
+          | _ => false)) "bare CR did not report invalid Isabelle source"
+      check ((← client.request "test/isabelle-opens" .null) == before)
+        "bare CR sent an Isabelle didOpen notification"
+  IO.println "Isabelle decoration readiness, plus URI diagnostics and bare CR rejection passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
     pureChecks
     bundleChecks
     (profileChecks *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
-      analysisFailureChecks server *> analysisChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
+      workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

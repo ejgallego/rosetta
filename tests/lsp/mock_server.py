@@ -141,6 +141,55 @@ def diagnostics(uri, version, message=None):
     }})
 
 
+def isabelle_decorations(document):
+    wire_uri = document["uri"]
+    uri = wire_uri.replace("%2B", "+")
+    assert "/root+dir/" in uri and uri != wire_uri
+    lines = document["text"].splitlines()
+    scenario = lines[1].removeprefix("typedecl ")
+    marker = re.fullmatch(r'term "([a-z0-9_]+) :: prop"', lines[-2])
+    assert marker and lines[-1] == "end"
+    marker_line = len(lines) - 2
+    marker_span = [marker_line, marker.start(1), marker_line, marker.end(1)]
+    other_uri = uri.rsplit("/", 1)[0] + "/Earlier.thy"
+
+    def publish(target, **changes):
+        entries = [{"type": key, "content": [{"range": span} for span in spans]}
+                   for key, spans in changes.items()]
+        send({"method": "PIDE/decoration", "params": {"uri": target, "entries": entries}})
+
+    classes = """text_main text_keyword1 text_keyword2 text_keyword3 text_quasi_keyword
+        text_improper text_operator text_tfree text_tvar text_free text_skolem text_bound
+        text_var text_inner_numeral text_inner_quoted text_inner_cartouche text_comment1
+        text_comment2 text_comment3 text_dynamic text_class_parameter text_antiquote
+        text_raw_text text_plain_text background_unprocessed1 background_running1
+        background_canceled text_overview_unprocessed text_overview_running""".split()
+    publish(uri, **dict.fromkeys(classes, []))
+    if scenario == "no_marker":
+        publish(uri, text_free=[[marker_line, 0, marker_line, 4]])
+        publish(other_uri, text_free=[marker_span])
+        return
+    publish(uri, background_running1=[[1, 0, 1, len(lines[1])]])
+    publish(uri, text_free=[marker_span])
+    if scenario == "running":
+        publish(other_uri, background_running1=[])
+        return
+    assert scenario == "ready"
+    publish(uri, text_keyword1=[[1, 0, 1, 4]])
+    publish(uri, text_keyword1=[[1, 0, 1, 8]])
+    extent = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 8}}
+    # Unversioned diagnostics may vary URI encoding. Aliases and distinct URI
+    # resources must leave the accepted evidence intact.
+    for target, message in [(uri, "plus diagnostic"),
+                            (uri.replace("/root+dir/", "/root+dir/./"), "dot segment"),
+                            (uri.replace("file://", "file://unrelated"), "remote file"),
+                            (uri + "?view=preview", "query URI"), (uri + "#preview", "fragment URI")]:
+        send({"method": "textDocument/publishDiagnostics", "params": {
+            "uri": target, "diagnostics": [{"range": extent, "message": message}],
+        }})
+    publish(uri, background_running1=[])
+
+
 def chat(request_id, stopped):
     while not stopped.wait(0.003):
         send({"method": "window/logMessage", "params": {"type": 3, "message": "busy"}})
@@ -457,6 +506,9 @@ while True:
         if mode in ("incremental", "scope"):
             assert document["uri"] not in documents
             documents[document["uri"]] = document["text"]
+        if mode == "isabelle":
+            isabelle_decorations(document)
+            continue
         if mode == "scope":
             uri = Path(unquote(urlsplit(document["uri"]).path)).resolve().as_uri()
             diagnostics(uri, document["version"], "current canonical warning")
@@ -584,6 +636,8 @@ while True:
         cancelled_requests.append(params["id"])
         if params["id"] in chatter:
             chatter[params["id"]].set()
+    elif method == "test/isabelle-opens" and mode == "isabelle":
+        reply(request_id, document_opens)
     elif method == "test/unversioned":
         send({"method": "textDocument/publishDiagnostics", "params": {
             "uri": params["uri"], "diagnostics": [],

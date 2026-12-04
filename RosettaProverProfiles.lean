@@ -139,7 +139,7 @@ private initialize isabelleSerial : Std.Mutex Nat ← Std.Mutex.new 0
 private def isabelleMarker (theory : String) : String := theory.toLower ++ "_complete"
 
 private def isabelleTrailer (theory : String) : String :=
-  s!"term \"{isabelleMarker theory} :: bool\"\nend\n"
+  s!"term \"{isabelleMarker theory} :: prop\"\nend\n"
 
 private def isabelleOverlay (root : System.FilePath) (imports : String) :
     EIO ClientError AnalysisOverlay := do
@@ -199,7 +199,8 @@ private def waitForIsabelle (doc : Document) (source : SourceIndex) (markerStart
     for message in messages.extract (cursor - dropped) messages.size do
       if message.getObjValD "method" != toJson decorationMethod then continue
       let params := message.getObjValD "params"
-      if params.getObjValD "uri" != toJson doc.uri then continue
+      unless (params.getObjValAs? String "uri").toOption.any (sameDocumentUri doc.uri) do
+        continue
       state ← EIO.ofExcept <| (decodeDecorations params state).mapError ClientError.protocol
     cursor? := some (dropped + messages.size)
     -- Each entry replaces a whole class. Empty idle classes alone can arrive
@@ -270,10 +271,15 @@ private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some tokens }
 
+private def validateIsabelleSource (text : String) : Except String Unit := do
+  unless (text.splitOn "\r").drop 1 |>.all (·.startsWith '\n') do
+    throw "Isabelle source has a bare CR line ending. Use LF or CRLF."
+
 /-- Analyze code inside a fresh theory with the given imports. Code requests
 contain theory commands. Reference requests contain a fact name or a term,
 according to termReferences. Each analysis gets a distinct file URI and a
-generated trailer whose semantic markup witnesses processing of that overlay. -/
+generated trailer whose semantic markup witnesses processing of that overlay.
+Isabelle2025-2 retains these theory models after didClose until the server exits. -/
 def isabelleProfile (config : IsabelleConfig) (key : String) : EIO ClientError ContextProfile := do
   unless !config.imports.isEmpty && config.imports.all (fun name =>
       !name.isEmpty && name.toList.all (fun c => c >= ' ' && c != '"' && c != '\\')) do
@@ -294,6 +300,7 @@ def isabelleProfile (config : IsabelleConfig) (key : String) : EIO ClientError C
     referencePrefix := if config.termReferences then "term \\<open>" else "thm "
     referenceSuffix := if config.termReferences then "\\<close>" else ""
     makeOverlay? := some (isabelleOverlay root imports)
+    validateSource := validateIsabelleSource
     provenance := config.provenance
     collectDiagnostics := fun doc cancel? => isabelleEvidence doc config.readinessTimeoutMs cancel? }
 

@@ -44,6 +44,8 @@ structure ContextProfile where
   /-- Optionally allocate a document and its envelope for each analysis. The
   factory runs during preparation. Paths follow the same rules as document. -/
   makeOverlay? : Option (EIO ClientError AnalysisOverlay) := none
+  /-- Check each authored source before opening the composed overlay. -/
+  validateSource : String → Except String Unit := fun _ => pure ()
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
 
@@ -78,6 +80,7 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
   let mut offset := overlay.preamble.utf8ByteSize
   let mut pending : Array (Request × Option (Nat × Lsp.Range)) := #[]
   for request in requests do
+    profile.validateSource request.text
     let sourceIndex ← request.checkedSourceIndex
     let range := sourceIndex.fullRange
     let beforeText := if request.kind == .reference then profile.referencePrefix else ""

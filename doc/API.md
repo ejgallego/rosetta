@@ -90,8 +90,10 @@ A direct call to `Document.semanticTokens` with a pre-cancelled token returns
 server's full or range method.
 
 The client accepts a versioned diagnostic under the canonical local file URI
-when the version matches the open overlay. An unversioned diagnostic must
-arrive under the original wire URI.
+when the version matches the open overlay. Unversioned diagnostics match the
+wire URI or the same decoded local path, including percent-encoded spellings
+such as `%2B` for `+`. Matching an unversioned diagnostic uses no filesystem
+resolution or dot-segment normalization.
 
 ### Client and document operations
 
@@ -325,7 +327,9 @@ enclosing text chosen at preparation time. Its `AnalysisOverlay` provides
 `document`, `preamble` and `postamble`. The path follows the same resolution
 rules as `ContextProfile.document`. Coordinates in the envelope are generated
 source, so they can appear in the context's generated diagnostics and are
-outside authored request ranges.
+outside authored request ranges. Set `ContextProfile.validateSource` to check
+each authored input during preparation. A failed check returns
+`ClientError.invalidInput` before the overlay opens.
 
 Each `SourceRange` stores its immutable `SourceIndex`. To split a file into
 many pieces, construct that index once and pass it to each slice. A second
@@ -370,8 +374,13 @@ Isabelle to build it at startup.
 
 Each context analysis sends its code and reference commands in a synthetic
 `theory … imports … begin … end` overlay at a fresh URI below `root`. The
-profile creates no theory file. Supply body commands in `lspCode` and keep
-local declarations in scope for the later references. A reference is passed
+profile creates no theory file. Isabelle2025-2 keeps these models after
+`didClose`, so repeated `analyzeWithClient` calls accumulate theories until
+the server exits. Use bounded sessions for repeated analysis.
+
+Supply body commands in `lspCode` and keep local declarations in scope for
+later references. The profile accepts LF and CRLF and rejects bare CR before
+opening the theory. A reference is passed
 to `thm` by default, so a qualified fact name such as `HOL.if_True` works.
 A context with `termReferences := true` passes references to
 `term \<open>…\<close>`, for example `Suc`. These queries use the syntax and

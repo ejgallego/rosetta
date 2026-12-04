@@ -84,7 +84,9 @@ Both profiles forward cancellation through their waits and requests.
 The same library provides `isabelleProfile config key` for Isabelle2025-2.
 Supply an Isabelle executable and project directory in `IsabelleConfig`.
 With the defaults it loads the built `HOL` session and imports `Main`. Write
-theory commands in `lspCode` and omit the outer `theory … begin … end`.
+theory commands in `lspCode` using LF or CRLF and omit the outer
+`theory … begin … end`. For Pure theories, set `logic := "Pure"` and
+`imports := #["Pure"]`.
 In `lspRef`, write a fact name such as `HOL.if_True` for a `thm` query, or set
 `termReferences := true` for term expressions such as `Suc`. The profile
 generates a fresh theory overlay and uses Isabelle's semantic decorations,

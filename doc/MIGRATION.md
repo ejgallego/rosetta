@@ -220,7 +220,18 @@ The saved bundle supports offline Manual replay with the usual
 Existing profiles retain their behavior. A profile supplying live semantic
 spans can set `DiagnosticEvidence.tokens?`, and a profile needing a new
 overlay URI or generated envelope can set `ContextProfile.makeOverlay?`.
-Both fields default to `none`. Bundle revision 2 is unchanged.
+Both fields default to `none`. The optional source validation behavior is
+configured with `ContextProfile.validateSource`, which accepts all input by
+default. The Isabelle profile uses it to reject bare CR before opening an
+overlay. Use LF or CRLF for Isabelle authored source. Bundle revision 2 is
+unchanged.
+
+Unversioned diagnostics from a local file server can now use a different
+percent-encoding of the admitted path. Canonical filesystem alias matching
+still requires a versioned diagnostic.
+
+Isabelle2025-2 retains theory models after `didClose`. Repeated
+`analyzeWithClient` calls occupy a new model each time until the server exits.
 
 The Isabelle server can launch Poly/ML in a separate Linux process group.
 Rosetta bounds close and only signals its server group. Use a supervisor if

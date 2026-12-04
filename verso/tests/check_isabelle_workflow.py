@@ -65,8 +65,8 @@ def main():
     live, replay = output / "live", output / "replay"
     with _supervisor() as check_interrupted:
         with tempfile.TemporaryDirectory(prefix="rosetta-isabelle-") as directory:
-            root = Path(directory)
-            (root / "user").mkdir()
+            root = Path(directory) / "root+dir"
+            (root / "user").mkdir(parents=True)
             wrapper = root / "isabelle"
             wrapper.write_text(LAUNCHER)
             wrapper.chmod(0o700)
@@ -76,6 +76,8 @@ def main():
                                 check_interrupted, timeout=160)
             if status:
                 raise RuntimeError(f"Isabelle live workflow failed; see {output / 'live.stderr'}")
+            observations = dict(item for line in (output / "live.stdout").read_text().splitlines()
+                                if line.startswith("{") for item in json.loads(line).items())
             faults = [fault(exe, mode, wrapper, root, env, output, check_interrupted)
                       for mode in ("hung", "abrupt")]
         with tempfile.TemporaryDirectory(prefix="rosetta-isabelle-offline-") as empty_path:
@@ -97,7 +99,7 @@ def main():
             raise RuntimeError(f"{mode} did not render the saved hover evidence")
     (output / "acceptance.json").write_text(json.dumps({
         "isabelle": release, "identifier": identifier, "byteIdenticalManualReplay": True,
-        "offlineWithEmptyPath": True, "faults": faults,
+        "offlineWithEmptyPath": True, "observations": observations, "faults": faults,
     }, indent=2) + "\n")
     print(f"Isabelle profile and byte-identical offline Manual replay passed: {output}")
 

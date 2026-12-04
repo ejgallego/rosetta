@@ -37,8 +37,8 @@ jobs:
           auto-config: false
           build: true
           test: true
-      - name: Build the real prover Manual example
+      - name: Build the real prover Manual examples
         working-directory: verso
-        run: nice -n 10 lake build real-verso-workflow
+        run: nice -n 10 lake build real-verso-workflow isabelle-verso-workflow
       - name: Check pinned Git consumers and isolation
         run: python3 tests/check_packages.py
