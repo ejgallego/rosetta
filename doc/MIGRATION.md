@@ -226,9 +226,10 @@ default. The Isabelle profile uses it to reject bare CR before opening an
 overlay. Use LF or CRLF for Isabelle authored source. Bundle revision 2 is
 unchanged.
 
-Unversioned diagnostics from a local file server can now use a different
-percent-encoding of the admitted path. Canonical filesystem alias matching
-still requires a versioned diagnostic.
+Unversioned diagnostics from a local file server can use a different
+percent-encoding of the admitted path when it identifies a single overlay.
+For a diagnostic with a version and a different wire URI, Rosetta matches
+the version as well as the decoded or captured canonical path.
 
 Isabelle2025-2 retains theory models after `didClose`. Repeated
 `analyzeWithClient` calls occupy a new model each time until the server exits.

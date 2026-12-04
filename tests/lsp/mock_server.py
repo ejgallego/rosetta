@@ -638,6 +638,9 @@ while True:
             chatter[params["id"]].set()
     elif method == "test/isabelle-opens" and mode == "isabelle":
         reply(request_id, document_opens)
+    elif method == "test/publish-diagnostics":
+        send({"method": "textDocument/publishDiagnostics", "params": params})
+        reply(request_id, True)
     elif method == "test/unversioned":
         send({"method": "textDocument/publishDiagnostics", "params": {
             "uri": params["uri"], "diagnostics": [],

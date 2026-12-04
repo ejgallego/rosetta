@@ -133,6 +133,20 @@ private def State.findOverlay? (s : State) (uri : String) (filePath? : Option Sy
       if doc.filePath? == some filePath then return some (openUri, doc)
   return none
 
+private def State.findDiagnosticOverlay? (s : State) (uri : String) (version? : Option Int) :
+    Option (String × Overlay) := Id.run do
+  if let some doc := s.documents[uri]? then return some (uri, doc)
+  -- A versioned diagnostic can also address the canonical path captured at didOpen.
+  let canonicalPath? := version?.bind fun _ => localFileUriPath? uri
+  let mut target? := none
+  for (openUri, doc) in s.documents do
+    if version?.any (· != doc.version) then continue
+    unless sameDocumentUri uri openUri || canonicalPath?.any (fun path => doc.filePath? == some path) do
+      continue
+    if target?.isSome then return none
+    target? := some (openUri, doc)
+  return target?
+
 private def checkDocument (s : State) (document? : Option (String × Int)) : EIO ClientError Unit := do
   if let some (uri, expected) := document? then
     discard <| checkedQueryDocument s uri expected
@@ -336,15 +350,8 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
         unless s.stopWriter do set (← enqueue config s { payload, deadline })
     else if method == "textDocument/publishDiagnostics" then
       let params ← protocol <| fromJson? (α := Lsp.PublishDiagnosticsParams) params
-      -- Unversioned evidence can vary the URI encoding of the admitted path.
-      -- Only versioned evidence can also address its canonical filesystem alias.
-      let canonicalPath? := params.version?.bind fun _ => localFileUriPath? params.uri
       state.atomically do
-        modify fun s =>
-          let target? := (s.documents[params.uri]?.map (params.uri, ·)) <|>
-            s.documents.toList.find? (sameDocumentUri params.uri ·.1) <|>
-            s.findOverlay? params.uri canonicalPath?
-          match target? with
+        modify fun s => match s.findDiagnosticOverlay? params.uri params.version? with
           | none => s
           | some (uri, doc) =>
             let doc := { doc with toOpenDocument := doc.toOpenDocument.publish params }

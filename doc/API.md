@@ -89,11 +89,12 @@ A direct call to `Document.semanticTokens` with a pre-cancelled token returns
 `ClientError.cancelled "textDocument/semanticTokens"` before choosing the
 server's full or range method.
 
-The client accepts a versioned diagnostic under the canonical local file URI
-when the version matches the open overlay. Unversioned diagnostics match the
-wire URI or the same decoded local path, including percent-encoded spellings
-such as `%2B` for `+`. Matching an unversioned diagnostic uses no filesystem
-resolution or dot-segment normalization.
+Diagnostics use an exact wire URI when present. For other URIs, versioned
+diagnostics require a unique overlay at that version with either the same
+decoded local path or the canonical path captured when it opened.
+Unversioned diagnostics require a unique match on the decoded path,
+including percent-encoded spellings such as `%2B` for `+`. This match uses
+no filesystem resolution or dot-segment normalization.
 
 ### Client and document operations
 

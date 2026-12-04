@@ -1362,6 +1362,57 @@ private def documentIdentityChecks (client : Client) (uri alias : String) : EIO 
   checkAnalysisOverlay winner "competing overlay"
   winner.close
 
+private def diagnosticRoutingChecks (client : Client) : EIO ClientError Unit := do
+  let root := client.config.root / "diagnostic-routing"
+  IO.FS.createDir root
+  let other := root / "other"
+  IO.FS.writeFile other "replacement"
+  let replaceTarget := fun path => IO.FS.removeFile path *> createSymlink other path
+  let publish := fun uri (version? : Option Int) (message : String) =>
+    discard <| client.request "test/publish-diagnostics" (Json.mkObj [
+      ("uri", toJson uri), ("version", toJson version?),
+      ("diagnostics", toJson #[({ range := range 0 0 0 1, message } : Lsp.Diagnostic)])])
+  let checkSnapshot := fun (document : Document) version? message => do
+    let snapshot ← document.diagnostics
+    check (snapshot.any fun evidence =>
+      evidence.version? == version? && evidence.diagnostics.map (·.message) == #[message])
+      s!"expected {message} for {document.uri}, got {toJson snapshot}"
+  let file := root / "plain+file"
+  let alias := root / "alias"
+  let encoded := System.Uri.pathToUri file
+  let literal := encoded.replace "%2B" "+"
+  IO.FS.writeFile file "original"
+  createSymlink file alias
+  client.withDocument (System.Uri.pathToUri alias) "test" "first" fun first => do
+    replaceTarget file
+    client.withDocument encoded "test" "second" fun second => do
+      check (encoded != literal && first.version != second.version) "expected distinct URI spellings and versions"
+      publish literal (some second.version) "lexical version"
+      checkSnapshot second (some second.version) "lexical version"
+      publish literal (some first.version) "canonical version"
+      checkSnapshot first (some first.version) "canonical version"
+      checkSnapshot second (some second.version) "lexical version"
+      publish encoded (some first.version) "stale exact URI"
+      checkSnapshot first (some first.version) "canonical version"
+      checkSnapshot second (some second.version) "lexical version"
+
+  let file := root / "shared+path"
+  let upper := System.Uri.pathToUri file
+  let lower := upper.replace "%2B" "%2b"
+  let literal := upper.replace "%2B" "+"
+  check (upper != lower && upper != literal && lower != literal) "expected three spellings of the same path"
+  IO.FS.writeFile file "original"
+  client.withDocument upper "test" "first" fun first => do
+    replaceTarget file
+    client.withDocument literal "test" "second" fun second => do
+      publish upper none "first exact URI"
+      publish literal none "second exact URI"
+      publish lower none "ambiguous URI"
+      checkSnapshot first none "first exact URI"
+      checkSnapshot second none "second exact URI"
+    publish lower none "unique URI"
+    checkSnapshot first none "unique URI"
+
 private def danglingDocumentChecks (config : ClientConfig) : EIO ClientError Unit := do
   let root := config.root
   let target := root / "src/dangling-target.rs"
@@ -1668,6 +1719,7 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
       suppliedTokensChecks client profile code reference
       analysisAliasChecks client withoutDiagnostics code reference
       documentIdentityChecks client uri (System.Uri.pathToUri (root / "src/./lib.rs"))
+      diagnosticRoutingChecks client
       danglingDocumentChecks client.config
       analysisBudgetChecks client withoutDiagnostics code reference
       let cancel ← Std.CancellationToken.new
