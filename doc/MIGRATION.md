@@ -238,3 +238,20 @@ The Isabelle server can launch Poly/ML in a separate Linux process group.
 Rosetta bounds close and only signals its server group. Use a supervisor if
 your deployment also needs escaped descendants reaped after server failure.
 See the [Isabelle profile API](API.md#isabelle-profile).
+
+## Relocatable Manual sources
+
+Pass the canonical absolute author's workspace path as the first argument
+to `VersoRosetta.collect sourceRoot part` and
+`VersoRosetta.enrich sourceRoot bundle part`. From the author's Lake package
+directory, obtain it with `sourceRoot ← IO.FS.realPath "."`. The bridge
+validates this path and each compiled relative path during collection and
+replay. Rebuild Manuals compiled with the previous pending payload format.
+The generic HTML helpers `sourceHtml`, `codeHtml` and `referenceHtml` now
+take the source text directly. Pass `request.text` at existing call sites.
+
+Compiled Manuals store their authored line starts in one string and resolve
+file URIs at collection or enrichment time. A second checkout can reuse
+the compiled Manual from Lake's artifact cache. Bundle revision 2 is unchanged.
+Since bundles still store exact resolved URIs, regenerate a bundle before
+replay at a different source root.

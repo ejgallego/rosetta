@@ -107,10 +107,18 @@ parent directory within the Git checkout. For local development use
 `require «verso-rosetta» from "/path/to/rosetta/verso"`.
 
 `import VersoRosetta` registers the experimental `lspCode` block and `lspRef`
-role for Manual documents. `VersoRosetta.collect` gathers inert requests;
-`Rosetta.analyze` performs the explicit IO stage; `VersoRosetta.enrich` attaches
-accepted results before ordinary HTML/TeX rendering. Compilation and offline
-enrichment do not start servers.
+role for Manual documents. Read `sourceRoot ← IO.FS.realPath "."` when running
+from the author's Lake package directory. Pass that absolute directory to
+`VersoRosetta.collect sourceRoot part` to gather requests, then run
+`Rosetta.analyze` for the live IO stage. Call
+`VersoRosetta.enrich sourceRoot bundle part` before ordinary HTML or TeX rendering.
+Compilation and offline enrichment do not start servers.
+
+Compiled intent records workspace-relative source paths and a compact line map.
+A fresh checkout can reuse these modules with `LAKE_ARTIFACT_CACHE=true` and
+resolve authored locations against its own source root. Source files must be
+inside the canonical directory from which they are elaborated. Synthetic buffers
+use a non-file URI.
 
 Logical `(context, key)` identities cannot collide through punctuation. Repeated
 inclusions share snapshots and receive distinct Verso IDs. Definition links use
@@ -119,8 +127,11 @@ multi-page output. The renderer remains usable by other genres through explicit
 ID attributes and a local-link resolver.
 
 Saved bundles use revision 2; regenerate older bundles. Replay matches exact
-compiled requests, including authored file URIs, and does not verify external
-project freshness. Profiles may record caller-owned provenance for review.
+requests, including resolved authored file URIs. Regenerate the bundle when
+moving to a different source root. Replay does not verify external project freshness. Profiles may record caller-owned provenance for review.
+
+Run the two-checkout artifact-cache regression from a clean commit with
+`python3 verso/tests/check_artifact_relocation.py`.
 
 See the shared [API guide](../doc/API.md). Both packages are covered by the
 repository's [Apache 2.0 license](../LICENSE).

@@ -69,15 +69,15 @@ private def hoverContent (query : QuerySnapshot) : Html :=
 
 /-- Render source from ranged overlays without encoding foreign identifiers as
 Lean constants. Hover HTML is escaped before entering Verso's shared table. -/
-def sourceHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnapshot)
+def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (localLink : String → Option String := fun _ => none) :
     Code.HighlightHtmlM g Html := do
-  let mut boundaries := #[0, request.text.utf8ByteSize]
+  let mut boundaries := #[0, text.utf8ByteSize]
   let tokens := snapshot?.map (fun snapshot => match snapshot.tokens with
     | .ok tokens => tokens | _ => #[]) |>.getD #[]
   let queries := snapshot?.map (·.queries) |>.getD #[]
   let diagnostics := snapshot?.map (·.diagnostics) |>.getD #[]
-  let sourceIndex := SourceIndex.ofString request.text
+  let sourceIndex := SourceIndex.ofString text
   -- Convert each overlay exactly once; the sweep below uses only byte ranges.
   let withBytes := fun (range : Lsp.Range) => sourceIndex.byteRange? range
   let tokens := tokens.filterMap fun token => (withBytes token.range).map (token, ·)
@@ -93,7 +93,7 @@ def sourceHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSn
   for index in [:points.size - 1] do
     let start := points[index]!
     let stop := points[index + 1]!
-    let text := String.Pos.Raw.extract request.text ⟨start⟩ ⟨stop⟩
+    let text := String.Pos.Raw.extract text ⟨start⟩ ⟨stop⟩
     let style := (tokens.find? (fun (_, range) => covers range start stop)).map
       (fun (token, _) => tokenClass token.tokenType) |>.getD "lsp-token"
     let error := diagnostics.any fun (diagnostic, range) =>
@@ -120,7 +120,7 @@ def diagnosticsHtml (snapshot : RequestSnapshot) : Html :=
       let whereText := origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
       Html.element "li" #[] (.text (diagnostic.message ++ whereText))
 
-def codeHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnapshot)
+def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
     Code.HighlightHtmlM g Html := do
   let status := match snapshot? with
@@ -132,13 +132,13 @@ def codeHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnap
       | .failed message => s!"Highlighting failed: {message}"
   return Html.element "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
     if status.isEmpty then .empty else Html.element "p" #[("class", "lsp-status")] (.text status),
-    Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← sourceHtml request snapshot? localLink),
+    Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← sourceHtml text snapshot? localLink),
     snapshot?.map diagnosticsHtml |>.getD .empty]
 
-def referenceHtml {g : Doc.Genre} (request : Request) (snapshot? : Option RequestSnapshot)
+def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
     Code.HighlightHtmlM g Html := do
   return Html.element "code" (attrs ++ #[("class", "hl lsp lsp-reference")])
-    (← sourceHtml request snapshot? localLink)
+    (← sourceHtml text snapshot? localLink)
 
 end VersoRosetta

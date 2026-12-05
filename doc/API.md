@@ -141,8 +141,9 @@ only the latter carry a versioned document handle.
 
 Source composition (`compose`, `Projection.mapRange`), portable bundle
 validation/matching (`Bundle.validate`, `Bundle.find`), and the Verso bridge
-retain their existing responsibilities. The current `VersoRosetta.collect` and
-`VersoRosetta.enrich` entry points operate on Manual parts and remain pure.
+retain their existing responsibilities. `VersoRosetta.collect sourceRoot part`
+and `VersoRosetta.enrich sourceRoot bundle part` are pure operations on Manual
+parts. Both take an absolute source root.
 
 ## Workspace symbols and source excerpts
 
@@ -339,15 +340,24 @@ version of the file gets its own index, even if the URI is the same.
 `ContextProfile.provenance : Json` is caller-owned evidence copied into the
 context observation. It can record project revision, server version and profile
 identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches exact requests, including authored source URIs. Moving the author
-checkout can require recompilation and reanalysis. A JSON-serializable bundle is
-not a location-independent cache or a certificate that dependencies are unchanged.
+Replay matches exact requests, including authored source URIs. A move to a new
+source root requires a new analysis bundle. Replay does not verify dependencies.
+
+The compiled Manual records a POSIX path relative to the canonical working
+directory used for elaboration, plus a compact map of UTF-16 line starts. Real
+files outside that directory are rejected. Give `collect` and `enrich` the
+absolute path of the corresponding directory in the runtime checkout. In IO,
+use `IO.FS.realPath "."` when running from that directory. The bridge validates
+relative paths and reconstructs file URIs without reading the filesystem.
+Synthetic elaboration buffers use `authored:///<input>`. Lake can reuse the
+compiled Manual across checkouts with `LAKE_ARTIFACT_CACHE=true`.
 
 The Manual bridge uses collision-free `(context, key)` logical identities and
 Verso's occurrence IDs/page registry. Repeated inclusions share analysis but get
 unique HTML IDs; local definition links select the first occurrence in traversal
-order and work across pages. Other genres can supply their own ID attributes and
-`localLink : String → Option String` to the generic renderer. No filesystem links
+order and work across pages. The generic renderer takes source text and an
+optional snapshot. Other genres can supply ID attributes and
+`localLink : String → Option String`. No filesystem links
 are emitted for external targets. Hover text is escaped before entering Verso's
 shared hover table; successful analysis adds no per-block status paragraph.
 

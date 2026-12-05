@@ -21,9 +21,9 @@ def loadBundle (file : System.FilePath) : IO Bundle := do
   return bundle
 
 /-- Offline rendering consults only saved evidence and compiled requests. -/
-def renderDocument (bundle : Bundle) (document : Part Genre.Manual)
+def renderDocument (sourceRoot : System.FilePath) (bundle : Bundle) (document : Part Genre.Manual)
     (output : System.FilePath) (features : HtmlFeatures := {}) : IO UInt32 := do
-  let enriched ← IO.ofExcept <| enrich bundle document
+  let enriched ← IO.ofExcept <| enrich sourceRoot bundle document
   manualMain enriched (options := []) (config := {
     destination := output, emitHtmlSingle := .immediately, emitHtmlMulti := .immediately
     features })

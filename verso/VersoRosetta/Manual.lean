@@ -10,23 +10,76 @@ namespace VersoRosetta
 open Lean Lean.Elab Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual Rosetta
 open Verso.Genre (Manual)
 
+/-- Compiled intent stores one workspace-relative path and a compact line map. -/
+structure PendingRequest where
+  key : String
+  context : String
+  kind : RequestKind
+  text : String
+  sourcePath? : Option String
+  lineStarts : String
+deriving ToJson, FromJson
+
+deriving instance Quote for RequestKind
+deriving instance Quote for PendingRequest
+
+private def validateSourcePath (path : String) : Except String Unit := do
+  let hasDrivePrefix := match (path.take 2).toString.toList with
+    | [drive, ':'] => drive.isAlpha
+    | _ => false
+  if hasDrivePrefix || (System.FilePath.mk path).isAbsolute || path.contains '\\' ||
+      path.contains '\x00' || (path.splitOn "/").any (fun part => part.isEmpty || part == "." || part == "..") then
+    throw s!"invalid workspace-relative authored source path: {repr path}"
+
+private def validateSourceRoot (sourceRoot : System.FilePath) : Except String Unit := do
+  unless sourceRoot.isAbsolute do throw "authored source root must be absolute"
+
+private def PendingRequest.toRequest (pending : PendingRequest) (sourceRoot : System.FilePath) :
+    Except String Request := do
+  let uri ← match pending.sourcePath? with
+    | none => pure "authored:///<input>"
+    | some path => do
+      validateSourcePath path
+      let root := sourceRoot.normalize
+      let file := if root.toString.endsWith System.FilePath.pathSeparator then
+          System.FilePath.mk (root.toString ++ path)
+        else root / path
+      pure (System.Uri.pathToUri file)
+  let entries := pending.lineStarts.splitOn ";"
+  unless entries.length == (SourceIndex.ofString pending.text).lineCount do
+    throw s!"invalid authored line count: {pending.key}"
+  let origins ← entries.toArray.mapM fun entry => do
+    let [line, character] := entry.splitOn ":"
+      | throw s!"invalid authored line start: {repr entry}"
+    let some line := line.toNat? | throw s!"invalid authored line start: {repr entry}"
+    let some character := character.toNat? | throw s!"invalid authored line start: {repr entry}"
+    pure ({ uri, line, character } : LineOrigin)
+  return {
+    key := pending.key, context := pending.context, kind := pending.kind
+    text := pending.text, origins }
+
 /-- Each phase owns the request exactly once, including its source text. -/
 inductive Payload where
-  | pending (request : Request)
+  | pending (request : PendingRequest)
   | analyzed (snapshot : RequestSnapshot)
 deriving ToJson, FromJson
 
-def Payload.request : Payload → Request
-  | .pending request => request
-  | .analyzed snapshot => snapshot.request
+private def Payload.toRequest (payload : Payload) (sourceRoot : System.FilePath) : Except String Request :=
+  match payload with
+  | .pending request => request.toRequest sourceRoot
+  | .analyzed snapshot => pure snapshot.request
+
+private def Payload.key : Payload → String
+  | .pending request => request.key
+  | .analyzed snapshot => snapshot.request.key
+
+private def Payload.text : Payload → String
+  | .pending request => request.text
+  | .analyzed snapshot => snapshot.request.text
 
 def Payload.snapshot? : Payload → Option RequestSnapshot
   | .pending _ => none
   | .analyzed snapshot => some snapshot
-
-deriving instance Quote for LineOrigin
-deriving instance Quote for RequestKind
-deriving instance Quote for Request
 
 /-- Logical identity is independent of delimiters and rendered occurrences. -/
 def requestKey (context key : String) : String := (toJson (context, key)).compress
@@ -44,10 +97,10 @@ private def registerRequest (id : InternalId) (data : Json) : ReaderT TraverseCo
     | .ok payload => pure payload
     | .error message => Verso.reportError message; return
   let path ← (·.path) <$> read
-  discard <| externalTag id path s!"rosetta-{payload.request.key}"
+  discard <| externalTag id path s!"rosetta-{payload.key}"
   modify fun state =>
-    if (state.getDomainObject? requestDomain payload.request.key).isSome then state
-    else state.saveDomainObject requestDomain payload.request.key id
+    if (state.getDomainObject? requestDomain payload.key).isSome then state
+    else state.saveDomainObject requestDomain payload.key id
 
 block_extension Block.lspContexts (contexts : Array ContextObservation) where
   data := toJson contexts
@@ -69,7 +122,7 @@ block_extension Block.lspContexts (contexts : Array ContextObservation) where
     | .ok contexts => go (.para #[.text <| String.intercalate "\n" <|
         contexts.toList.map (fun context => s!"{context.key}: {context.diagnosticCoverage}")])
 
-block_extension Block.lspCode (request : Request) via withHighlighting where
+block_extension Block.lspCode (request : PendingRequest) via withHighlighting where
   data := toJson (Payload.pending request)
   traverse id data _ := do
     registerRequest id data
@@ -81,12 +134,12 @@ block_extension Block.lspCode (request : Request) via withHighlighting where
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| codeHtml (g := Manual) payload.request payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| codeHtml (g := Manual) payload.text payload.snapshot? (state.htmlId id) (localLink state)
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
-      let code ← go (.code payload.request.text)
+      let code ← go (.code payload.text)
       let diagnostics ← match payload.snapshot? with
         | none => pure Verso.Output.TeX.empty
         | some snapshot =>
@@ -94,7 +147,7 @@ block_extension Block.lspCode (request : Request) via withHighlighting where
             snapshot.diagnostics.toList.map (·.message)])
       return code ++ diagnostics
 
-inline_extension Inline.lspReference (request : Request) via withHighlighting where
+inline_extension Inline.lspReference (request : PendingRequest) via withHighlighting where
   data := toJson (Payload.pending request)
   traverse id data _ := do
     registerRequest id data
@@ -106,11 +159,11 @@ inline_extension Inline.lspReference (request : Request) via withHighlighting wh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| referenceHtml (g := Manual) payload.request payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| referenceHtml (g := Manual) payload.text payload.snapshot? (state.htmlId id) (localLink state)
   toTeX := some <| fun go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
-    | .ok payload => go (.code payload.request.text)
+    | .ok payload => go (.code payload.text)
 
 structure CodeConfig where
   key : String
@@ -140,10 +193,26 @@ private def getAuthoredSourceIndex (source : String) : DocElabM SourceIndex := d
   modifyEnv fun env => authoredSourceIndex.setState env (some index)
   return index
 
-private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String × Array LineOrigin) := do
+private def authoredSourcePath : DocElabM (Option String) := do
+  let fileName ← getFileName
+  if fileName.startsWith '<' && fileName.endsWith '>' then return none
+  let root ← IO.FS.realPath (← IO.currentDir)
+  let file ← IO.FS.realPath fileName
+  let parts := root.components
+  let parts := if parts.getLast? == some "" then parts.dropLast else parts
+  let some relative := parts.isPrefixOf? file.components
+    | throwError "authored source file {file} is outside the workspace directory {root}"
+  let path := String.intercalate "/" relative
+  match validateSourcePath path with
+  | .ok () => return some path
+  | .error message => throwError message
+
+private def encodeLineStart (position : Lsp.Position) : String :=
+  s!"{position.line}:{position.character}"
+
+private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String × String) := do
   let some rawRange := contents.raw.getRange? | throwError "LSP code requires source positions"
   let fileMap ← getFileMap
-  let uri := (System.Uri.pathToUri (← getFileName) : String)
   let raw := rawRange.start.extract fileMap.source rawRange.stop
   let text := contents.getVersoCodeBlock
   let rawIndex := SourceIndex.ofString raw
@@ -151,7 +220,7 @@ private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String �
   let fileIndex ← getAuthoredSourceIndex fileMap.source
   unless rawIndex.lineCount == textIndex.lineCount do
     throwError "code source projection has different line counts"
-  let mut origins := #[]
+  let mut lineStarts := #[]
   for line in [:textIndex.lineCount] do
     let some (rawStart, rawStop) := rawIndex.lineByteRange? line
       | throwError "code projection has an invalid authored line"
@@ -164,17 +233,17 @@ private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String �
     unless removedIndent.all Char.isWhitespace do throwError "code projection removed non-whitespace source"
     let offset := rawRange.start.byteIdx + rawStart + removedIndent.utf8ByteSize
     let some position := fileIndex.position? offset | throwError "invalid authored code offset"
-    origins := origins.push { uri, line := position.line, character := position.character }
-  return (text, origins)
+    lineStarts := lineStarts.push (encodeLineStart position)
+  return (text, String.intercalate ";" lineStarts.toList)
 
 /-- Experimental syntax: compilation records intent and never starts a server. -/
 @[code_block]
 def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do
-    let (text, origins) ← codeSource contents
-    let request : Request := {
+    let (text, lineStarts) ← codeSource contents
+    let request : PendingRequest := {
       key := requestKey config.context config.key, context := config.context
-      kind := .code, text, origins }
+      kind := .code, text, sourcePath? := ← authoredSourcePath, lineStarts }
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
 /-- Named references are compiled as inert requests in an explicitly named scope. -/
@@ -193,11 +262,10 @@ def lspRef : RoleExpanderOf ReferenceConfig
     let sourceIndex ← getAuthoredSourceIndex fileMap.source
     let some position := sourceIndex.position? (range.start.byteIdx + 1)
       | throwError "invalid authored reference offset"
-    let request : Request := {
+    let request : PendingRequest := {
       key := requestKey config.context config.key, context := config.context
-      kind := .reference, text
-      origins := #[{ uri := (System.Uri.pathToUri (← getFileName) : String),
-                     line := position.line, character := position.character }] }
+      kind := .reference, text, sourcePath? := ← authoredSourcePath
+      lineStarts := encodeLineStart position }
     ``(Inline.other (Inline.lspReference $(quote request)) #[])
 
 /-- Transform extension children as well as ordinary blocks. Other extensions'
@@ -230,21 +298,28 @@ private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload →
     content := ← part.content.mapM (·.rewriteOtherM onInline onBlock)
     subParts := ← part.subParts.mapM (mapPartM f) }
 
-def collect (part : Part Manual) : Except String (Array Request) := do
+/-- Resolve compiled authored paths relative to an absolute source root. -/
+def collect (sourceRoot : System.FilePath) (part : Part Manual) : Except String (Array Request) := do
+  validateSourceRoot sourceRoot
   let action := mapPartM (m := StateT (Array Request) (Except String)) (fun payload => do
-    modify (·.push payload.request)
+    let request ← payload.toRequest sourceRoot
+    modify (·.push request)
     return payload) part
   return (← action.run #[]).2
 
-/-- Replay accepted snapshots against exactly matching compiled requests.
-This is an explicit offline artifact operation, not an automatic cache lookup. -/
-def enrich (bundle : Bundle) (part : Part Manual) : Except String (Part Manual) := do
+/-- Resolve compiled requests under the source root used for analysis, and attach
+matching snapshots for offline replay. -/
+def enrich (sourceRoot : System.FilePath) (bundle : Bundle) (part : Part Manual) :
+    Except String (Part Manual) := do
+  validateSourceRoot sourceRoot
   bundle.validate
-  let requests ← collect part
-  let part ← mapPartM (fun payload => do
-    let snapshot ← bundle.find payload.request
+  let action := mapPartM (m := StateT (Std.HashSet String) (Except String)) (fun payload => do
+    let request ← payload.toRequest sourceRoot
+    let snapshot ← bundle.find request
+    modify (·.insert request.context)
     return Payload.analyzed snapshot) part
-  let contexts := bundle.contexts.filter fun context => requests.any (·.context == context.key)
+  let (part, usedContexts) ← action.run {}
+  let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun
     | .other container _ => container.name != ``Block.lspContexts
     | _ => true

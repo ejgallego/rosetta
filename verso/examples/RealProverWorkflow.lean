@@ -81,7 +81,7 @@ def validateEvidence (bundle : Bundle) : Except String Unit := do
         throw s!"reference did not resolve to its own authored block: {request.context}"
 
 /-- The optional recorder relays the same LSP traffic and records frame metadata. -/
-def analyzeDocument (rustServer coqServer rustRoot rocqRoot : System.FilePath)
+def analyzeDocument (sourceRoot rustServer coqServer rustRoot rocqRoot : System.FilePath)
     (recording? : Option (System.FilePath × System.FilePath) := none) : EIO ClientError Bundle := do
   let cwd ← IO.currentDir
   let absolute := fun (path : System.FilePath) => if path.isAbsolute then path else cwd / path
@@ -96,7 +96,7 @@ def analyzeDocument (rustServer coqServer rustRoot rocqRoot : System.FilePath)
     { client, provenance := Json.mkObj [("consumer", toJson "Verso Manual")] : ProverProfiles.Config }
   let rust ← rustProfile (config "rust" rustServer rustRoot) "rust" "src/lib.rs"
   let rocq ← coqProfile (config "rocq" coqServer rocqRoot) "rocq" "Probe.v"
-  let requests ← EIO.ofExcept <| (collect document).mapError ClientError.invalidInput
+  let requests ← EIO.ofExcept <| (collect sourceRoot document).mapError ClientError.invalidInput
   let bundle ← analyze #[rust, rocq] requests
   EIO.ofExcept <| (validateEvidence bundle).mapError ClientError.invalidInput
   return bundle
