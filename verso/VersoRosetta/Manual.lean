@@ -19,20 +19,62 @@ structure PendingRequest where
   text : String
   sourceModule? : Option Name
   lineStarts : String
-deriving ToJson, FromJson
-
 deriving instance Quote for RequestKind
-deriving instance Quote for PendingRequest
+
+instance : Quote PendingRequest where
+  quote request :=
+    let sourceModule := match request.sourceModule? with
+      | none => mkCIdent ``Option.none
+      | some mod => Syntax.mkCApp ``Option.some #[quoteNameMk mod]
+    ⟨Syntax.mkCApp ``PendingRequest.mk #[
+      quote request.key, quote request.context, quote request.kind, quote request.text,
+      sourceModule, quote request.lineStarts]⟩
+
+private def sourceModuleComponents? (mod : Name) : Option (Array String) := do
+  guard (!mod.isAnonymous)
+  mod.components.toArray.mapM fun
+    | .str _ part => some part
+    | _ => none
+
+private def validateSourceModule (mod : Name) : Except String Unit := do
+  let invalid := s!"invalid authored source module: {mod}"
+  let some parts := sourceModuleComponents? mod | throw invalid
+  unless parts.all (fun part => !part.isEmpty && part != "." && part != ".." &&
+      !part.any (fun c => #['/', '\\', '\x00', ':'].contains c)) do
+    throw invalid
+
+instance : ToJson PendingRequest where
+  toJson request :=
+    -- ToJson is total. Use a present, invalid component list for names with
+    -- numeric components or no components, so they cannot decode as synthetic.
+    let parts := request.sourceModule?.map fun mod => (sourceModuleComponents? mod).getD #[]
+    Json.mkObj [
+      ("key", toJson request.key), ("context", toJson request.context),
+      ("kind", toJson request.kind), ("text", toJson request.text),
+      ("sourceModule", toJson parts), ("lineStarts", toJson request.lineStarts)]
+
+instance : FromJson PendingRequest where
+  fromJson? json := do
+    let parts ← json.getObjValAs? (Option (Array String)) "sourceModule"
+    let sourceModule? ← parts.mapM fun parts => do
+      let mod := parts.foldl Name.str Name.anonymous
+      validateSourceModule mod
+      return mod
+    return {
+      key := ← json.getObjValAs? String "key", context := ← json.getObjValAs? String "context"
+      kind := ← json.getObjValAs? RequestKind "kind", text := ← json.getObjValAs? String "text"
+      sourceModule?, lineStarts := ← json.getObjValAs? String "lineStarts" }
 
 /-- Resolve an authored Lean module to the URI for this analysis or replay. -/
 abbrev SourceResolver := Name → Except String String
 
-private def validateSourceModule (mod : Name) : Except String Unit := do
-  let safe := fun
-    | .str _ part => !part.isEmpty && !part.any (fun c => #['/', '\\', '\x00', ':', '.'].contains c)
-    | _ => false
-  unless !mod.isAnonymous && mod.components.all safe do
-    throw s!"invalid authored source module: {mod}"
+private def validateSourceDir (dir : System.FilePath) : Except String Unit := do
+  let path := dir.toString
+  if path.contains '\x00' then throw "authored source directory contains NUL"
+  if let drive :: ':' :: rest := path.toList then
+    if drive.isAlpha && !(rest.head?.any (fun c => c == '/' || c == '\\')) then
+      throw s!"authored source directory must not be drive-relative: {dir}"
+  unless dir.isAbsolute do throw s!"authored source directory must be absolute: {dir}"
 
 private def parseLineNumber (text : String) : Option Nat := do
   guard (!text.isEmpty && text.all Char.isDigit)
@@ -45,7 +87,11 @@ private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource :
     | some mod => do
       validateSourceModule mod
       let uri ← resolveSource mod
-      if uri.isEmpty || uri.contains '\x00' then throw s!"invalid authored source URI for {mod}"
+      let invalid := s!"invalid authored source URI for {mod}"
+      if uri.isEmpty || uri.contains '\x00' then throw invalid
+      if uri.toLower.startsWith "file:" then
+        let some path := localFileUriPath? uri | throw invalid
+        (validateSourceDir path).mapError fun _ => invalid
       pure uri
   let entries := pending.lineStarts.splitOn ";"
   unless entries.length == (SourceIndex.ofString pending.text).lineCount do
@@ -199,8 +245,7 @@ private def isWithinDirectory (root file : System.FilePath) : Bool :=
   let parts := if parts.getLast? == some "" then parts.dropLast else parts
   parts.isPrefixOf file.components
 
-private def isVirtualBuffer (fileName : String) : Bool :=
-  (fileName.startsWith '<' && fileName.endsWith '>') ||
+private def hasVirtualScheme (fileName : String) : Bool :=
   match fileName.splitOn ":" with
   | scheme :: _ :: _ => scheme.length ≥ 2 && scheme.front.isAlpha &&
       scheme.all (fun c => c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-') &&
@@ -209,7 +254,9 @@ private def isVirtualBuffer (fileName : String) : Bool :=
 
 private def authoredSourceModule : DocElabM (Option Name) := do
   let fileName ← getFileName
-  if isVirtualBuffer fileName then return none
+  if fileName.startsWith '<' && fileName.endsWith '>' then return none
+  if hasVirtualScheme fileName then
+    unless ← (System.FilePath.mk fileName).pathExists do return none
   let path ← if fileName.toLower.startsWith "file:" then
       match localFileUriPath? fileName with
       | some path => pure path
@@ -222,8 +269,8 @@ private def authoredSourceModule : DocElabM (Option Name) := do
   let mod ← getMainModule
   if mod.isAnonymous then throwError "authored source file {file} requires a named Lean module"
   if let .error message := validateSourceModule mod then throwError message
-  let suffix := (Lean.modToFilePath "." mod "lean").components.drop 1
-  unless suffix.reverse.isPrefixOf path.components.reverse do
+  let suffix := ((Lean.modToFilePath "." mod "lean").components.drop 1).reverse
+  unless suffix.isPrefixOf path.components.reverse || suffix.isPrefixOf file.components.reverse do
     throwError "authored source file {file} does not match Lean module {mod}"
   return some mod
 
@@ -318,14 +365,6 @@ private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload →
     content := ← part.content.mapM (·.rewriteOtherM onInline onBlock)
     subParts := ← part.subParts.mapM (mapPartM f) }
 
-private def validateSourceDir (dir : System.FilePath) : Except String Unit := do
-  let path := dir.toString
-  if path.contains '\x00' then throw "authored source directory contains NUL"
-  if let drive :: ':' :: rest := path.toList then
-    if drive.isAlpha && !(rest.head?.any (fun c => c == '/' || c == '\\')) then
-      throw s!"authored source directory must not be drive-relative: {dir}"
-  unless dir.isAbsolute do throw s!"authored source directory must be absolute: {dir}"
-
 private def canonicalSourcePath (path : System.FilePath) : ExceptT String IO System.FilePath := do
   match ← (IO.FS.realPath path).toBaseIO with
   | .ok canonical => return canonical
@@ -344,7 +383,8 @@ private def findModuleSource (dirs : Array System.FilePath) (mod : Name) :
       unless isWithinDirectory dir path do
         throw s!"authored source for {mod} escapes source directory {dir}: {path}"
       if let some previous := match? then
-        throw s!"ambiguous authored source for {mod}: {previous} and {path}"
+        unless previous == path do
+          throw s!"ambiguous authored source for {mod}: {previous} and {path}"
       match? := some path
     | .error (.noFileOrDirectory ..) => pure ()
     | .error error => throw s!"cannot inspect authored source {candidate}: {error}"

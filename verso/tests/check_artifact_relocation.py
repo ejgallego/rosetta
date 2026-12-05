@@ -39,6 +39,33 @@ def main : IO Unit := do
 """
 
 
+PATH_BOOK = """open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
+
+#docs (Genre.Manual) book "A Manual with an unusual path" :=
+:::::::
+{lspRef "ref" "visible" (context := "demo")}[]
+:::::::
+"""
+
+CHECK_PATHS = r"""import VersoRosetta
+
+run_cmd do
+  let env ← Lean.getEnv
+  let options ← Lean.getOptions
+  for (file, name) in #[("Book.lean", "Book"), ("Alias.lean", "Book"),
+      ("«Book».lean", "«Book»"), ("#Book.lean", "#Book"), ("Book.v1.lean", "Book.v1")] do
+    let path := "Docs:stable/" ++ file
+    let authored ← IO.FS.readFile path
+    let source := authored ++ "\n#guard (collect (fun mod => if mod == Lean.Name.mkSimple " ++
+      reprStr name ++ " then .ok \"file:///book.lean\" else .error \"module name changed\") book.toPart)" ++
+      ".toOption.any fun requests => requests[0]?.any (·.origins[0]?.any (·.uri == \"file:///book.lean\"))"
+    let (_, messages) ← Lean.Elab.process source (env.setMainModule (Lean.Name.mkSimple name))
+      options (some path)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+"""
+
+
 def run(command, cwd, env=None):
     result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -46,6 +73,17 @@ def run(command, cwd, env=None):
         tail = "\n".join(result.stdout.splitlines()[-60:])
         raise RuntimeError(f"{command} failed in {cwd}:\n{tail}")
     return result.stdout
+
+
+def check_source_paths(verso, env):
+    directory = verso / "Docs:stable"
+    directory.mkdir()
+    for filename in ("Book.lean", "«Book».lean", "#Book.lean", "Book.v1.lean"):
+        (directory / filename).write_text(PATH_BOOK, encoding="utf-8")
+    (directory / "Alias.lean").symlink_to("Book.lean")
+    (verso / "CheckPaths.lean").write_text(CHECK_PATHS, encoding="utf-8")
+    run(["lake", "env", "lean", "CheckPaths.lean"], verso, env)
+    print("Checked colon-directory, symlink, and exact module-name elaboration.")
 
 
 def main():
@@ -97,6 +135,7 @@ def main():
         moved = run(["lake", "env", "lean", "--run", "CheckMove.lean"], second / "verso", env)
         if (second / "verso/source-b/MoveBook.lean").as_uri() not in moved:
             raise RuntimeError("the restored MoveBook did not report its new source directory")
+        check_source_paths(second / "verso", env)
         outside = root / "Outside.lean"
         outside.write_text("""import VersoRosetta
 open Verso Verso.Doc Verso.Genre.Manual VersoRosetta

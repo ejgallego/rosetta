@@ -160,6 +160,9 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
   check (requests[0]?.any (·.origins[0]?.any (·.uri == System.Uri.pathToUri path)))
     "Lean module did not resolve to its canonical nested path"
   check (rejects "missing authored source" (resolveSource `Nested.Missing)) "resolved an unknown module"
+  let repeated ← IO.ofExcept (← (resolveModuleSources #[first, first / "."] fixture).run)
+  check ((← IO.ofExcept <| collect repeated fixture) == requests)
+    "equivalent source directories should resolve to a single file"
   IO.FS.writeFile (second / "Nested/Book.lean") ""
   checkDirs #[first, second] "ambiguous authored source"
   IO.FS.removeFile (second / "Nested/Book.lean")
@@ -168,9 +171,25 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
   checkDirs #[second] "authored source for Nested.Book escapes source directory"
 
   for mod in #[.anonymous, .num `Nested 1] ++
-      (#["", ".", "..", "has.dot", "with/slash", "with\\slash", "has:colon", "nul\x00byte"].map Name.mkSimple) do
+      (#["", ".", "..", "with/slash", "with\\slash", "has:colon", "nul\x00byte"].map Name.mkSimple) do
     checkRejected resolveSource { pending with sourceModule? := some mod } "invalid authored source module"
-  for uri in #["", "authored://bad\x00uri"] do
+  for name in #["«Book»", "#Book", "Book.v1"] do
+    let mod := Name.str `Nested name
+    let unusual := { pending with sourceModule? := some mod }
+    let json := toJson unusual
+    check ((← IO.ofExcept <| json.getObjValAs? (Array String) "sourceModule") == #["Nested", name])
+      "authored module JSON should store raw string components"
+    let decoded : PendingRequest ← IO.ofExcept <| fromJson? json
+    check (decoded.sourceModule? == some mod) "module JSON changed a raw name component"
+    let path := Lean.modToFilePath first mod "lean"
+    IO.FS.writeFile path ""
+    let fixture := part unusual
+    let resolver ← IO.ofExcept (← (resolveModuleSources #[first] fixture).run)
+    let requests ← IO.ofExcept <| collect resolver fixture
+    check (requests[0]?.any (·.origins[0]?.any (·.uri == System.Uri.pathToUri path)))
+      "module with an unusual name did not resolve to its exact filename"
+  for uri in #["", "authored://bad\x00uri", "file:C:relative", "FILE:relative",
+      "file:///tmp/escaped%00nul", "file:///tmp/raw\x00nul", "file://elsewhere/tmp/Book.lean"] do
     checkRejected (fun _ => .ok uri) pending "invalid authored source URI"
   for starts in #["", "0", "0:", ":0", "-1:0", "0:+1", "x:1", "0:0:1", "0: 0", "1_0:2", "0:1_0"] do
     checkRejected resolveSource { pending with lineStarts := starts } "invalid authored line start"
