@@ -30,4 +30,10 @@ public def localFileUriPath? (uri : String) : Option System.FilePath := do
   guard (!file.toString.startsWith "\\\\")
   return file
 
+/-- Match wire URIs or two spellings of the same decoded local path. This
+performs no filesystem resolution or dot-segment normalization. -/
+public def sameDocumentUri (left right : String) : Bool :=
+  left == right || (localFileUriPath? left).any fun path =>
+    (localFileUriPath? right).any (·.toString == path.toString)
+
 end Rosetta

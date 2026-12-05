@@ -133,6 +133,20 @@ private def State.findOverlay? (s : State) (uri : String) (filePath? : Option Sy
       if doc.filePath? == some filePath then return some (openUri, doc)
   return none
 
+private def State.findDiagnosticOverlay? (s : State) (uri : String) (version? : Option Int) :
+    Option (String × Overlay) := Id.run do
+  if let some doc := s.documents[uri]? then return some (uri, doc)
+  -- A versioned diagnostic can also address the canonical path captured at didOpen.
+  let canonicalPath? := version?.bind fun _ => localFileUriPath? uri
+  let mut target? := none
+  for (openUri, doc) in s.documents do
+    if version?.any (· != doc.version) then continue
+    unless sameDocumentUri uri openUri || canonicalPath?.any (fun path => doc.filePath? == some path) do
+      continue
+    if target?.isSome then return none
+    target? := some (openUri, doc)
+  return target?
+
 private def checkDocument (s : State) (document? : Option (String × Int)) : EIO ClientError Unit := do
   if let some (uri, expected) := document? then
     discard <| checkedQueryDocument s uri expected
@@ -336,11 +350,8 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
         unless s.stopWriter do set (← enqueue config s { payload, deadline })
     else if method == "textDocument/publishDiagnostics" then
       let params ← protocol <| fromJson? (α := Lsp.PublishDiagnosticsParams) params
-      -- Resolve only against paths captured at didOpen. Unversioned evidence
-      -- must use the wire URI, as it cannot identify an admitted version.
-      let canonicalPath? := params.version?.bind fun _ => localFileUriPath? params.uri
       state.atomically do
-        modify fun s => match s.findOverlay? params.uri canonicalPath? with
+        modify fun s => match s.findDiagnosticOverlay? params.uri params.version? with
           | none => s
           | some (uri, doc) =>
             let doc := { doc with toOpenDocument := doc.toOpenDocument.publish params }

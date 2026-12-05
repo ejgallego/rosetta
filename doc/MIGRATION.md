@@ -206,3 +206,35 @@ fixture pins as the core acceptance. The Manual acceptance requires
 quiescence separately from the overlay version used for pull diagnostics.
 Those are consumer acceptance checks on the profile evidence. The bundle format
 remains revision 2.
+
+## Isabelle analysis via `vscode_server`
+
+The optional `Rosetta.ProverProfiles.isabelleProfile` integrates
+Isabelle2025-2 through its live LSP server. Authors supply theory-body commands
+in `lspCode` and fact names such as `HOL.if_True` in `lspRef`. The profile
+generates the theory envelope and uses `thm` for references by default.
+Set `termReferences := true` on a context whose references are term expressions.
+The saved bundle supports offline Manual replay with the usual
+`VersoRosetta.enrich` API.
+
+Existing profiles retain their behavior. A profile supplying live semantic
+spans can set `DiagnosticEvidence.tokens?`, and a profile needing a new
+overlay URI or generated envelope can set `ContextProfile.makeOverlay?`.
+Both fields default to `none`. The optional source validation behavior is
+configured with `ContextProfile.validateSource`, which accepts all input by
+default. The Isabelle profile uses it to reject bare CR before opening an
+overlay. Use LF or CRLF for Isabelle authored source. Bundle revision 2 is
+unchanged.
+
+Unversioned diagnostics from a local file server can use a different
+percent-encoding of the admitted path when it identifies a single overlay.
+For a diagnostic with a version and a different wire URI, Rosetta matches
+the version as well as the decoded or captured canonical path.
+
+Isabelle2025-2 retains theory models after `didClose`. Repeated
+`analyzeWithClient` calls occupy a new model each time until the server exits.
+
+The Isabelle server can launch Poly/ML in a separate Linux process group.
+Rosetta bounds close and only signals its server group. Use a supervisor if
+your deployment also needs escaped descendants reaped after server failure.
+See the [Isabelle profile API](API.md#isabelle-profile).

@@ -1362,6 +1362,57 @@ private def documentIdentityChecks (client : Client) (uri alias : String) : EIO 
   checkAnalysisOverlay winner "competing overlay"
   winner.close
 
+private def diagnosticRoutingChecks (client : Client) : EIO ClientError Unit := do
+  let root := client.config.root / "diagnostic-routing"
+  IO.FS.createDir root
+  let other := root / "other"
+  IO.FS.writeFile other "replacement"
+  let replaceTarget := fun path => IO.FS.removeFile path *> createSymlink other path
+  let publish := fun uri (version? : Option Int) (message : String) =>
+    discard <| client.request "test/publish-diagnostics" (Json.mkObj [
+      ("uri", toJson uri), ("version", toJson version?),
+      ("diagnostics", toJson #[({ range := range 0 0 0 1, message } : Lsp.Diagnostic)])])
+  let checkSnapshot := fun (document : Document) version? message => do
+    let snapshot ← document.diagnostics
+    check (snapshot.any fun evidence =>
+      evidence.version? == version? && evidence.diagnostics.map (·.message) == #[message])
+      s!"expected {message} for {document.uri}, got {toJson snapshot}"
+  let file := root / "plain+file"
+  let alias := root / "alias"
+  let encoded := System.Uri.pathToUri file
+  let literal := encoded.replace "%2B" "+"
+  IO.FS.writeFile file "original"
+  createSymlink file alias
+  client.withDocument (System.Uri.pathToUri alias) "test" "first" fun first => do
+    replaceTarget file
+    client.withDocument encoded "test" "second" fun second => do
+      check (encoded != literal && first.version != second.version) "expected distinct URI spellings and versions"
+      publish literal (some second.version) "lexical version"
+      checkSnapshot second (some second.version) "lexical version"
+      publish literal (some first.version) "canonical version"
+      checkSnapshot first (some first.version) "canonical version"
+      checkSnapshot second (some second.version) "lexical version"
+      publish encoded (some first.version) "stale exact URI"
+      checkSnapshot first (some first.version) "canonical version"
+      checkSnapshot second (some second.version) "lexical version"
+
+  let file := root / "shared+path"
+  let upper := System.Uri.pathToUri file
+  let lower := upper.replace "%2B" "%2b"
+  let literal := upper.replace "%2B" "+"
+  check (upper != lower && upper != literal && lower != literal) "expected three spellings of the same path"
+  IO.FS.writeFile file "original"
+  client.withDocument upper "test" "first" fun first => do
+    replaceTarget file
+    client.withDocument literal "test" "second" fun second => do
+      publish upper none "first exact URI"
+      publish literal none "second exact URI"
+      publish lower none "ambiguous URI"
+      checkSnapshot first none "first exact URI"
+      checkSnapshot second none "second exact URI"
+    publish lower none "unique URI"
+    checkSnapshot first none "unique URI"
+
 private def danglingDocumentChecks (config : ClientConfig) : EIO ClientError Unit := do
   let root := config.root
   let target := root / "src/dangling-target.rs"
@@ -1533,6 +1584,38 @@ private def analysisDiagnosticInterruptionCheck (profile : ContextProfile) (code
     check (state.getObjValD "pid" == before.getObjValD "pid" &&
       state.getObjValD "openUris" == .arr #[]) "retry restarted the session or leaked its document"
 
+private def suppliedTokensChecks (client : Client) (profile : ContextProfile) (code reference : Request) :
+    EIO ClientError Unit := do
+  let withTokens := fun tokens? => { profile with
+    collectDiagnostics := fun _ _ => pure { coverage := "profile tokens", diagnostics := #[], tokens? } }
+  let tokenRequests := fun state : Json =>
+    ((state.getObjValAs? (Array Json) "requests").toOption.getD #[]).filter
+      (fun request => request.getObjValD "method" == toJson "textDocument/semanticTokens/full")
+  let count := fun state => (tokenRequests state).size
+  let token := fun range => ({ range, tokenType := "keyword", modifiers := #[] } : SemanticSpan)
+  let spans := #[token (range 0 0 0 3), token (range 2 0 2 5), token (range 2 6 2 12)]
+  let before := count (← client.request "test/analysis-state" .null)
+  let bundle ← analyzeWithClient client (withTokens (some (.ok spans))) #[code, reference]
+  let body ← IO.ofExcept (bundle.find code)
+  let ref ← IO.ofExcept (bundle.find reference)
+  check (match body.tokens, ref.tokens with
+    | .ok #[body], .ok #[ref] =>
+      body.range == range 0 0 0 3 && ref.range == range 0 0 0 6 &&
+        body.tokenType == "keyword" && ref.tokenType == "keyword"
+    | _, _ => false) "profile tokens were not projected or included generated text"
+  let invalid := withTokens (some (.ok #[token (range 2 0 2 5), token (range 2 1 2 2)]))
+  check (← failsWith (analyzeWithClient client invalid #[code, reference])
+    (fun error => error matches .protocol "overlapping or unordered semantic tokens"))
+    "analysis did not validate supplied spans before excluding generated text"
+  let unsupported ← analyzeWithClient client (withTokens (some .unsupported)) #[code, reference]
+  check (unsupported.requests.all (fun request => request.tokens matches .unsupported))
+    "analysis ignored an explicit unsupported outcome"
+  check (count (← client.request "test/analysis-state" .null) == before)
+    "supplied token outcomes issued a standard semantic-token request"
+  discard <| analyzeWithClient client (withTokens none) #[code, reference]
+  check (count (← client.request "test/analysis-state" .null) == before + 1)
+    "absent token outcome did not use the standard semantic-token request"
+
 private def analysisChecks (server : String) : EIO ClientError Unit := do
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun temporary => do
@@ -1633,8 +1716,10 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
         (fun error => error matches .invalidInput _)) "session analysis accepted a different context"
       check ((← client.request "test/analysis-state" .null) == beforeMismatch)
         "analysis sent document traffic before validating the session or context"
+      suppliedTokensChecks client profile code reference
       analysisAliasChecks client withoutDiagnostics code reference
       documentIdentityChecks client uri (System.Uri.pathToUri (root / "src/./lib.rs"))
+      diagnosticRoutingChecks client
       danglingDocumentChecks client.config
       analysisBudgetChecks client withoutDiagnostics code reference
       let cancel ← Std.CancellationToken.new
@@ -1694,12 +1779,51 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
     check ((← IO.FS.readFile file) == "on disk") "analysis changed the project file"
   IO.println "Analysis projection, replay, root paths, budgets, cancellation and session reuse passed"
 
+private def isabelleDecorationChecks (server : String) : EIO ClientError Unit := do
+  let server ← IO.FS.realPath server
+  IO.FS.withTempDir fun temporary => do
+    let root := temporary / "root+dir"
+    IO.FS.createDir root
+    let profile ← Rosetta.ProverProfiles.isabelleProfile {
+      executable := "isabelle", root, readinessTimeoutMs := 1000 } "isabelle"
+    let profile := { profile with client := { profile.client with
+      command := "python3", args := #[server.toString]
+      initializationOptions := Json.mkObj [("mode", "isabelle")] } }
+    Client.withSession profile.client fun client => do
+      let code : Request := {
+        context := profile.key, key := "body", text := "typedecl ready"
+        origins := #[⟨"authored-isabelle", 0, 0⟩], kind := .code }
+      let run := fun (request : Request) =>
+        analyzeWithClient client profile #[request] { maxQueriesPerCodeBlock := 0 }
+      let bundle ← run code
+      let snapshot ← IO.ofExcept (bundle.find code)
+      check (match snapshot.tokens with
+        | .ok #[span] => span.tokenType == "keyword" && span.range == range 0 0 0 8
+        | _ => false) "Isabelle readiness lost decoration deltas or kept a replaced class"
+      check (snapshot.diagnostics.map (·.message) == #["plus diagnostic"] &&
+        snapshot.diagnostics.all (·.range == range 0 0 0 8))
+        "unversioned diagnostic lost the plus URI or accepted an unrelated resource"
+      for name in #["no_marker", "running"] do
+        check (← failsWith (run { code with text := "typedecl " ++ name })
+          (fun error => error matches .deadline "PIDE/decoration"))
+          s!"Isabelle readiness accepted an incomplete overlay in the {name} case"
+      let before ← client.request "test/isabelle-opens" .null
+      check (before == toJson (3 : Nat)) "expected three Isabelle didOpen notifications"
+      check (← failsWith (run { code with text := "typedecl rejected\r" })
+        (fun error => match error with
+          | .invalidInput message => message.contains "bare CR"
+          | _ => false)) "bare CR did not report invalid Isabelle source"
+      check ((← client.request "test/isabelle-opens" .null) == before)
+        "bare CR sent an Isabelle didOpen notification"
+  IO.println "Isabelle decoration readiness, plus URI diagnostics and bare CR rejection passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
     pureChecks
     bundleChecks
     (profileChecks *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
-      analysisFailureChecks server *> analysisChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
+      workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

@@ -89,9 +89,12 @@ A direct call to `Document.semanticTokens` with a pre-cancelled token returns
 `ClientError.cancelled "textDocument/semanticTokens"` before choosing the
 server's full or range method.
 
-The client accepts a versioned diagnostic under the canonical local file URI
-when the version matches the open overlay. An unversioned diagnostic must
-arrive under the original wire URI.
+Diagnostics use an exact wire URI when present. For other URIs, versioned
+diagnostics require a unique overlay at that version with either the same
+decoded local path or the canonical path captured when it opened.
+Unversioned diagnostics require a unique match on the decoded path,
+including percent-encoded spellings such as `%2B` for `+`. This match uses
+no filesystem resolution or dot-segment normalization.
 
 ### Client and document operations
 
@@ -312,6 +315,23 @@ Bundle revision 2 stores each request's diagnostics in request coordinates.
 Use `Request.authoredLocations` to recover their locations in the authored file.
 Live semantic tokens and replay share `validateSemanticSpans`: ranges must be
 positive, single-line, ordered, non-overlapping and on valid UTF-16 boundaries.
+
+A profile can supply tokens in `DiagnosticEvidence.tokens?`. The default
+`none` requests standard LSP semantic tokens. A supplied `Outcome.ok` must
+contain valid spans in the full overlay's UTF-16 coordinates. Rosetta validates
+them before projecting them into each request. Explicit `Outcome.failed` and
+`Outcome.unsupported` are carried to the request snapshots. The same saved
+token representation supports offline replay.
+
+Set `ContextProfile.makeOverlay?` when an analysis needs a document path or
+enclosing text chosen at preparation time. Its `AnalysisOverlay` provides
+`document`, `preamble` and `postamble`. The path follows the same resolution
+rules as `ContextProfile.document`. Coordinates in the envelope are generated
+source, so they can appear in the context's generated diagnostics and are
+outside authored request ranges. Set `ContextProfile.validateSource` to check
+each authored input during preparation. A failed check returns
+`ClientError.invalidInput` before the overlay opens.
+
 Each `SourceRange` stores its immutable `SourceIndex`. To split a file into
 many pieces, construct that index once and pass it to each slice. A second
 version of the file gets its own index, even if the URI is the same.
@@ -342,3 +362,47 @@ appear in `CloseReport.errors`. A descendant that leaves the group can keep a
 pipe open, in which case the report shows incomplete worker cleanup.
 Group termination after leader exit is best-effort because Linux can reuse
 the numeric group ID. See the [Lean 4.37 migration notes](MIGRATION.md#lean-and-verso-v4370-rc1).
+
+## Isabelle profile
+
+Import `RosettaProverProfiles` and register the result of
+`Rosetta.ProverProfiles.isabelleProfile config key` with `analyze` or
+`analyzeWithClient`. `IsabelleConfig` takes the `executable` and project `root`
+and defaults to `logic := "HOL"`, `imports := #["Main"]` and `noBuild := true`.
+Set `sessionDirectories` for Isabelle's repeatable `-d` flag. Build the target
+session before running with `noBuild := true`, or set `noBuild := false` to allow
+Isabelle to build it at startup.
+
+Each context analysis sends its code and reference commands in a synthetic
+`theory … imports … begin … end` overlay at a fresh URI below `root`. The
+profile creates no theory file. Isabelle2025-2 keeps these models after
+`didClose`, so repeated `analyzeWithClient` calls accumulate theories until
+the server exits. Use bounded sessions for repeated analysis.
+
+Supply body commands in `lspCode` and keep local declarations in scope for
+later references. The profile accepts LF and CRLF and rejects bare CR before
+opening the theory. A reference is passed
+to `thm` by default, so a qualified fact name such as `HOL.if_True` works.
+A context with `termReferences := true` passes references to
+`term \<open>…\<close>`, for example `Suc`. These queries use the syntax and
+scope of the composed theory. LSP definition links within the same overlay
+project to their authored blocks, and imported definitions keep their LSP
+locations.
+
+The profile merges changes to each `PIDE/decoration` class for that URI. It
+requires idle indicators and a unique semantic marker in the generated trailer
+before returning a completed analysis. Isabelle can report proof errors in a
+theory it has processed through the trailer. If the trailer cannot be checked
+before `readinessTimeoutMs` and Isabelle has published diagnostics, the profile
+returns those diagnostics with `completion.complete := false` and a failed
+token outcome. With no diagnostics it reports a deadline. `completion.uri`
+identifies the analyzed overlay. Isabelle2025-2 publishes some diagnostics
+without a version or severity, which Rosetta leaves absent. Semantic color
+spans come from the PIDE text classes, split on lines and validated in UTF-16.
+
+The launcher enables PIDE extensions and sets caret perspective to zero for
+headless analysis. On Linux, Poly/ML can run in a separate process group from
+the JVM. `Client.close` is bounded and scopes forced teardown to the JVM's
+group. Callers that need fault containment for escaped descendants can launch
+within their own supervisor or cgroup. The opt-in Linux acceptance uses a
+subreaper for this reason. [Run the Isabelle acceptance](../README.md#build-and-test).
