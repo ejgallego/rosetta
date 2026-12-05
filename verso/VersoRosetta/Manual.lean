@@ -4,82 +4,83 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 import VersoRosetta.Render
+import Rosetta.FileUri
 import VersoManual
 
 namespace VersoRosetta
 open Lean Lean.Elab Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual Rosetta
 open Verso.Genre (Manual)
 
-/-- Compiled intent stores one workspace-relative path and a compact line map. -/
+/-- Compiled intent stores a module name and a compact line map. -/
 structure PendingRequest where
   key : String
   context : String
   kind : RequestKind
   text : String
-  sourcePath? : Option String
+  sourceModule? : Option Name
   lineStarts : String
 deriving ToJson, FromJson
 
 deriving instance Quote for RequestKind
 deriving instance Quote for PendingRequest
 
-private def validateSourcePath (path : String) : Except String Unit := do
-  let hasDrivePrefix := match (path.take 2).toString.toList with
-    | [drive, ':'] => drive.isAlpha
+/-- Resolve an authored Lean module to the URI for this analysis or replay. -/
+abbrev SourceResolver := Name → Except String String
+
+private def validateSourceModule (mod : Name) : Except String Unit := do
+  let safe := fun
+    | .str _ part => !part.isEmpty && !part.any (fun c => #['/', '\\', '\x00', ':', '.'].contains c)
     | _ => false
-  if hasDrivePrefix || (System.FilePath.mk path).isAbsolute || path.contains '\\' ||
-      path.contains '\x00' || (path.splitOn "/").any (fun part => part.isEmpty || part == "." || part == "..") then
-    throw s!"invalid workspace-relative authored source path: {repr path}"
+  unless !mod.isAnonymous && mod.components.all safe do
+    throw s!"invalid authored source module: {mod}"
 
-private def validateSourceRoot (sourceRoot : System.FilePath) : Except String Unit := do
-  unless sourceRoot.isAbsolute do throw "authored source root must be absolute"
+private def parseLineNumber (text : String) : Option Nat := do
+  guard (!text.isEmpty && text.all Char.isDigit)
+  text.toNat?
 
-private def PendingRequest.toRequest (pending : PendingRequest) (sourceRoot : System.FilePath) :
+private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceResolver) :
     Except String Request := do
-  let uri ← match pending.sourcePath? with
+  let uri ← match pending.sourceModule? with
     | none => pure "authored:///<input>"
-    | some path => do
-      validateSourcePath path
-      let root := sourceRoot.normalize
-      let file := if root.toString.endsWith System.FilePath.pathSeparator then
-          System.FilePath.mk (root.toString ++ path)
-        else root / path
-      pure (System.Uri.pathToUri file)
+    | some mod => do
+      validateSourceModule mod
+      let uri ← resolveSource mod
+      if uri.isEmpty || uri.contains '\x00' then throw s!"invalid authored source URI for {mod}"
+      pure uri
   let entries := pending.lineStarts.splitOn ";"
   unless entries.length == (SourceIndex.ofString pending.text).lineCount do
     throw s!"invalid authored line count: {pending.key}"
-  let origins ← entries.toArray.mapM fun entry => do
-    let [line, character] := entry.splitOn ":"
-      | throw s!"invalid authored line start: {repr entry}"
-    let some line := line.toNat? | throw s!"invalid authored line start: {repr entry}"
-    let some character := character.toNat? | throw s!"invalid authored line start: {repr entry}"
-    pure ({ uri, line, character } : LineOrigin)
+  let mut origins := #[]
+  for entry in entries do
+    let invalid := s!"invalid authored line start: {repr entry}"
+    let [line, character] := entry.splitOn ":" | throw invalid
+    let some line := parseLineNumber line | throw invalid
+    let some character := parseLineNumber character | throw invalid
+    if origins.back?.any (fun (previous : LineOrigin) => previous.line ≥ line) then
+      throw s!"authored line starts must be strictly increasing: {pending.key}"
+    origins := origins.push { uri, line, character }
   return {
     key := pending.key, context := pending.context, kind := pending.kind
     text := pending.text, origins }
 
-/-- Each phase owns the request exactly once, including its source text. -/
+/-- Keep compiled intent available to validate source resolution on replay. -/
 inductive Payload where
   | pending (request : PendingRequest)
-  | analyzed (snapshot : RequestSnapshot)
+  | analyzed (pending : PendingRequest) (snapshot : RequestSnapshot)
 deriving ToJson, FromJson
 
-private def Payload.toRequest (payload : Payload) (sourceRoot : System.FilePath) : Except String Request :=
-  match payload with
-  | .pending request => request.toRequest sourceRoot
-  | .analyzed snapshot => pure snapshot.request
+private def Payload.intent : Payload → PendingRequest
+  | .pending request | .analyzed request _ => request
 
-private def Payload.key : Payload → String
-  | .pending request => request.key
-  | .analyzed snapshot => snapshot.request.key
-
-private def Payload.text : Payload → String
-  | .pending request => request.text
-  | .analyzed snapshot => snapshot.request.text
+private def Payload.toRequest (payload : Payload) (resolveSource : SourceResolver) : Except String Request := do
+  let request ← payload.intent.toRequest resolveSource
+  if let .analyzed _ snapshot := payload then
+    unless snapshot.request == request do throw s!"analysis request changed: {request.key}"
+  return request
 
 def Payload.snapshot? : Payload → Option RequestSnapshot
   | .pending _ => none
-  | .analyzed snapshot => some snapshot
+  | .analyzed _ snapshot => some snapshot
 
 /-- Logical identity is independent of delimiters and rendered occurrences. -/
 def requestKey (context key : String) : String := (toJson (context, key)).compress
@@ -97,10 +98,10 @@ private def registerRequest (id : InternalId) (data : Json) : ReaderT TraverseCo
     | .ok payload => pure payload
     | .error message => Verso.reportError message; return
   let path ← (·.path) <$> read
-  discard <| externalTag id path s!"rosetta-{payload.key}"
+  discard <| externalTag id path s!"rosetta-{payload.intent.key}"
   modify fun state =>
-    if (state.getDomainObject? requestDomain payload.key).isSome then state
-    else state.saveDomainObject requestDomain payload.key id
+    if (state.getDomainObject? requestDomain payload.intent.key).isSome then state
+    else state.saveDomainObject requestDomain payload.intent.key id
 
 block_extension Block.lspContexts (contexts : Array ContextObservation) where
   data := toJson contexts
@@ -134,12 +135,12 @@ block_extension Block.lspCode (request : PendingRequest) via withHighlighting wh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| codeHtml (g := Manual) payload.text payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| codeHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id) (localLink state)
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
-      let code ← go (.code payload.text)
+      let code ← go (.code payload.intent.text)
       let diagnostics ← match payload.snapshot? with
         | none => pure Verso.Output.TeX.empty
         | some snapshot =>
@@ -159,11 +160,11 @@ inline_extension Inline.lspReference (request : PendingRequest) via withHighligh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| referenceHtml (g := Manual) payload.text payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| referenceHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id) (localLink state)
   toTeX := some <| fun go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
-    | .ok payload => go (.code payload.text)
+    | .ok payload => go (.code payload.intent.text)
 
 structure CodeConfig where
   key : String
@@ -193,19 +194,38 @@ private def getAuthoredSourceIndex (source : String) : DocElabM SourceIndex := d
   modifyEnv fun env => authoredSourceIndex.setState env (some index)
   return index
 
-private def authoredSourcePath : DocElabM (Option String) := do
-  let fileName ← getFileName
-  if fileName.startsWith '<' && fileName.endsWith '>' then return none
-  let root ← IO.FS.realPath (← IO.currentDir)
-  let file ← IO.FS.realPath fileName
+private def isWithinDirectory (root file : System.FilePath) : Bool :=
   let parts := root.components
   let parts := if parts.getLast? == some "" then parts.dropLast else parts
-  let some relative := parts.isPrefixOf? file.components
-    | throwError "authored source file {file} is outside the workspace directory {root}"
-  let path := String.intercalate "/" relative
-  match validateSourcePath path with
-  | .ok () => return some path
-  | .error message => throwError message
+  parts.isPrefixOf file.components
+
+private def isVirtualBuffer (fileName : String) : Bool :=
+  (fileName.startsWith '<' && fileName.endsWith '>') ||
+  match fileName.splitOn ":" with
+  | scheme :: _ :: _ => scheme.length ≥ 2 && scheme.front.isAlpha &&
+      scheme.all (fun c => c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-') &&
+      scheme.toLower != "file"
+  | _ => false
+
+private def authoredSourceModule : DocElabM (Option Name) := do
+  let fileName ← getFileName
+  if isVirtualBuffer fileName then return none
+  let path ← if fileName.toLower.startsWith "file:" then
+      match localFileUriPath? fileName with
+      | some path => pure path
+      | none => throwError "expected a local authored file URI: {fileName}"
+    else pure (System.FilePath.mk fileName)
+  let root ← IO.FS.realPath (← IO.currentDir)
+  let file ← IO.FS.realPath path
+  unless isWithinDirectory root file do
+    throwError "authored source file {file} is outside the workspace directory {root}"
+  let mod ← getMainModule
+  if mod.isAnonymous then throwError "authored source file {file} requires a named Lean module"
+  if let .error message := validateSourceModule mod then throwError message
+  let suffix := (Lean.modToFilePath "." mod "lean").components.drop 1
+  unless suffix.reverse.isPrefixOf path.components.reverse do
+    throwError "authored source file {file} does not match Lean module {mod}"
+  return some mod
 
 private def encodeLineStart (position : Lsp.Position) : String :=
   s!"{position.line}:{position.character}"
@@ -243,7 +263,7 @@ def lspCode : CodeBlockExpanderOf CodeConfig
     let (text, lineStarts) ← codeSource contents
     let request : PendingRequest := {
       key := requestKey config.context config.key, context := config.context
-      kind := .code, text, sourcePath? := ← authoredSourcePath, lineStarts }
+      kind := .code, text, sourceModule? := ← authoredSourceModule, lineStarts }
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
 /-- Named references are compiled as inert requests in an explicitly named scope. -/
@@ -264,7 +284,7 @@ def lspRef : RoleExpanderOf ReferenceConfig
       | throwError "invalid authored reference offset"
     let request : PendingRequest := {
       key := requestKey config.context config.key, context := config.context
-      kind := .reference, text, sourcePath? := ← authoredSourcePath
+      kind := .reference, text, sourceModule? := ← authoredSourceModule
       lineStarts := encodeLineStart position }
     ``(Inline.other (Inline.lspReference $(quote request)) #[])
 
@@ -298,26 +318,77 @@ private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload →
     content := ← part.content.mapM (·.rewriteOtherM onInline onBlock)
     subParts := ← part.subParts.mapM (mapPartM f) }
 
-/-- Resolve compiled authored paths relative to an absolute source root. -/
-def collect (sourceRoot : System.FilePath) (part : Part Manual) : Except String (Array Request) := do
-  validateSourceRoot sourceRoot
+private def validateSourceDir (dir : System.FilePath) : Except String Unit := do
+  let path := dir.toString
+  if path.contains '\x00' then throw "authored source directory contains NUL"
+  if let drive :: ':' :: rest := path.toList then
+    if drive.isAlpha && !(rest.head?.any (fun c => c == '/' || c == '\\')) then
+      throw s!"authored source directory must not be drive-relative: {dir}"
+  unless dir.isAbsolute do throw s!"authored source directory must be absolute: {dir}"
+
+private def canonicalSourcePath (path : System.FilePath) : ExceptT String IO System.FilePath := do
+  match ← (IO.FS.realPath path).toBaseIO with
+  | .ok canonical => return canonical
+  | .error error => throw s!"cannot resolve authored source path {path}: {error}"
+
+private def findModuleSource (dirs : Array System.FilePath) (mod : Name) :
+    ExceptT String IO String := do
+  validateSourceModule mod
+  let mut match? := none
+  for dir in dirs do
+    let candidate := Lean.modToFilePath dir mod "lean"
+    match ← candidate.metadata.toBaseIO with
+    | .ok metadata =>
+      unless metadata.type == .file do continue
+      let path ← canonicalSourcePath candidate
+      unless isWithinDirectory dir path do
+        throw s!"authored source for {mod} escapes source directory {dir}: {path}"
+      if let some previous := match? then
+        throw s!"ambiguous authored source for {mod}: {previous} and {path}"
+      match? := some path
+    | .error (.noFileOrDirectory ..) => pure ()
+    | .error error => throw s!"cannot inspect authored source {candidate}: {error}"
+  let some path := match? | throw s!"missing authored source for {mod}"
+  return System.Uri.pathToUri path
+
+/-- Resolve only the authored modules referenced by this Manual, using absolute
+Lean source directories. The returned resolver performs no filesystem IO. -/
+def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual) :
+    ExceptT String IO SourceResolver := do
+  let dirs ← srcDirs.mapM fun dir => do
+    validateSourceDir dir
+    let canonical ← canonicalSourcePath dir
+    unless ← canonical.isDir do throw s!"authored source path is not a directory: {dir}"
+    pure canonical
+  let action := mapPartM (m := StateT (Std.HashSet Name) (Except String)) (fun payload => do
+    if let some mod := payload.intent.sourceModule? then
+      modify (·.insert mod)
+    return payload) part
+  let (_, modules) ← action.run {}
+  let mut sources : Std.HashMap Name String := {}
+  for mod in modules do
+    sources := sources.insert mod (← findModuleSource dirs mod)
+  return fun mod => match sources[mod]? with
+    | some uri => .ok uri
+    | none => .error s!"missing authored source for {mod}"
+
+/-- Resolve compiled authored modules using the current source lookup. -/
+def collect (resolveSource : SourceResolver) (part : Part Manual) : Except String (Array Request) := do
   let action := mapPartM (m := StateT (Array Request) (Except String)) (fun payload => do
-    let request ← payload.toRequest sourceRoot
+    let request ← payload.toRequest resolveSource
     modify (·.push request)
     return payload) part
   return (← action.run #[]).2
 
-/-- Resolve compiled requests under the source root used for analysis, and attach
-matching snapshots for offline replay. -/
-def enrich (sourceRoot : System.FilePath) (bundle : Bundle) (part : Part Manual) :
+/-- Resolve compiled authored modules and attach matching snapshots for offline replay. -/
+def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual) :
     Except String (Part Manual) := do
-  validateSourceRoot sourceRoot
   bundle.validate
   let action := mapPartM (m := StateT (Std.HashSet String) (Except String)) (fun payload => do
-    let request ← payload.toRequest sourceRoot
+    let request ← payload.toRequest resolveSource
     let snapshot ← bundle.find request
     modify (·.insert request.context)
-    return Payload.analyzed snapshot) part
+    return Payload.analyzed payload.intent snapshot) part
   let (part, usedContexts) ← action.run {}
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun

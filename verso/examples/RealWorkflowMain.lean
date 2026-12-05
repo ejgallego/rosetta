@@ -10,14 +10,14 @@ private def usage : IO.Error := IO.userError
    "[--record CAPTURE.py TRACE_DIRECTORY] | replay BUNDLE OUTPUT")
 
 def main (args : List String) : IO UInt32 := do
-  let sourceRoot ← IO.FS.realPath "."
+  let resolveSource ← RosettaWorkflow.exampleSourceResolver RealProverWorkflow.document
   let (bundle, output) ← match args with
     | "analyze" :: rust :: coq :: rustRoot :: rocqRoot :: output :: rest => do
       let recording? : Option (System.FilePath × System.FilePath) ← match rest with
         | [] => pure none
         | ["--record", recorder, directory] => pure (some (recorder, directory))
         | _ => throw usage
-      let bundle ← (RealProverWorkflow.analyzeDocument sourceRoot rust coq rustRoot rocqRoot recording?).toIO
+      let bundle ← (RealProverWorkflow.analyzeDocument resolveSource rust coq rustRoot rocqRoot recording?).toIO
         (IO.userError ∘ toString)
       pure (bundle, output)
     | ["replay", saved, output] => do
@@ -27,4 +27,4 @@ def main (args : List String) : IO UInt32 := do
     | _ => throw usage
   IO.FS.createDirAll output
   RosettaWorkflow.saveBundle (System.FilePath.mk output / "analysis.json") bundle
-  RosettaWorkflow.renderDocument sourceRoot bundle RealProverWorkflow.document output (features := {.search})
+  RosettaWorkflow.renderDocument resolveSource bundle RealProverWorkflow.document output (features := {.search})

@@ -42,3 +42,5 @@ jobs:
         run: nice -n 10 lake build real-verso-workflow isabelle-verso-workflow
       - name: Check pinned Git consumers and isolation
         run: python3 tests/check_packages.py
+      - name: Check Manual artifact relocation
+        run: python3 verso/tests/check_artifact_relocation.py

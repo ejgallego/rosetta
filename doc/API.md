@@ -141,9 +141,9 @@ only the latter carry a versioned document handle.
 
 Source composition (`compose`, `Projection.mapRange`), portable bundle
 validation/matching (`Bundle.validate`, `Bundle.find`), and the Verso bridge
-retain their existing responsibilities. `VersoRosetta.collect sourceRoot part`
-and `VersoRosetta.enrich sourceRoot bundle part` are pure operations on Manual
-parts. Both take an absolute source root.
+retain their existing responsibilities. `VersoRosetta.collect resolveSource part`
+and `VersoRosetta.enrich resolveSource bundle part` are pure operations on Manual
+parts. Both take a `SourceResolver` of type `Lean.Name → Except String String`.
 
 ## Workspace symbols and source excerpts
 
@@ -340,17 +340,24 @@ version of the file gets its own index, even if the URI is the same.
 `ContextProfile.provenance : Json` is caller-owned evidence copied into the
 context observation. It can record project revision, server version and profile
 identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches exact requests, including authored source URIs. A move to a new
-source root requires a new analysis bundle. Replay does not verify dependencies.
+Replay matches exact requests, including authored source URIs. Both pending and
+already-enriched parts resolve their compiled intent using the current resolver.
+A change to the resolved URI requires a new bundle from the pending Manual.
+Replay does not verify dependencies.
 
-The compiled Manual records a POSIX path relative to the canonical working
-directory used for elaboration, plus a compact map of UTF-16 line starts. Real
-files outside that directory are rejected. Give `collect` and `enrich` the
-absolute path of the corresponding directory in the runtime checkout. In IO,
-use `IO.FS.realPath "."` when running from that directory. The bridge validates
-relative paths and reconstructs file URIs without reading the filesystem.
-Synthetic elaboration buffers use `authored:///<input>`. Lake can reuse the
-compiled Manual across checkouts with `LAKE_ARTIFACT_CACHE=true`.
+Compiled Manuals store Lean module names and compact maps of UTF-16 line starts.
+Physical files must belong to a named Lean module within the workspace used for
+elaboration. Angle-bracket placeholders and named virtual buffers such as
+`untitled:Untitled-1` use `authored:///<input>`.
+
+`resolveModuleSources srcDirs part` builds a pure resolver in
+`ExceptT String IO`. Supply the current absolute Lake source directories,
+including the directories of contributing modules. The helper canonicalizes
+them, finds one regular source file per referenced module, and checks that
+canonical files remain within their source directories. Missing or ambiguous
+modules and symlink escapes are rejected. Callers with their own source index
+can supply a resolver directly. Lake's artifact cache can reuse the compiled
+Manual across checkouts and source-directory moves.
 
 The Manual bridge uses collision-free `(context, key)` logical identities and
 Verso's occurrence IDs/page registry. Repeated inclusions share analysis but get

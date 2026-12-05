@@ -20,10 +20,15 @@ def loadBundle (file : System.FilePath) : IO Bundle := do
   IO.ofExcept bundle.validate
   return bundle
 
+/-- Resolve the example modules using the examples' Lake source directory. -/
+def exampleSourceResolver (document : Part Genre.Manual) : IO SourceResolver := do
+  let dir ← IO.FS.realPath "examples"
+  IO.ofExcept (← (resolveModuleSources #[dir] document).run)
+
 /-- Offline rendering consults only saved evidence and compiled requests. -/
-def renderDocument (sourceRoot : System.FilePath) (bundle : Bundle) (document : Part Genre.Manual)
+def renderDocument (resolveSource : SourceResolver) (bundle : Bundle) (document : Part Genre.Manual)
     (output : System.FilePath) (features : HtmlFeatures := {}) : IO UInt32 := do
-  let enriched ← IO.ofExcept <| enrich sourceRoot bundle document
+  let enriched ← IO.ofExcept <| enrich resolveSource bundle document
   manualMain enriched (options := []) (config := {
     destination := output, emitHtmlSingle := .immediately, emitHtmlMulti := .immediately
     features })

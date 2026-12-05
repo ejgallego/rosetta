@@ -1,10 +1,42 @@
-"""Verify that cached Manual modules resolve authored origins in a fresh checkout."""
+"""Verify authored origins when Lake reuses Manual modules across paths and source directories."""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+
+
+MOVE_BOOK = """import VersoRosetta
+open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
+
+namespace MoveBook
+
+#docs (Genre.Manual) book "A movable Manual" :=
+:::::::
+FENCElspCode "body" (context := "demo")
+movable source
+FENCE
+:::::::
+
+end MoveBook
+""".replace("FENCE", chr(96) * 3)
+
+CHECK_MOVE = """import MoveBook
+open VersoRosetta
+
+def main : IO Unit := do
+  let dir ← IO.FS.realPath "source-b"
+  let part := MoveBook.book.toPart
+  let resolveSource ← IO.ofExcept (← (resolveModuleSources #[dir] part).run)
+  let #[request] ← IO.ofExcept (collect resolveSource part)
+    | throw (IO.userError "expected one request in the moved Manual")
+  let uri := System.Uri.pathToUri (dir / "MoveBook.lean")
+  unless request.text == "movable source\\n" &&
+      request.origins == #[⟨uri, 8, 0⟩, ⟨uri, 9, 0⟩] do
+    throw (IO.userError s!"unexpected origins for the moved Manual: {Lean.toJson request.origins}")
+  IO.println s!"Checked moved Manual origins at {uri}"
+"""
 
 
 def run(command, cwd, env=None):
@@ -26,17 +58,27 @@ def main():
         for checkout in (first, second):
             run(["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(repo), str(checkout)], root)
             run(["git", "checkout", "--quiet", "--detach", revision], checkout)
+        for checkout, src_dir in ((first, "source-a"), (second, "source-b")):
+            verso = checkout / "verso"
+            (verso / src_dir).mkdir()
+            (verso / src_dir / "MoveBook.lean").write_text(MOVE_BOOK, encoding="utf-8")
+            with (verso / "lakefile.toml").open("a", encoding="utf-8") as lakefile:
+                lakefile.write(f'\n[[lean_lib]]\nname = "MoveBook"\nsrcDir = "{src_dir}"\n')
         env = dict(os.environ, LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true",
                    LAKE_CACHE_DIR=str(root / "lake-cache"))
-        build = ["nice", "-n", "10", "lake", "-v", "build", "VersoRosettaTests"]
+        build = ["nice", "-n", "10", "lake", "-v", "build", "VersoRosettaTests", "MoveBook"]
         library = Path(".lake/build/lib/lean")
-        names = ("VersoRosettaTests.olean", "RosettaWorkflow.olean")
+        names = ("VersoRosettaTests.olean", "RosettaWorkflow.olean", "MoveBook.olean")
+        print("Building the first checkout with an empty Lake artifact cache.", flush=True)
         run(build, first / "verso", env)
         artifacts = {name: (first / "verso" / library / name).read_bytes() for name in names}
         for name, contents in artifacts.items():
             if os.fsencode(first) in contents:
                 raise RuntimeError(f"{name} embeds the original checkout path")
+        if b"source-a/MoveBook.lean" in artifacts["MoveBook.olean"]:
+            raise RuntimeError("MoveBook.olean embeds its old source directory")
         shutil.rmtree(first)
+        print("Checking cache restoration in checkout B with MoveBook in source-b.", flush=True)
 
         log = run(build, second / "verso", env)
         for name, contents in artifacts.items():
@@ -49,6 +91,12 @@ def main():
         result = run([str(exe), "check-origins"], second / "verso", env)
         if (second / "verso").as_uri() not in result:
             raise RuntimeError("the restored Manual did not report the second checkout")
+        if (second / "verso/source-a").exists():
+            raise RuntimeError("the moved Manual still has its original source directory")
+        (second / "verso/CheckMove.lean").write_text(CHECK_MOVE, encoding="utf-8")
+        moved = run(["lake", "env", "lean", "--run", "CheckMove.lean"], second / "verso", env)
+        if (second / "verso/source-b/MoveBook.lean").as_uri() not in moved:
+            raise RuntimeError("the restored MoveBook did not report its new source directory")
         outside = root / "Outside.lean"
         outside.write_text("""import VersoRosetta
 open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
@@ -63,8 +111,9 @@ open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
         if rejected.returncode == 0 or "outside the workspace directory" not in rejected.stdout + rejected.stderr:
             raise RuntimeError(f"Outside source should fail during elaboration:\n{rejected.stdout}{rejected.stderr}")
         print(result.strip())
+        print(moved.strip())
         print("Elaboration rejected a real source file outside the workspace.")
-        print(f"Restored both Manual modules from Lake's cache after removing checkout A ({revision}).")
+        print(f"Restored all three Manual modules from Lake's cache after removing checkout A ({revision}).")
 
 
 if __name__ == "__main__":

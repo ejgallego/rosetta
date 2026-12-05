@@ -22,7 +22,7 @@ def main():
         output = args.output.resolve() if args.output else Path(temporary)
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n", None),
-            ("bridge", "verso-rosetta", "import VersoRosetta\n#check VersoRosetta.collect\n", "verso"),
+            ("bridge", "verso-rosetta", "import VersoRosetta\n#check VersoRosetta.collect\n#check VersoRosetta.resolveModuleSources\n", "verso"),
         ]:
             consumer = output / name
             consumer.mkdir(parents=True, exist_ok=True)
