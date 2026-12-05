@@ -348,8 +348,9 @@ Replay does not verify dependencies.
 Compiled Manuals store the exact string components of Lean module names and
 compact maps of UTF-16 line starts. Physical files must belong to a named Lean
 module within the workspace used for elaboration. Angle-bracket placeholders,
-`untitled:` names, and non-file `scheme://` URIs such as `inmemory://Book.lean`
-use `authored:///<input>`.
+`untitled:` names, and non-file URIs beginning with `scheme:/` use
+`authored:///<input>`. Single-letter prefixes such as `C:/` and `z://` are
+reserved for drive paths.
 
 `resolveModuleSources srcDirs part` builds a pure resolver in
 `ExceptT String IO`. Supply the current absolute Lake source directories,

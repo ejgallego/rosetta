@@ -250,7 +250,7 @@ private def isWithinDirectory (root file : System.FilePath) : Bool :=
 private def isVirtualBuffer (fileName : String) : Bool :=
   (fileName.startsWith '<' && fileName.endsWith '>') ||
   fileName.toLower.startsWith "untitled:" ||
-  match fileName.splitOn "://" with
+  match fileName.splitOn ":/" with
   | scheme :: _ :: _ => scheme.length ≥ 2 && scheme.front.isAlpha &&
       scheme.all (fun c => c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-') &&
       scheme.toLower != "file"
@@ -259,7 +259,7 @@ private def isVirtualBuffer (fileName : String) : Bool :=
 private def authoredSourceModule : DocElabM (Option Name) := do
   let fileName ← getFileName
   if isVirtualBuffer fileName then return none
-  let path ← if fileName.toLower.startsWith "file://" then
+  let path ← if fileName.toLower.startsWith "file:/" then
       match localFileUriPath? fileName with
       | some path => pure path
       | none => throwError "expected a local authored file URI: {fileName}"

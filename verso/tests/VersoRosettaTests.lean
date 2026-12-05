@@ -36,7 +36,8 @@ run_cmd do
 
 A named reference {lspRef "after" "alpha" (context := "demo")}[].
 :::::::
-
+"#
+  let virtual := source ++ r#"
 #guard (collect (fun _ => .error "unexpected source module") mixedEndings.toPart).toOption.any fun requests =>
   if let #[body, reference] := requests then
     let first := body.origins[0]!.line
@@ -48,8 +49,9 @@ A named reference {lspRef "after" "alpha" (context := "demo")}[].
 "#
   let env ← Lean.getEnv
   let options ← Lean.getOptions
-  for fileName in #[none, some "untitled:Untitled-1"] do
-    let (_, messages) ← Lean.Elab.process source env options fileName
+  for fileName in #[none, some "untitled:Untitled-1",
+      some "vscode-notebook-cell:/workspace/Book.ipynb#cell"] do
+    let (_, messages) ← Lean.Elab.process virtual env options fileName
     for message in messages.toList do
       if message.severity == .error then Lean.logError message.data
   for (env, expected) in #[(env, "does not match Lean module"),
@@ -57,6 +59,19 @@ A named reference {lspRef "after" "alpha" (context := "demo")}[].
     let (_, messages) ← Lean.Elab.process source env options (some "examples/RosettaWorkflow.lean")
     unless ← messages.toList.anyM (fun message => do return (← message.data.toString).contains expected) do
       Lean.logError m!"missing authored file error: {expected}"
+  let physical := source ++ r#"
+#guard (collect (fun mod =>
+  if mod == `RosettaWorkflow then .ok "file:///workspace/RosettaWorkflow.lean"
+  else .error "unexpected source module") mixedEndings.toPart).toOption.any fun requests =>
+    requests[0]?.any (·.origins[0]?.any (·.uri == "file:///workspace/RosettaWorkflow.lean"))
+"#
+  let fileUri := System.Uri.pathToUri (← IO.FS.realPath "examples/RosettaWorkflow.lean")
+  let shortUri := "file:" ++ (fileUri.drop "file://".length).toString
+  for fileName in #[shortUri, fileUri] do
+    let (_, messages) ← Lean.Elab.process physical (env.setMainModule `RosettaWorkflow)
+      options (some fileName)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
 
 -- Generate a large block so this test exercises compilation without a long fixture file.
 run_cmd do
