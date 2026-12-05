@@ -52,15 +52,25 @@ CHECK_PATHS = r"""import VersoRosetta
 run_cmd do
   let env ← Lean.getEnv
   let options ← Lean.getOptions
-  for (file, name) in #[("Book.lean", "Book"), ("Alias.lean", "Book"),
-      ("«Book».lean", "«Book»"), ("#Book.lean", "#Book"), ("Book.v1.lean", "Book.v1")] do
-    let path := "Docs:stable/" ++ file
+  for (path, name) in #[("Docs:stable/Book.lean", "Book"), ("Docs:stable/Alias.lean", "Book"),
+      ("Docs:stable/«Book».lean", "«Book»"), ("Docs:stable/#Book.lean", "#Book"),
+      ("Docs:stable/Book.v1.lean", "Book.v1"), ("file:stable/Book.lean", "Book")] do
     let authored ← IO.FS.readFile path
     let source := authored ++ "\n#guard (collect (fun mod => if mod == Lean.Name.mkSimple " ++
       reprStr name ++ " then .ok \"file:///book.lean\" else .error \"module name changed\") book.toPart)" ++
       ".toOption.any fun requests => requests[0]?.any (·.origins[0]?.any (·.uri == \"file:///book.lean\"))"
     let (_, messages) ← Lean.Elab.process source (env.setMainModule (Lean.Name.mkSimple name))
       options (some path)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+  let authored ← IO.FS.readFile "untitled:Untitled-1"
+  let source := authored ++ r#"
+#guard (collect (fun _ => .error "virtual source resolved a module") book.toPart).toOption.any
+  fun requests => requests[0]?.any (·.origins[0]?.any (·.uri == "authored:///<input>"))
+"#
+  for path in #["untitled:Untitled-1", "UNTITLED:Untitled-1", "inmemory://Book.lean",
+      "vscode-notebook-cell://Book.lean"] do
+    let (_, messages) ← Lean.Elab.process source env options (some path)
     for message in messages.toList do
       if message.severity == .error then Lean.logError message.data
 """
@@ -81,9 +91,12 @@ def check_source_paths(verso, env):
     for filename in ("Book.lean", "«Book».lean", "#Book.lean", "Book.v1.lean"):
         (directory / filename).write_text(PATH_BOOK, encoding="utf-8")
     (directory / "Alias.lean").symlink_to("Book.lean")
+    (verso / "file:stable").mkdir()
+    (verso / "file:stable/Book.lean").write_text(PATH_BOOK, encoding="utf-8")
+    (verso / "untitled:Untitled-1").write_text(PATH_BOOK, encoding="utf-8")
     (verso / "CheckPaths.lean").write_text(CHECK_PATHS, encoding="utf-8")
     run(["lake", "env", "lean", "CheckPaths.lean"], verso, env)
-    print("Checked colon-directory, symlink, and exact module-name elaboration.")
+    print("Checked colon-directory, symlink, virtual-buffer, and exact module-name elaboration.")
 
 
 def main():

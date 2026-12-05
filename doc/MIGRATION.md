@@ -254,6 +254,7 @@ take the source text directly. Pass `request.text` at existing call sites.
 
 Compiled Manuals store module names as arrays of raw string components and
 encode authored line starts in one string. A custom resolver returning a
-`file:` URI must supply an absolute local path. Bundle revision 2 is unchanged. Bundles and enriched parts still bind
-the analysis to exact authored URIs. Regenerate a bundle from the pending
-Manual when a resolver produces a different URI.
+`file:` URI must supply an absolute local path and percent-encode whitespace
+and control characters. Bundle revision 2 is unchanged. Bundles and enriched
+parts still bind the analysis to exact authored URIs. Regenerate a bundle
+from the pending Manual when a resolver produces a different URI.

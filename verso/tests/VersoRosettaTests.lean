@@ -189,8 +189,14 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
     check (requests[0]?.any (·.origins[0]?.any (·.uri == System.Uri.pathToUri path)))
       "module with an unusual name did not resolve to its exact filename"
   for uri in #["", "authored://bad\x00uri", "file:C:relative", "FILE:relative",
-      "file:///tmp/escaped%00nul", "file:///tmp/raw\x00nul", "file://elsewhere/tmp/Book.lean"] do
+      "file:///tmp/escaped%00nul", "file:///tmp/raw\x00nul", "file://elsewhere/tmp/Book.lean",
+      "file:///tmp/raw space", "file:///tmp/raw\ttab", "file:///tmp/raw\nnewline",
+      "file:///tmp/raw\x01control", "file:///tmp/raw\x7fdel"] do
     checkRejected (fun _ => .ok uri) pending "invalid authored source URI"
+  let escaped := "file:///tmp/encoded%20space"
+  let requests ← IO.ofExcept <| collect (fun _ => .ok escaped) fixture
+  check (requests[0]?.any (·.origins[0]?.any (·.uri == escaped)))
+    "an encoded space should be accepted in a file URI"
   for starts in #["", "0", "0:", ":0", "-1:0", "0:+1", "x:1", "0:0:1", "0: 0", "1_0:2", "0:1_0"] do
     checkRejected resolveSource { pending with lineStarts := starts } "invalid authored line start"
   for starts in #["0:0;1:2", "0:0;"] do

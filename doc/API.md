@@ -347,8 +347,9 @@ Replay does not verify dependencies.
 
 Compiled Manuals store the exact string components of Lean module names and
 compact maps of UTF-16 line starts. Physical files must belong to a named Lean
-module within the workspace used for elaboration. Angle-bracket placeholders and named virtual buffers such as
-`untitled:Untitled-1` use `authored:///<input>`.
+module within the workspace used for elaboration. Angle-bracket placeholders,
+`untitled:` names, and non-file `scheme://` URIs such as `inmemory://Book.lean`
+use `authored:///<input>`.
 
 `resolveModuleSources srcDirs part` builds a pure resolver in
 `ExceptT String IO`. Supply the current absolute Lake source directories,
@@ -357,8 +358,9 @@ them, finds one regular source file per referenced module, and checks that
 canonical files remain within their source directories. Repeated matches to the
 same canonical file count once. Missing or ambiguous modules and symlink
 escapes are rejected. Callers with their own source index can supply a resolver
-directly. A custom `file:` URI must decode to an absolute local path. Lake's artifact cache can reuse the compiled
-Manual across checkouts and source-directory moves.
+directly. A custom `file:` URI must decode to an absolute local path. Encode
+whitespace and control characters with percent escapes. Lake's artifact cache
+can reuse the compiled Manual across checkouts and source-directory moves.
 
 The Manual bridge uses collision-free `(context, key)` logical identities and
 Verso's occurrence IDs/page registry. Repeated inclusions share analysis but get

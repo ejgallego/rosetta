@@ -90,6 +90,8 @@ private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource :
       let invalid := s!"invalid authored source URI for {mod}"
       if uri.isEmpty || uri.contains '\x00' then throw invalid
       if uri.toLower.startsWith "file:" then
+        if uri.any (fun (c : Char) => c.isWhitespace || c.toNat ≤ 0x20 || c.toNat == 0x7f) then
+          throw invalid
         let some path := localFileUriPath? uri | throw invalid
         (validateSourceDir path).mapError fun _ => invalid
       pure uri
@@ -245,8 +247,10 @@ private def isWithinDirectory (root file : System.FilePath) : Bool :=
   let parts := if parts.getLast? == some "" then parts.dropLast else parts
   parts.isPrefixOf file.components
 
-private def hasVirtualScheme (fileName : String) : Bool :=
-  match fileName.splitOn ":" with
+private def isVirtualBuffer (fileName : String) : Bool :=
+  (fileName.startsWith '<' && fileName.endsWith '>') ||
+  fileName.toLower.startsWith "untitled:" ||
+  match fileName.splitOn "://" with
   | scheme :: _ :: _ => scheme.length ≥ 2 && scheme.front.isAlpha &&
       scheme.all (fun c => c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-') &&
       scheme.toLower != "file"
@@ -254,10 +258,8 @@ private def hasVirtualScheme (fileName : String) : Bool :=
 
 private def authoredSourceModule : DocElabM (Option Name) := do
   let fileName ← getFileName
-  if fileName.startsWith '<' && fileName.endsWith '>' then return none
-  if hasVirtualScheme fileName then
-    unless ← (System.FilePath.mk fileName).pathExists do return none
-  let path ← if fileName.toLower.startsWith "file:" then
+  if isVirtualBuffer fileName then return none
+  let path ← if fileName.toLower.startsWith "file://" then
       match localFileUriPath? fileName with
       | some path => pure path
       | none => throwError "expected a local authored file URI: {fileName}"
