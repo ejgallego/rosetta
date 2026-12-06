@@ -111,6 +111,7 @@ no filesystem resolution or dot-segment normalization.
 | `document.withBorrowed languageId action text?` | Run a callback on this exact admitted version and keep its overlay open. Optionally require matching text |
 | `document.text` | Read the exact text through a current versioned handle |
 | `document.request method params timeoutMs cancel?` | RPC with matching URI/version, checked at admission and delivery |
+| `document.hover position timeoutMs cancel?` | Decode hover contents from this version, including a successful empty result |
 | `document.sourceExcerpt range timeoutMs cancel?` | Read the selected text and semantic coloring from this version |
 | `owner.change text` | Admit an edit and return the owner for the new version |
 | `document.diagnostics` | Read the snapshot through a current handle |
@@ -171,6 +172,11 @@ Both calls work on the index alone, including for an unopened non-file URI.
 For all search candidates, use `client.workspaceSymbols query`. Both search APIs
 reject reversed ranges and reject a resolve response that changes the candidate's
 name, kind, URI or previously supplied container.
+
+`workspaceSymbols`, `lookupSymbols`, `lookupSymbol`, and `symbolSource` take
+optional `timeoutMs` and `cancel?` arguments. The timeout applies to each
+search, deferred resolve, or semantic-token RPC. Cancellation is shared
+throughout the operation.
 
 For Go to Definition, call `document.definitions position` with the position
 of the reference you want to follow. In `MyType measure();`, asking at the
@@ -302,7 +308,12 @@ There are four distinct operations:
 `analyze` degrades explicit optional-feature server errors into `Outcome.failed`
 and unavailable capabilities into `Outcome.unsupported`. Transport, protocol,
 version, cancellation, deadline, IO and cleanup failures abort with their typed
-`ClientError`; a dead session cannot masquerade as a useful saved analysis.
+`ClientError`.
+
+Set `AnalysisOptions.queryTokenTypes` to choose which semantic token types
+receive eager hover and definition queries in code blocks. It
+defaults to `defaultQueryTokenTypes` and works alongside
+`maxQueriesPerCodeBlock`. Explicit references are queried independently.
 
 `QuerySnapshot.definitions` preserves the ranges returned by the prover.
 For a definition in the composed document, `analyze` maps its selection range
@@ -314,6 +325,8 @@ composed document.
 
 Bundle revision 2 stores each request's diagnostics in request coordinates.
 Use `Request.authoredLocations` to recover their locations in the authored file.
+`Bundle.parseJson` and `Bundle.toJsonString` validate bundles when decoding and
+encoding JSON strings. Callers handle reading and writing those strings.
 Live semantic tokens and replay share `validateSemanticSpans`: ranges must be
 positive, single-line, ordered, non-overlapping and on valid UTF-16 boundaries.
 

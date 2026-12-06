@@ -133,12 +133,14 @@ server can call `Rosetta.analyzeWithClient client profile requests` for repeated
 analyses in that session. To let Rosetta start and close a server for each used
 context, call `Rosetta.analyze`. With default analysis options its type is
 `Rosetta.analyze : Array ContextProfile → Array Request → EIO ClientError Bundle`.
+Use `Bundle.toJsonString` and `Bundle.parseJson` to validate analysis evidence
+when encoding or decoding it for replay.
 For a named symbol, `client.symbolSource "rust" "compress" (container? := some "EdwardsPoint")`
 returns the location from the workspace index and the text it selects.
 Use `client.lookupSymbols name container?` to handle zero or multiple exact
 matches. Some servers index just the name. To follow a reference at a known
-position, use `document.definitions position`. Semantic tokens add coloring
-when supported.
+position, use `document.definitions position`. Use `document.hover position` for
+hover text. Semantic tokens add coloring when supported.
 The caller configures the server and waits for indexing as needed.
 Use `ClientConfig.retainedNotificationMethods` and `Client.latestNotification`
 when a loading-state update must survive eviction from the notification journal.

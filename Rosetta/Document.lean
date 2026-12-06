@@ -44,26 +44,6 @@ inductive Outcome (α : Type) where
   | ok (value : α)
 deriving ToJson, FromJson
 
-structure Hover where
-  format : String
-  text : String
-deriving ToJson, FromJson
-
-def decodeHover (value : Json) : Except String (Option Hover) := do
-  if value == .null then return none
-  let contents ← value.getObjVal? "contents"
-  match contents with
-  | .str text => return some { format := "plaintext", text }
-  | .arr items =>
-    let texts ← items.mapM fun item => match item with
-      | .str text => pure text
-      | _ => item.getObjValAs? String "value"
-    return some { format := "plaintext", text := String.intercalate "\n\n" texts.toList }
-  | _ =>
-    let text ← contents.getObjValAs? String "value"
-    let format := (contents.getObjValAs? String "kind").toOption.getD "plaintext"
-    return some { format, text }
-
 structure QuerySnapshot where
   range : Lsp.Range
   hover : Outcome (Option Hover)
@@ -159,5 +139,16 @@ def Bundle.validate (bundle : Bundle) : Except String Unit := do
     for diagnostic in snapshot.diagnostics do
       unless (sourceIndex.byteRange? diagnostic.range).isSome do
         throw "invalid request-relative diagnostic range"
+
+/-- Decode and validate a saved analysis bundle. -/
+def Bundle.parseJson (text : String) : Except String Bundle := do
+  let bundle : Bundle ← fromJson? (← Json.parse text)
+  bundle.validate
+  return bundle
+
+/-- Validate a bundle and serialize it as formatted JSON. -/
+def Bundle.toJsonString (bundle : Bundle) : Except String String := do
+  bundle.validate
+  return (toJson bundle).pretty
 
 end Rosetta

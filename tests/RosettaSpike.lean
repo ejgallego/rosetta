@@ -126,8 +126,14 @@ private def bundleChecks : IO Unit := do
     { range := range 0 0 0 99, message := "oversized saved range" }] }
   check (!({ bundle with requests := #[oversized] }.validate).isOk)
     "bundle validation clamped a saved diagnostic range"
-  let replay ← IO.ofExcept <| (fromJson? (toJson bundle) : Except String Bundle)
+  let json ← IO.ofExcept bundle.toJsonString
+  let replay ← IO.ofExcept <| Bundle.parseJson json
   check (toJson replay == toJson bundle) "bundle replay lost caller provenance"
+  let obsolete := { bundle with formatRevision := 1 }
+  let obsoleteJson := (toJson obsolete).compress
+  check (!obsolete.toJsonString.isOk && !(Bundle.parseJson obsoleteJson).isOk)
+    "bundle JSON helpers accepted an obsolete bundle"
+  check (!(Bundle.parseJson "{").isOk) "bundle parser accepted malformed JSON"
   let mapped ← IO.ofExcept <| request.authoredLocations (range 0 1 0 3)
   check (mapped[0]?.any (·.range == range 10 3 10 5)) "authored diagnostic mapping is not derived correctly"
 
@@ -935,6 +941,99 @@ private def sourceExcerptInterruptionChecks (config : ClientConfig) (file : Syst
     check (bundle.contexts[0]?.any (·.diagnosticCoverage == "excerpt"))
       "analysis did not reuse the session after excerpt interruption"
 
+private def featureInterruptionChecks (client : Client) (label method : String)
+    (run : Nat → Option Std.CancellationToken → EIO ClientError α) : EIO ClientError Unit := do
+  let hold (phase : String) := do
+    let signal := s!"test/held/{label}/{method}/{phase}"
+    client.notify "test/hold-feature" <| Json.mkObj [("method", toJson method), ("signal", toJson signal)]
+    return signal
+  let cancel ← Std.CancellationToken.new
+  let signal ← hold "cancel"
+  let task ← EIO.asTask (run 3000 (some cancel)) .dedicated
+  awaitNotification client signal
+  cancel.cancel
+  check (match ← IO.wait task with | .error (.cancelled actual) => actual == method | _ => false)
+    s!"{label} did not forward cancellation to {method}"
+  let signal ← hold "timeout"
+  let started ← IO.monoMsNow
+  check (← failsWith (run 350 none)
+    (fun error => match error with | .deadline actual => actual == method | _ => false))
+    s!"{label} did not forward its deadline to {method}"
+  check ((← IO.monoMsNow) - started < 2500) s!"{label} used the default deadline for {method}"
+  awaitNotification client signal
+
+private def hoverDecodingChecks (document : Document) (position : Lsp.Position) :
+    EIO ClientError Unit := do
+  let hoverResult (result : Json) := do
+    document.client.notify "test/hover-result" result
+    document.hover position
+  let hover (contents : Json) := hoverResult (Json.mkObj [("contents", contents)])
+  let marked := Json.mkObj [("language", "test-language"), ("value", "source")]
+  let valid : Array (Json × String × String) := #[
+    (Json.mkObj [("kind", "plaintext"), ("value", "plain")], "plaintext", "plain"),
+    (Json.mkObj [("kind", "markdown"), ("value", "**rich**")], "markdown", "**rich**"),
+    (.str "literal", "plaintext", "literal"),
+    (marked, "plaintext", "source"),
+    (.arr #[marked, .str "literal"], "plaintext", "source\n\nliteral")]
+  for (contents, format, text) in valid do
+    let result ← hover contents
+    check (result.any (fun item => item.format == format && item.text == text))
+      s!"Document.hover lost valid contents: {contents.compress}"
+
+  let valueOnly := Json.mkObj [("value", "hello")]
+  for contents in #[Json.mkObj [("kind", toJson (7 : Nat)), ("value", "hello")],
+      Json.mkObj [("kind", "html"), ("value", "hello")],
+      Json.mkObj [("kind", .null), ("language", "test-language"), ("value", "hello")],
+      Json.mkObj [("kind", "markdown"), ("value", .bool true)],
+      valueOnly, .arr #[valueOnly],
+      .arr #[Json.mkObj [("language", .bool true), ("value", "source")]],
+      .arr #[Json.mkObj [("language", "test-language")]], .bool true] do
+    check (← failsWith (hover contents) (fun error => error matches .protocol _))
+      s!"Document.hover accepted malformed contents: {contents.compress}"
+
+  let withRange := fun value => Json.mkObj [("contents", "x"), ("range", value)]
+  for validRange in #[.null, toJson (range 0 7 0 14)] do
+    let result ← hoverResult (withRange validRange)
+    check (result.any (·.text == "x")) "Document.hover lost contents with a valid optional range"
+  check (← failsWith (hoverResult (withRange (.bool true))) (fun error => error matches .protocol _))
+    "Document.hover accepted a malformed range"
+
+private def workspaceFeatureChecks (config : ClientConfig) (uri text : String) :
+    EIO ClientError Unit := Client.withSession { config with timeoutMs := 4000 } fun client => do
+  let position : Lsp.Position := ⟨0, 9⟩
+  let closed ← client.withDocument uri "test-language" text fun document => do
+    let hover ← document.hover position
+    check (hover.any (fun hover => hover.format == "plaintext" && hover.text == "MyType measure()\n\nIndexed member"))
+      "Document.hover lost the MarkedString result"
+    check ((← document.hover ⟨0, 0⟩).isNone) "Document.hover did not preserve null"
+    hoverDecodingChecks document position
+    featureInterruptionChecks client "hover" "textDocument/hover"
+      (fun timeout cancel? => document.hover position timeout cancel?)
+    return document
+  check (← failsWith (closed.hover position)
+    (fun error => match error with
+      | .staleDocument uri version none => uri == closed.uri && version == closed.version
+      | _ => false)) "Document.hover accepted a stale handle"
+
+  let container := some "Container"
+  let apis : Array (String × (String → Nat → Option Std.CancellationToken → EIO ClientError Unit)) := #[
+    ("workspaceSymbols", fun name timeout cancel? => discard <| client.workspaceSymbols name timeout cancel?),
+    ("lookupSymbols", fun name timeout cancel? => discard <| client.lookupSymbols name container timeout cancel?),
+    ("lookupSymbol", fun name timeout cancel? => discard <| client.lookupSymbol name container timeout cancel?),
+    ("symbolSource", fun name timeout cancel? =>
+      discard <| client.symbolSource "test-language" name container timeout cancel?)]
+  let cancel ← Std.CancellationToken.new
+  cancel.cancel
+  for (label, run) in apis do
+    check (← failsWith (run "measure" 3000 (some cancel))
+      (fun error => error matches .cancelled "workspace/symbol")) s!"{label} accepted pre-cancelled work"
+    featureInterruptionChecks client label "workspace/symbol" (run "measure")
+    let deferred := if label == "workspaceSymbols" then "raw-defer" else "deferred"
+    featureInterruptionChecks client label "workspaceSymbol/resolve" (run deferred)
+  featureInterruptionChecks client "symbolSource" "textDocument/semanticTokens/range"
+    (fun timeout cancel? => client.symbolSource "test-language" "measure" container timeout cancel?)
+  check ((← client.document? uri).isNone) "interrupted symbolSource leaked its document"
+
 /-- The indexed declaration starts at a return type whose definition is in another file.
 The preceding Unicode comment and the CRLF terminator exercise exact source slicing. -/
 def workspaceChecks (server : String) : EIO ClientError Unit :=
@@ -952,6 +1051,7 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
         command := "python3", args := #[server], root := "."
         initializationOptions := Json.mkObj <| [
           ("mode", toJson "workspace"), ("sourceUri", toJson uri), ("targetUri", toJson targetUri)] ++ options }
+    workspaceFeatureChecks (workspaceConfig sourceUri []) sourceUri symbolText
     Client.withSession { workspaceConfig sourceUri [] with
         retainedNotificationMethods := #["test/status", "test/null-status", "missing/readiness"] } fun client => do
       assertCheck ((← client.latestNotification "test/status").any (fun params =>
@@ -1271,6 +1371,28 @@ private def analysisBudgetChecks (client : Client) (profile : ContextProfile) (c
       (request.getObjValD "method", request.getObjValD "position")
     check (calls == #[(toJson "textDocument/semanticTokens/full", .null)] ++ expected)
       s!"query budget {budget} sent unexpected feature requests"
+
+private def analysisTokenTypeChecks (client : Client) (profile : ContextProfile) (code reference : Request) :
+    EIO ClientError Unit := do
+  let code := { code with text := "Item arg operation", origins := #[⟨"authored", 0, 0⟩] }
+  let spans : Array SemanticSpan := #[
+    { range := range 0 0 0 4, tokenType := "struct", modifiers := #[] },
+    { range := range 0 5 0 8, tokenType := "typeParameter", modifiers := #[] },
+    { range := range 0 9 0 18, tokenType := "operator", modifiers := #[] }]
+  let profile := { profile with collectDiagnostics := fun _ _ => pure {
+    coverage := "fixture tokens", diagnostics := #[], tokens? := some (.ok spans) } }
+  let cases : Array (AnalysisOptions × Array Lsp.Range) := #[
+    ({}, #[range 0 0 0 4, range 0 5 0 8]),
+    ({ queryTokenTypes := #["operator"] }, #[range 0 9 0 18]),
+    ({ queryTokenTypes := #[] }, #[])]
+  for (options, ranges) in cases do
+    let bundle ← analyzeWithClient client profile #[code, reference] options
+    let body ← IO.ofExcept <| bundle.find code
+    let ref ← IO.ofExcept <| bundle.find reference
+    check (body.queries.map (·.range) == ranges) "analysis selected the wrong token types to query"
+    check (match body.tokens with | .ok actual => toJson actual == toJson spans | _ => false)
+      "query token types changed semantic coloring"
+    check (ref.queries.size == 1) "query token types suppressed an explicit reference"
 
 private def checkAnalysisOverlay (overlay : Document) (text : String) : EIO ClientError Unit := do
   check ((← overlay.text) == text) "analysis closed or changed the caller overlay"
@@ -1667,8 +1789,7 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
       observation.generatedDiagnostics.map (·.message) == #["generated warning", "mixed warning"] &&
       observation.provenance == profile.provenance && observation.completion == toJson true))
       "generated diagnostic or context evidence was lost"
-    let replay ← IO.ofExcept <| (fromJson? (toJson bundle) : Except String Bundle)
-    IO.ofExcept replay.validate
+    let replay ← IO.ofExcept <| bundle.toJsonString >>= Bundle.parseJson
     check (toJson replay == toJson bundle) "successful analysis did not survive JSON replay"
     let withoutDiagnostics := { profile with
       collectDiagnostics := fun _ _ => pure { coverage := "none", diagnostics := #[] } }
@@ -1717,6 +1838,7 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
       check ((← client.request "test/analysis-state" .null) == beforeMismatch)
         "analysis sent document traffic before validating the session or context"
       suppliedTokensChecks client profile code reference
+      analysisTokenTypeChecks client profile code reference
       analysisAliasChecks client withoutDiagnostics code reference
       documentIdentityChecks client uri (System.Uri.pathToUri (root / "src/./lib.rs"))
       diagnosticRoutingChecks client

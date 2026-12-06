@@ -9,9 +9,14 @@ public section
 namespace Rosetta
 open Lean
 
-private def Client.requestWorkspaceSymbols (client : Client) (query : String) :
-    EIO ClientError (Array Json) := do
-  let result ← client.request "workspace/symbol" <| Json.mkObj [("query", toJson query)]
+private def checkCancelled (method : String) (cancel? : Option Std.CancellationToken) :
+    EIO ClientError Unit := do
+  if let some token := cancel? then
+    if ← token.isCancelled then throw <| ClientError.cancelled method
+
+private def Client.requestWorkspaceSymbols (client : Client) (query : String)
+    (timeoutMs : Nat) (cancel? : Option Std.CancellationToken) : EIO ClientError (Array Json) := do
+  let result ← client.request "workspace/symbol" (Json.mkObj [("query", toJson query)]) timeoutMs cancel?
   if result == .null then return #[]
   EIO.ofExcept <| result.getArr?.mapError ClientError.protocol
 
@@ -25,8 +30,9 @@ private def decodeWorkspaceSymbol (value : Json) : Except String Lsp.SymbolInfor
     throw "workspace symbol location has a reversed range"
   return symbol
 
-private def Client.resolveWorkspaceSymbol (client : Client) (value : Json) :
-    EIO ClientError Lsp.SymbolInformation := do
+private def Client.resolveWorkspaceSymbol (client : Client) (value : Json)
+    (timeoutMs : Nat) (cancel? : Option Std.CancellationToken) : EIO ClientError Lsp.SymbolInformation := do
+  checkCancelled "workspaceSymbol/resolve" cancel?
   let location ← EIO.ofExcept <| (value.getObjVal? "location").mapError ClientError.protocol
   if (location.getObjVal? "range").isOk then
     return ← EIO.ofExcept <| (decodeWorkspaceSymbol value).mapError ClientError.protocol
@@ -39,7 +45,7 @@ private def Client.resolveWorkspaceSymbol (client : Client) (value : Json) :
     let uri ← location.getObjValAs? Lsp.DocumentUri "uri"
     return (name, kind, container?, uri)
     ).mapError ClientError.protocol
-  let response ← client.request "workspaceSymbol/resolve" value
+  let response ← client.request "workspaceSymbol/resolve" value timeoutMs cancel?
   let resolved ← EIO.ofExcept <| (decodeWorkspaceSymbol response).mapError ClientError.protocol
   unless resolved.name == name && resolved.kind == kind && resolved.location.uri == uri &&
       container?.all (fun container => resolved.containerName? == some container) do
@@ -47,9 +53,21 @@ private def Client.resolveWorkspaceSymbol (client : Client) (value : Json) :
   return resolved
 
 /-- Search the workspace and resolve deferred locations in all returned candidates. -/
-def Client.workspaceSymbols (client : Client) (query : String) :
+def Client.workspaceSymbols (client : Client) (query : String)
+    (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
     EIO ClientError (Array Lsp.SymbolInformation) := do
-  (← client.requestWorkspaceSymbols query).mapM client.resolveWorkspaceSymbol
+  (← client.requestWorkspaceSymbols query timeoutMs cancel?).mapM fun value =>
+    client.resolveWorkspaceSymbol value timeoutMs cancel?
+
+/-- Ask for hover contents at a position in an admitted document version. -/
+def Document.hover (document : Document) (position : Lsp.Position)
+    (timeoutMs : Nat := document.client.config.timeoutMs)
+    (cancel? : Option Std.CancellationToken := none) : EIO ClientError (Option Hover) := do
+  checkCancelled "textDocument/hover" cancel?
+  let params := Json.mkObj [
+    ("textDocument", Json.mkObj [("uri", toJson document.uri)]), ("position", toJson position)]
+  let result ← document.request "textDocument/hover" params timeoutMs cancel?
+  EIO.ofExcept <| (decodeHover result).mapError ClientError.protocol
 
 /-- Ask for definitions at a position in an admitted document version. -/
 def Document.definitions (document : Document) (position : Lsp.Position)
@@ -67,8 +85,7 @@ def Document.semanticTokens (document : Document) (range? : Option Lsp.Range := 
     (timeoutMs : Nat := document.client.config.timeoutMs)
     (cancel? : Option Std.CancellationToken := none) (sourceIndex? : Option SourceIndex := none) :
     EIO ClientError (Array SemanticSpan) := do
-  if let some token := cancel? then
-    if ← token.isCancelled then throw <| ClientError.cancelled "textDocument/semanticTokens"
+  checkCancelled "textDocument/semanticTokens" cancel?
   let text ← document.text
   if sourceIndex?.any (·.text != text) then
     throw <| ClientError.invalidInput "semantic token source index does not match the document text"
@@ -122,11 +139,14 @@ private def withSourceDocument (client : Client) (uri languageId : String)
 /-- Find distinct indexed locations for an exact name and optional container,
 in server order. The result can be empty or contain several locations. -/
 def Client.lookupSymbols (client : Client) (name : String)
-    (container? : Option String := none) : EIO ClientError (Array Lsp.Location) := do
+    (container? : Option String := none)
+    (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError (Array Lsp.Location) := do
+  checkCancelled "workspace/symbol" cancel?
   if name.isEmpty then throw <| ClientError.invalidInput "empty symbol name"
   if container?.any String.isEmpty then throw <| ClientError.invalidInput "empty symbol container"
   let mut locations : Array Lsp.Location := #[]
-  for value in ← client.requestWorkspaceSymbols name do
+  for value in ← client.requestWorkspaceSymbols name timeoutMs cancel? do
     -- Fuzzy hits may require resolution, so filter on the raw identity first.
     let candidateName ← EIO.ofExcept <| (value.getObjValAs? String "name").mapError ClientError.protocol
     unless candidateName == name do continue
@@ -134,15 +154,17 @@ def Client.lookupSymbols (client : Client) (name : String)
       let candidateContainer? ← EIO.ofExcept <|
         (value.getObjValAs? (Option String) "containerName").mapError ClientError.protocol
       unless candidateContainer? == some container do continue
-    let symbol ← client.resolveWorkspaceSymbol value
+    let symbol ← client.resolveWorkspaceSymbol value timeoutMs cancel?
     unless locations.contains symbol.location do
       locations := locations.push symbol.location
   return locations
 
 /-- Find the unique indexed location for an exact name and optional container. -/
 def Client.lookupSymbol (client : Client) (name : String)
-    (container? : Option String := none) : EIO ClientError Lsp.Location := do
-  let locations ← client.lookupSymbols name container?
+    (container? : Option String := none)
+    (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError Lsp.Location := do
+  let locations ← client.lookupSymbols name container? timeoutMs cancel?
   if let #[location] := locations then return location
   let description := container?.elim name (fun container => s!"{name} in {container}")
   throw <| ClientError.invalidInput s!"Expected one workspace symbol for {description}, found {locations.size}"
@@ -199,15 +221,18 @@ the supplied location. The deadline and cancellation token apply to the semantic
 token request. Return plain text when tokens are unsupported. -/
 def Client.sourceExcerpt (client : Client) (languageId : String) (location : Lsp.Location)
     (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
-    EIO ClientError SourceExcerpt :=
+    EIO ClientError SourceExcerpt := do
+  checkCancelled "textDocument/semanticTokens" cancel?
   withSourceDocument client location.uri languageId fun document => do
     let excerpt ← document.sourceExcerpt location.range timeoutMs cancel?
     return { excerpt with location }
 
 /-- Look up a workspace symbol and read its indexed location. -/
 def Client.symbolSource (client : Client) (languageId name : String)
-    (container? : Option String := none) : EIO ClientError SourceExcerpt := do
-  let location ← client.lookupSymbol name container?
-  client.sourceExcerpt languageId location
+    (container? : Option String := none)
+    (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError SourceExcerpt := do
+  let location ← client.lookupSymbol name container? timeoutMs cancel?
+  client.sourceExcerpt languageId location timeoutMs cancel?
 
 end Rosetta

@@ -11,14 +11,11 @@ open Lean Rosetta Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 namespace RosettaWorkflow
 
 def saveBundle (file : System.FilePath) (bundle : Bundle) : IO Unit := do
-  IO.ofExcept bundle.validate
-  IO.FS.writeFile file (toJson bundle).pretty
+  IO.FS.writeFile file (← IO.ofExcept bundle.toJsonString)
 
 def loadBundle (file : System.FilePath) : IO Bundle := do
-  let json ← IO.ofExcept <| Json.parse (← IO.FS.readFile file)
-  let bundle ← IO.ofExcept <| (fromJson? json : Except String Bundle)
-  IO.ofExcept bundle.validate
-  return bundle
+  let text ← IO.FS.readFile file
+  IO.ofExcept <| (Bundle.parseJson text).mapError fun error => s!"{file}: {error}"
 
 /-- Resolve the example modules using the examples' Lake source directory. -/
 def exampleSourceResolver (document : Part Genre.Manual) : IO SourceResolver := do

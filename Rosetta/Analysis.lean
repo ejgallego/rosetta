@@ -49,11 +49,18 @@ structure ContextProfile where
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
 
+/-- Semantic token types eligible for eager hover and definition queries. -/
+def defaultQueryTokenTypes : Array String := #[
+  "function", "method", "variable", "parameter", "type", "typeParameter", "struct", "enum",
+  "enumMember", "class", "interface", "namespace", "property", "macro"]
+
 /-- Live controls for an analysis run. -/
 structure AnalysisOptions where
   /-- Upper bound on eager hover/definition query pairs in each code block.
   Explicit reference queries do not consume this budget. -/
   maxQueriesPerCodeBlock : Nat := 32
+  /-- Token types to query in code blocks. References are queried independently. -/
+  queryTokenTypes : Array String := defaultQueryTokenTypes
   /-- Deadline for each feature request, defaulting to `ClientConfig.timeoutMs`. -/
   requestTimeoutMs? : Option Nat := none
   /-- Checked between analysis phases and passed to session startup, diagnostic collection,
@@ -133,11 +140,8 @@ private def query (document : Document) (caps : Json) (projection : Projection)
   options.checkCancelled
   let uri := document.uri
   let timeoutMs := options.requestTimeoutMs?.getD document.client.config.timeoutMs
-  let hover ← if supports caps "hoverProvider" then attempt do
-      let params := Json.mkObj [
-        ("textDocument", Json.mkObj [("uri", toJson uri)]), ("position", toJson position)]
-      let result ← document.request "textDocument/hover" params timeoutMs options.cancel?
-      EIO.ofExcept <| (decodeHover result).mapError ClientError.protocol
+  let hover ← if supports caps "hoverProvider" then
+      attempt (document.hover position timeoutMs options.cancel?)
     else pure .unsupported
   options.checkCancelled
   let definitions ← if supports caps "definitionProvider" then
@@ -230,7 +234,7 @@ private def analyzeContext (client : Client) (prepared : PreparedContext) (optio
         -- while explicit reference queries continue to work independently.
         for (token, position) in spans do
           if queries.size ≥ options.maxQueriesPerCodeBlock then break
-          unless #["function", "method", "variable", "parameter", "type", "namespace"].contains token.tokenType do
+          unless options.queryTokenTypes.contains token.tokenType do
             continue
           queries := queries.push (← query document caps projection position token.range options)
       snapshots := snapshots.push {
