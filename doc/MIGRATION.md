@@ -238,3 +238,23 @@ The Isabelle server can launch Poly/ML in a separate Linux process group.
 Rosetta bounds close and only signals its server group. Use a supervisor if
 your deployment also needs escaped descendants reaped after server failure.
 See the [Isabelle profile API](API.md#isabelle-profile).
+
+## Relocatable Manual sources
+
+Pass a `SourceResolver` as the first argument to
+`VersoRosetta.collect resolveSource part` and
+`VersoRosetta.enrich resolveSource bundle part`. To build the resolver in IO,
+call `resolveModuleSources srcDirs part` with the current absolute Lake source
+directories. Use `IO.ofExcept (← (resolveModuleSources srcDirs part).run)` from IO.
+The resolver maps module names to authored URIs, including after a change to
+Lake's `srcDir`. Rebuild Manuals compiled with an older pending payload format.
+
+The generic HTML helpers `sourceHtml`, `codeHtml` and `referenceHtml` now
+take the source text directly. Pass `request.text` at existing call sites.
+
+Compiled Manuals store module names as arrays of raw string components and
+encode authored line starts in one string. A custom resolver returning a
+`file:` URI must supply an absolute local path and percent-encode whitespace
+and control characters. Bundle revision 2 is unchanged. Bundles and enriched
+parts still bind the analysis to exact authored URIs. Regenerate a bundle
+from the pending Manual when a resolver produces a different URI.

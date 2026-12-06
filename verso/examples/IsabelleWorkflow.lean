@@ -72,9 +72,9 @@ private def validate (bundle : Bundle) : EIO ClientError Unit := do
       check (target.uri.endsWith "/src/HOL/HOL.thy") "imported fact resolved outside HOL.thy"
     else check (query.localTargets.contains body.request.key) "local fact did not resolve to the code block"
 
-private def analyzeManual (config : IsabelleConfig) : EIO ClientError Bundle := do
+private def analyzeManual (resolveSource : SourceResolver) (config : IsabelleConfig) : EIO ClientError Bundle := do
   let profile ← isabelleProfile config "isabelle"
-  let requests ← EIO.ofExcept <| (collect document.toPart).mapError ClientError.invalidInput
+  let requests ← EIO.ofExcept <| (collect resolveSource document.toPart).mapError ClientError.invalidInput
   Client.withSession profile.client fun client => do
     let valid ← analyzeWithClient client profile requests
     validate valid
@@ -172,16 +172,18 @@ open IsabelleWorkflow in
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["analyze", isabelle, root, output] =>
+    let resolveSource ← RosettaWorkflow.exampleSourceResolver document.toPart
     let config : IsabelleConfig := { executable := isabelle, root }
     let bundle ← (do
-      let bundle ← analyzeManual config
+      let bundle ← analyzeManual resolveSource config
       analyzePure config
       pure bundle).toIO (IO.userError ∘ toString)
     IO.FS.createDirAll output
     RosettaWorkflow.saveBundle (System.FilePath.mk output / "analysis.json") bundle
-    RosettaWorkflow.renderDocument bundle document.toPart output
+    RosettaWorkflow.renderDocument resolveSource bundle document.toPart output
   | ["replay", bundle, output] =>
-    RosettaWorkflow.renderDocument (← RosettaWorkflow.loadBundle bundle) document.toPart output
+    let resolveSource ← RosettaWorkflow.exampleSourceResolver document.toPart
+    RosettaWorkflow.renderDocument resolveSource (← RosettaWorkflow.loadBundle bundle) document.toPart output
   | [mode, isabelle, root] =>
     unless mode == "hung" || mode == "abrupt" do throw (IO.userError "expected hung or abrupt")
     (exerciseClose { executable := isabelle, root } (mode == "hung")).toIO (IO.userError ∘ toString)

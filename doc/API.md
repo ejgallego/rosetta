@@ -141,8 +141,9 @@ only the latter carry a versioned document handle.
 
 Source composition (`compose`, `Projection.mapRange`), portable bundle
 validation/matching (`Bundle.validate`, `Bundle.find`), and the Verso bridge
-retain their existing responsibilities. The current `VersoRosetta.collect` and
-`VersoRosetta.enrich` entry points operate on Manual parts and remain pure.
+retain their existing responsibilities. `VersoRosetta.collect resolveSource part`
+and `VersoRosetta.enrich resolveSource bundle part` are pure operations on Manual
+parts. Both take a `SourceResolver` of type `Lean.Name → Except String String`.
 
 ## Workspace symbols and source excerpts
 
@@ -339,15 +340,35 @@ version of the file gets its own index, even if the URI is the same.
 `ContextProfile.provenance : Json` is caller-owned evidence copied into the
 context observation. It can record project revision, server version and profile
 identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches exact requests, including authored source URIs. Moving the author
-checkout can require recompilation and reanalysis. A JSON-serializable bundle is
-not a location-independent cache or a certificate that dependencies are unchanged.
+Replay matches exact requests, including authored source URIs. Both pending and
+already-enriched parts resolve their compiled intent using the current resolver.
+A change to the resolved URI requires a new bundle from the pending Manual.
+Replay does not verify dependencies.
+
+Compiled Manuals store the exact string components of Lean module names and
+compact maps of UTF-16 line starts. Physical files must belong to a named Lean
+module within the workspace used for elaboration. Angle-bracket placeholders,
+`untitled:` names, and non-file URIs beginning with `scheme:/` use
+`authored:///<input>`. Single-letter prefixes such as `C:/` and `z://` are
+reserved for drive paths.
+
+`resolveModuleSources srcDirs part` builds a pure resolver in
+`ExceptT String IO`. Supply the current absolute Lake source directories,
+including the directories of contributing modules. The helper canonicalizes
+them, finds one regular source file per referenced module, and checks that
+canonical files remain within their source directories. Repeated matches to the
+same canonical file count once. Missing or ambiguous modules and symlink
+escapes are rejected. Callers with their own source index can supply a resolver
+directly. A custom `file:` URI must decode to an absolute local path. Encode
+whitespace and control characters with percent escapes. Lake's artifact cache
+can reuse the compiled Manual across checkouts and source-directory moves.
 
 The Manual bridge uses collision-free `(context, key)` logical identities and
 Verso's occurrence IDs/page registry. Repeated inclusions share analysis but get
 unique HTML IDs; local definition links select the first occurrence in traversal
-order and work across pages. Other genres can supply their own ID attributes and
-`localLink : String → Option String` to the generic renderer. No filesystem links
+order and work across pages. The generic renderer takes source text and an
+optional snapshot. Other genres can supply ID attributes and
+`localLink : String → Option String`. No filesystem links
 are emitted for external targets. Hover text is escaped before entering Verso's
 shared hover table; successful analysis adds no per-block status paragraph.
 

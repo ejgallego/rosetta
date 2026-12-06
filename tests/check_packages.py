@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,7 +22,7 @@ def main():
         output = args.output.resolve() if args.output else Path(temporary)
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n", None),
-            ("bridge", "verso-rosetta", "import VersoRosetta\n#check VersoRosetta.collect\n", "verso"),
+            ("bridge", "verso-rosetta", "import VersoRosetta\n#check VersoRosetta.collect\n#check VersoRosetta.resolveModuleSources\n", "verso"),
         ]:
             consumer = output / name
             consumer.mkdir(parents=True, exist_ok=True)
@@ -31,7 +32,7 @@ def main():
                       f'rev = "{revision}"\n')
             if subdir:
                 config += 'subDir = "verso"\n'
-                # Reuse exact warmed external checkouts, never Rosetta source.
+                # Copy exact warmed dependencies into this consumer's package directory.
                 for entry in bridge_manifest["packages"]:
                     if entry["type"] != "git":
                         continue
@@ -45,7 +46,7 @@ def main():
                     destination = consumer / ".lake/packages" / package
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     if not destination.exists():
-                        destination.symlink_to(source.resolve(), target_is_directory=True)
+                        shutil.copytree(source, destination, symlinks=True)
             (consumer / "lakefile.toml").write_text(config + '[[lean_lib]]\nname = "Consumer"\n')
             (consumer / "Consumer.lean").write_text(imports)
             subprocess.run(["lake", "build"], cwd=consumer, check=True)

@@ -107,10 +107,23 @@ parent directory within the Git checkout. For local development use
 `require «verso-rosetta» from "/path/to/rosetta/verso"`.
 
 `import VersoRosetta` registers the experimental `lspCode` block and `lspRef`
-role for Manual documents. `VersoRosetta.collect` gathers inert requests;
-`Rosetta.analyze` performs the explicit IO stage; `VersoRosetta.enrich` attaches
-accepted results before ordinary HTML/TeX rendering. Compilation and offline
-enrichment do not start servers.
+role for Manual documents. Resolve the authored Lean modules using the current
+absolute Lake source directories, then use the same resolver for collection and
+enrichment.
+
+```lean
+let dir ← IO.FS.realPath "examples"
+let resolveSource ← IO.ofExcept (← (VersoRosetta.resolveModuleSources #[dir] part).run)
+let requests ← IO.ofExcept (VersoRosetta.collect resolveSource part)
+-- After Rosetta.analyze has produced a bundle:
+let enriched ← IO.ofExcept (VersoRosetta.enrich resolveSource bundle part)
+```
+
+Compiled intent stores Lean module names and compact line maps. Lake can reuse
+these modules across checkouts and `srcDir` changes with
+`LAKE_ARTIFACT_CACHE=true`. A resolver can handle documents from several source
+directories. Each referenced module must have a unique source within those
+directories. Synthetic buffers use a non-file URI.
 
 Logical `(context, key)` identities cannot collide through punctuation. Repeated
 inclusions share snapshots and receive distinct Verso IDs. Definition links use
@@ -119,8 +132,12 @@ multi-page output. The renderer remains usable by other genres through explicit
 ID attributes and a local-link resolver.
 
 Saved bundles use revision 2; regenerate older bundles. Replay matches exact
-compiled requests, including authored file URIs, and does not verify external
-project freshness. Profiles may record caller-owned provenance for review.
+requests, including resolved authored file URIs. Regenerate the bundle when
+moving to a different authored URI. Replay does not verify external project
+freshness. Profiles may record caller-owned provenance for review.
+
+Run the checkout and `srcDir` artifact-cache regressions from a clean commit with
+`python3 verso/tests/check_artifact_relocation.py`.
 
 See the shared [API guide](../doc/API.md). Both packages are covered by the
 repository's [Apache 2.0 license](../LICENSE).

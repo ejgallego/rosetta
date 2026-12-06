@@ -41,7 +41,7 @@ def diagnostics (document : Rosetta.Document) (cancel? : Option Std.Cancellation
 
 /-- Explicit IO stage. The temporary fixture file belongs to the profile's
 project. Rosetta opens an overlay without rewriting this file. -/
-def analyzeDocument (server : System.FilePath) : EIO ClientError Bundle := do
+def analyzeDocument (resolveSource : SourceResolver) (server : System.FilePath) : EIO ClientError Bundle := do
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun root => do
     let file := root / "Example.mock"
@@ -54,11 +54,11 @@ def analyzeDocument (server : System.FilePath) : EIO ClientError Bundle := do
       document := file, referencePrefix := "", referenceSuffix := ""
       provenance := Json.mkObj [("profile", toJson "rosetta-workflow-mock")]
       collectDiagnostics := diagnostics }
-    let requests ← EIO.ofExcept <| (collect document).mapError ClientError.invalidInput
+    let requests ← EIO.ofExcept <| (collect resolveSource document).mapError ClientError.invalidInput
     analyze #[profile] requests
 
 /-- Attach saved analysis to the compiled document and run Verso's Manual renderer. -/
-def render (bundle : Bundle) (output : System.FilePath) : IO UInt32 :=
-  renderDocument bundle document output
+def render (resolveSource : SourceResolver) (bundle : Bundle) (output : System.FilePath) : IO UInt32 :=
+  renderDocument resolveSource bundle document output
 
 end RosettaWorkflow
