@@ -115,23 +115,36 @@ private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource :
 inductive Payload where
   | pending (request : PendingRequest)
   | analyzed (pending : PendingRequest) (snapshot : RequestSnapshot)
+      (externalLinks : Array (DefinitionTarget × String) := #[])
 deriving ToJson, FromJson
 
 private def Payload.intent : Payload → PendingRequest
-  | .pending request | .analyzed request _ => request
+  | .pending request | .analyzed request _ _ => request
 
 private def Payload.toRequest (payload : Payload) (resolveSource : SourceResolver) : Except String Request := do
   let request ← payload.intent.toRequest resolveSource
-  if let .analyzed _ snapshot := payload then
+  if let .analyzed _ snapshot _ := payload then
     unless snapshot.request.sameContent request do throw s!"analysis request changed: {request.key}"
   return request
 
 def Payload.snapshot? : Payload → Option RequestSnapshot
   | .pending _ => none
-  | .analyzed _ snapshot => some snapshot
+  | .analyzed _ snapshot _ => some snapshot
+
+private def Payload.externalLink : Payload → DefinitionTarget → Option String
+  | .pending _ => fun _ => none
+  | .analyzed _ _ links => fun target => (links.find? (·.1 == target)).map (·.2)
 
 /-- Logical identity is independent of delimiters and rendered occurrences. -/
 def requestKey (context key : String) : String := (toJson (context, key)).compress
+
+private def hashHex (value : UInt64) : String := Id.run do
+  let hexDigit := fun (n : UInt64) =>
+    if n < 10 then Char.ofNat ('0'.toNat + n.toNat) else Char.ofNat ('a'.toNat + n.toNat - 10)
+  let mut out := ""
+  for shift in #[60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0] do
+    out := out.push (hexDigit ((value >>> shift) &&& 0xf))
+  return out
 
 private def requestDomain : Name := ``Rosetta.Request
 
@@ -146,7 +159,8 @@ private def registerRequest (id : InternalId) (data : Json) : ReaderT TraverseCo
     | .ok payload => pure payload
     | .error message => Verso.reportError message; return
   let path ← (·.path) <$> read
-  discard <| externalTag id path s!"rosetta-{payload.intent.key}"
+  -- Only the HTML tag hint is hashed. The domain lookup keeps the full key.
+  discard <| externalTag id path s!"rosetta-{hashHex (hash payload.intent.key)}"
   modify fun state =>
     if (state.getDomainObject? requestDomain payload.intent.key).isSome then state
     else state.saveDomainObject requestDomain payload.intent.key id
@@ -183,7 +197,8 @@ block_extension Block.lspCode (request : PendingRequest) via withHighlighting wh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| codeHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| codeHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id)
+        (localLink state) payload.externalLink
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
@@ -208,32 +223,47 @@ inline_extension Inline.lspReference (request : PendingRequest) via withHighligh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
-      liftM <| referenceHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id) (localLink state)
+      liftM <| referenceHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id)
+        (localLink state) payload.externalLink
   toTeX := some <| fun go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload => go (.code payload.intent.text)
 
 structure CodeConfig where
-  key : String
+  key? : Option String
   context : String
-
-structure ReferenceConfig extends CodeConfig where
-  written : Verso.ArgParse.WithSyntax String
 
 section
 variable [Monad m] [MonadInfoTree m] [MonadResolveName m] [MonadEnv m] [MonadError m]
 
 instance : Verso.ArgParse.FromArgs CodeConfig m where
-  fromArgs := CodeConfig.mk <$> .positional `key .string <*> .named' `context false
-
-instance : Verso.ArgParse.FromArgs ReferenceConfig m where
-  fromArgs := (fun key written context => { key, context, written }) <$>
-    .positional `key .string <*> .positional `written (.withSyntax .string) <*> .named' `context false
+  fromArgs := CodeConfig.mk <$> optional (.positional `key .string) <*> .named' `context false
 end
 
 private initialize authoredSourceIndex : EnvExtension (Option SourceIndex) ←
   registerEnvExtension (pure none) (asyncMode := .local)
+
+private initialize requestOccurrences : EnvExtension (Std.HashMap String Nat) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+private def authoredKey (config : CodeConfig) (sourceModule? : Option Name) (kind : RequestKind)
+    (text : String) : DocElabM String := do
+  if let some key := config.key? then return requestKey config.context key
+  let scope ← match sourceModule?.bind sourceModuleComponents? with
+    | some components => pure (toJson components)
+    | none =>
+      let mod ← getMainModule
+      let modComponents? := if !mod.isAnonymous && mod != `_stdin then sourceModuleComponents? mod else none
+      match modComponents? with
+      | some components => pure (Json.mkObj [("virtual", toJson components)])
+      | none => throwError "keyless Rosetta requests require a named Lean module; supply an explicit key"
+  let identity := (Json.arr #[toJson config.context, scope, toJson kind, toJson text]).compress
+  let env ← getEnv
+  let counts := requestOccurrences.getState env
+  let index := counts[identity]?.getD 0
+  setEnv (requestOccurrences.setState env (counts.insert identity (index + 1)))
+  return (Json.arr #[toJson config.context, toJson "auto", toJson s!"{hashHex (hash identity)}-{index}"]).compress
 
 private def getAuthoredSourceIndex (source : String) : DocElabM SourceIndex := do
   if let some index := authoredSourceIndex.getState (← getEnv) then
@@ -305,36 +335,51 @@ private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String �
     lineStarts := lineStarts.push (encodeLineStart position)
   return (text, String.intercalate ";" lineStarts.toList)
 
+private def pendingRequest (config : CodeConfig) (kind : RequestKind) (text lineStarts : String) :
+    DocElabM PendingRequest := do
+  let sourceModule? ← authoredSourceModule
+  let key ← authoredKey config sourceModule? kind text
+  return { key, context := config.context, kind, text, sourceModule?, lineStarts }
+
 /-- Experimental syntax: compilation records intent and never starts a server. -/
 @[code_block]
 def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do
     let (text, lineStarts) ← codeSource contents
-    let request : PendingRequest := {
-      key := requestKey config.context config.key, context := config.context
-      kind := .code, text, sourceModule? := ← authoredSourceModule, lineStarts }
+    let request ← pendingRequest config .code text lineStarts
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
-/-- Named references are compiled as inert requests in an explicitly named scope. -/
+private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (String × String) := do
+  let fileMap ← getFileMap
+  let multiline (text : String) := text.any (fun c => c == '\n' || c == '\r')
+  -- The parser can treat whitespace at the brackets as trivia.
+  if let some (opening, closing) := (Lean.Doc.RoleView.of ⟨← getRef⟩).bind (·.brackets) then
+    if let (some start, some stop) := (opening.getTailPos?, closing.getPos?) then
+      if multiline (start.extract fileMap.source stop) then
+        throwError "lspRef requires a nonempty single-line body"
+  let #[inline] := contents
+    | throwError "lspRef requires exactly one nonempty single-line code or plain-text inline"
+  let (text, sourceSyntax) ← if let some code := Lean.Doc.CodeView.of inline then
+      pure (code.getVersoCode, code.content.raw)
+    else if let some text := Lean.Doc.TextView.of inline then
+      pure (text.getVersoText, text.content.raw)
+    else throwErrorAt inline "lspRef expects inline code or plain text"
+  if text.trimAscii.isEmpty || multiline text then
+    throwErrorAt inline "lspRef requires a nonempty single-line body"
+  let some range := sourceSyntax.getRange? | throwErrorAt inline "lspRef requires source positions"
+  unless range.start.extract fileMap.source range.stop == text do
+    throwErrorAt inline "lspRef text must match its authored source exactly"
+  let sourceIndex ← getAuthoredSourceIndex fileMap.source
+  let some position := sourceIndex.position? range.start.byteIdx
+    | throwErrorAt inline "invalid authored reference offset"
+  return (text, encodeLineStart position)
+
+/-- References record one authored inline in an explicitly named analysis context. -/
 @[role]
-def lspRef : RoleExpanderOf ReferenceConfig
+def lspRef : RoleExpanderOf CodeConfig
   | config, contents => do
-    unless contents.isEmpty do throwError "lspRef displays its written name; its body must be empty"
-    let text := config.written.val
-    if text.isEmpty || (SourceIndex.ofString text).lineCount != 1 then
-      throwError "expected a nonempty single-line reference"
-    let some range := config.written.syntax.getRange? | throwError "reference requires source positions"
-    let fileMap ← getFileMap
-    let raw := range.start.extract fileMap.source range.stop
-    unless raw == "\"" ++ text ++ "\"" do
-      throwError "escaped reference literals are not supported by this experimental source mapper"
-    let sourceIndex ← getAuthoredSourceIndex fileMap.source
-    let some position := sourceIndex.position? (range.start.byteIdx + 1)
-      | throwError "invalid authored reference offset"
-    let request : PendingRequest := {
-      key := requestKey config.context config.key, context := config.context
-      kind := .reference, text, sourceModule? := ← authoredSourceModule
-      lineStarts := encodeLineStart position }
+    let (text, lineStarts) ← referenceSource contents
+    let request ← pendingRequest config .reference text lineStarts
     ``(Inline.other (Inline.lspReference $(quote request)) #[])
 
 /-- Transform extension children as well as ordinary blocks. Other extensions'
@@ -422,8 +467,19 @@ def collect (resolveSource : SourceResolver) (part : Part Manual) : Except Strin
     return payload) part
   return (← action.run #[]).2
 
+private def resolveExternalLinks (snapshot : RequestSnapshot)
+    (externalLink : DefinitionTarget → Option String) : Array (DefinitionTarget × String) := Id.run do
+  let mut links := #[]
+  for query in snapshot.queries do
+    if let .ok #[target] := query.definitions then
+      if !links.any (·.1 == target) then
+        if let some href := externalLink target then
+          links := links.push (target, href)
+  return links
+
 /-- Resolve compiled authored modules and attach matching snapshots for offline replay. -/
-def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual) :
+def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual)
+    (externalLink : DefinitionTarget → Option String := fun _ => none) :
     Except String (Part Manual) := do
   bundle.validate
   let byKey := bundle.requests.foldl (init := ({} : Std.HashMap String RequestSnapshot))
@@ -437,7 +493,8 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
     let some snapshot := byKey[request.key]?
       | throw s!"missing analysis for {request.key}"
     let snapshot ← snapshot.bind request
-    return Payload.analyzed payload.intent snapshot) part
+    let links := resolveExternalLinks snapshot externalLink
+    return Payload.analyzed payload.intent snapshot links) part
   let (part, seen) ← action.run {}
   let usedContexts := seen.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
     contexts.insert request.context

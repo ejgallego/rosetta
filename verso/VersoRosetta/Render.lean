@@ -4,8 +4,10 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 import Rosetta.Document
+import MD4Lean
 import Verso.Doc.Html
 import Verso.Doc.TeX
+import Verso.Output.Html.Entities
 
 namespace VersoRosetta
 open Lean Verso Rosetta
@@ -25,7 +27,12 @@ def css : String := "
 .lsp-error { text-decoration: underline wavy #b91c1c; text-underline-offset: .2em; }
 .lsp-status { font-size: .85em; color: var(--text-muted, #6b7280); }
 .lsp-diagnostics { border-left: .2em solid #b91c1c; padding-left: 1.5rem; }
-.lsp-hover-content { white-space: pre-wrap; max-width: 40rem; font-family: monospace; }
+.lsp-hover { max-width: 40rem; }
+.lsp-hover pre { white-space: pre-wrap; margin: .35rem 0; font-family: monospace; }
+.lsp-hover p { margin: .35rem 0; }
+.lsp-hover ul, .lsp-hover ol { margin: .35rem 0; padding-left: 1.25rem; }
+.lsp-hover blockquote { border-left: .2em solid #d1d5db; margin: .35rem 0; padding-left: .75rem; }
+.lsp-hover hr { border: 0; border-top: 1px solid #d1d5db; margin: .45rem 0; }
 .tippy-box[data-theme~='verso-rosetta'] { background: #fff; color: #111827; border: 1px solid #9ca3af; }
 "
 
@@ -61,23 +68,98 @@ private def tokenClass (kind : String) : String :=
   | "comment" => "lsp-comment"
   | _ => "lsp-token"
 
-private def hoverContent (query : QuerySnapshot) : Html :=
+-- Keep raw HTML disabled; also omit MD_FLAG_TABLES because pinned MD4Lean aborts on header-only tables.
+private def hoverMarkdownFlags : UInt32 :=
+  MD4Lean.MD_FLAG_NOHTML ||| MD4Lean.MD_FLAG_STRIKETHROUGH
+
+private def stripTrailingNewline (text : String) : String :=
+  if text.endsWith "\n" then (text.dropEnd 1).copy else text
+
+mutual
+  -- Untrusted hover Markdown renders links and images as plain text rather than live URLs.
+  private partial def renderMarkdownText : MD4Lean.Text → Html
+    | .normal s => .text s
+    | .nullchar => .text "\uFFFD"
+    | .br _ => Html.element "br" #[] .empty
+    | .softbr _ => .text "\n"
+    | .entity e => .text (Verso.Output.Html.decodeEntity? e |>.getD e)
+    | .em xs => Html.element "em" #[] (renderMarkdownTexts xs)
+    | .strong xs => Html.element "strong" #[] (renderMarkdownTexts xs)
+    | .del xs => Html.element "del" #[] (renderMarkdownTexts xs)
+    | .u xs | .wikiLink _ xs | .a _ _ _ xs | .img _ _ xs => renderMarkdownTexts xs
+    | .code chunks | .latexMath chunks | .latexMathDisplay chunks =>
+      Html.element "code" #[] (.text (String.join chunks.toList))
+
+  private partial def renderMarkdownTexts (xs : Array MD4Lean.Text) : Html :=
+    .seq (xs.map renderMarkdownText)
+end
+
+mutual
+  private partial def renderMarkdownBlock : MD4Lean.Block → Html
+    | .p xs => Html.element "p" #[] (renderMarkdownTexts xs)
+    | .header _ xs => Html.element "p" #[] (Html.element "strong" #[] (renderMarkdownTexts xs))
+    | .code _ _ _ chunks =>
+      Html.element "pre" #[]
+        (Html.element "code" #[] (.text (stripTrailingNewline (String.join chunks.toList))))
+    | .hr => Html.element "hr" #[] .empty
+    | .ul tight _ items => Html.element "ul" #[] (.seq (items.map (renderMarkdownListItem tight)))
+    | .ol tight start _ items =>
+      let attrs := if start == 1 then #[] else #[("start", toString start)]
+      Html.element "ol" attrs (.seq (items.map (renderMarkdownListItem tight)))
+    | .blockquote bs => Html.element "blockquote" #[] (.seq (bs.map renderMarkdownBlock))
+    | .table .. | .html _ => .empty
+
+  private partial def renderMarkdownListItem (tight : Bool) (item : MD4Lean.Li MD4Lean.Block) : Html :=
+    Html.element "li" #[] (.seq (item.contents.map fun
+      | .p xs => if tight then renderMarkdownTexts xs else renderMarkdownBlock (.p xs)
+      | block => renderMarkdownBlock block))
+end
+
+private def hoverBox (body : Html) : Html :=
+  Html.element "div" #[("class", "lsp-hover")] body
+
+private def markdownHover (text : String) : Option Html :=
+  -- Replace U+0000 before calling MD4Lean: CommonMark maps NUL to U+FFFD,
+  -- and pinned MD4Lean mishandles NUL inside code blocks and code spans.
+  let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n" |>.replace "\x00" "\uFFFD"
+  if normalized.trimAscii.isEmpty then none
+  else match MD4Lean.parse normalized hoverMarkdownFlags with
+    | some doc =>
+      if doc.blocks.isEmpty then none
+      else some (hoverBox (.seq (doc.blocks.map renderMarkdownBlock)))
+    | none => some (hoverBox (Html.element "pre" #[] (.text text)))
+
+private def hoverContent (query : QuerySnapshot) (isReference : Bool) : Option Html := do
   let content := match query.hover with
-    | .ok (some hover) => Html.element "pre" #[("class", "lsp-hover-content")] (.text hover.text)
-    | .ok none | .unsupported => .empty
-    | .failed message => Html.element "p" #[] (.text s!"Hover unavailable: {message}")
-  let definitions := match query.definitions with
-    | .ok targets => Html.element "p" #[] <| .text <|
-        if targets.isEmpty then "Unresolved reference"
-        else if targets.size == 1 then "Definition found"
-        else s!"Multiple definition targets: {targets.size}"
-    | .unsupported => Html.element "p" #[] (.text "Definition lookup unsupported")
-    | .failed message => Html.element "p" #[] (.text s!"Definition lookup failed: {message}")
-  content ++ definitions
+    | .ok (some hover) =>
+      if hover.format == "markdown" then markdownHover hover.text
+      else if hover.text.isEmpty then none
+      else some (hoverBox (Html.element "pre" #[] (.text hover.text)))
+    | .ok none | .unsupported => none
+    | .failed message => some (Html.element "p" #[] (.text s!"Hover unavailable: {message}"))
+  let footer := match query.definitions with
+    | .ok targets =>
+      if targets.size > 1 then some s!"Multiple definition targets: {targets.size}"
+      else if isReference && targets.isEmpty then some "Unresolved reference"
+      else if isReference && content.isNone then some "Definition found"
+      else none
+    | .unsupported => if isReference then some "Definition lookup unsupported" else none
+    | .failed message => some s!"Definition lookup failed: {message}"
+  if let some footer := footer then
+    return content.getD .empty ++ Html.element "p" #[] (.text footer)
+  content
+
+private def queryLink (query : QuerySnapshot) (localLink : String → Option String)
+    (externalLink : DefinitionTarget → Option String) : Option String := do
+  let .ok #[target] := query.definitions | none
+  if let #[key] := query.localTargets then
+    if let some href := localLink key then return href
+  externalLink target
 
 private def rangedSourceHtml {g : Doc.Genre} (text : String) (tokens? : Option (Outcome (Array SemanticSpan)))
     (queries : Array QuerySnapshot) (diagnostics : Array Lsp.Diagnostic)
-    (localLink : String → Option String := fun _ => none) : Code.HighlightHtmlM g Html := do
+    (localLink : String → Option String) (externalLink : DefinitionTarget → Option String)
+    (isReference : Bool := false) : Code.HighlightHtmlM g Html := do
   let mut boundaries := #[0, text.utf8ByteSize]
   let tokens := match tokens? with | some (.ok spans) => spans | _ => #[]
   let sourceIndex := SourceIndex.ofString text
@@ -103,25 +185,23 @@ private def rangedSourceHtml {g : Doc.Genre} (text : String) (tokens? : Option (
       diagnostic.severity? == some .error && covers range start stop
     let mut attrs := #[("class", style ++ if error then " lsp-error" else "")]
     let query? := (queries.find? (fun (_, range) => covers range start stop)).map (·.1)
-    if let some query := query? then
-      let hoverId ← Code.addHover (g := g) (hoverContent query)
+    if let some content := query?.bind (hoverContent · isReference) then
+      let hoverId ← Code.addHover (g := g) content
       attrs := attrs ++ #[("data-verso-hover", toString hoverId), ("tabindex", "0")]
     let span := Html.element "span" attrs (.text text)
-    let localTarget? := query?.bind fun query => match query.definitions with
-      | .ok targets => if targets.size == 1 && query.localTargets.size == 1 then query.localTargets[0]? else none
-      | _ => none
-    let span := match localTarget? >>= localLink with
+    let span := match query?.bind (queryLink · localLink externalLink) with
       | some href => Html.element "a" #[("href", href)] span
       | none => span
     out := out ++ span
   return out
 
-/-- Render source from ranged overlays without encoding foreign identifiers as
-Lean constants. Hover HTML is escaped before entering Verso's shared table. -/
+/-- Render source from ranged overlays, escaping hover text in Verso's shared table. -/
 def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
-    (localLink : String → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
+    (localLink : String → Option String := fun _ => none)
+    (externalLink : DefinitionTarget → Option String := fun _ => none)
+    (isReference : Bool := false) : Code.HighlightHtmlM g Html :=
   rangedSourceHtml text (snapshot?.map (·.tokens)) (snapshot?.map (·.queries) |>.getD #[])
-    (snapshot?.map (·.diagnostics) |>.getD #[]) localLink
+    (snapshot?.map (·.diagnostics) |>.getD #[]) localLink externalLink isReference
 
 private def diagnosticList (diagnostics : Array Lsp.Diagnostic) (whereText : Lsp.Diagnostic → String) : Html :=
   if diagnostics.isEmpty then .empty else
@@ -147,22 +227,23 @@ private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
     diagnostics]
 
 def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
-    (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
-    Code.HighlightHtmlM g Html :=
-  panelHtml (sourceHtml text snapshot? localLink) (snapshot?.map (·.tokens))
+    (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)
+    (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
+  panelHtml (sourceHtml text snapshot? localLink externalLink) (snapshot?.map (·.tokens))
     (snapshot?.map diagnosticsHtml |>.getD .empty) attrs
 
 def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
-    (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
-    Code.HighlightHtmlM g Html := do
+    (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)
+    (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html := do
   return Html.element "code" (attrs ++ #[("class", "hl lsp lsp-reference")])
-    (← sourceHtml text snapshot? localLink)
+    (← sourceHtml text snapshot? localLink externalLink (isReference := true))
 
 /-- Render a standalone workspace slice with diagnostics numbered in the original file. -/
-def snapshotHtml {g : Doc.Genre} (snapshot : SourceSnapshot) (attrs : Array (String × String) := #[]) :
-    Code.HighlightHtmlM g Html :=
+def snapshotHtml {g : Doc.Genre} (snapshot : SourceSnapshot) (attrs : Array (String × String) := #[])
+    (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
   let tokens? := some snapshot.tokens
-  panelHtml (rangedSourceHtml snapshot.text tokens? snapshot.queries snapshot.diagnostics) tokens?
+  panelHtml (rangedSourceHtml snapshot.text tokens? snapshot.queries snapshot.diagnostics
+    (fun _ => none) externalLink) tokens?
     (diagnosticList snapshot.diagnostics fun diagnostic =>
       s!" (line {snapshot.range.start.line + diagnostic.range.start.line + 1})") attrs
 

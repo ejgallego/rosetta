@@ -427,14 +427,31 @@ directly. A custom `file:` URI must decode to an absolute local path. Encode
 whitespace and control characters with percent escapes. Lake's artifact cache
 can reuse the compiled Manual across checkouts and source-directory moves.
 
-The Manual bridge uses collision-free `(context, key)` logical identities and
-Verso's occurrence IDs/page registry. Repeated inclusions share analysis but get
-unique HTML IDs; local definition links select the first occurrence in traversal
-order and work across pages. The generic renderer takes source text and an
-optional snapshot. Other genres can supply ID attributes and
-`localLink : String → Option String`. No filesystem links
-are emitted for external targets. Hover text is escaped before entering Verso's
-shared hover table; successful analysis adds no per-block status paragraph.
+For Manual syntax, write `lspCode (context := "rust")` on a code fence or
+`` {lspRef (context := "rust")}[`step`] `` in prose. Both accept an optional
+positional string key before the context. A reference body is one nonempty,
+single-line inline code span or plain-text inline with exact authored text.
+Use inline code for prover escapes.
+
+Explicit keys encode `(context, key)`. Automatic keys store a compact hash
+of the module, context, kind and exact text together with the zero-based
+occurrence index among matching keyless snippets. Keyless requests require a
+named Lean module; unnamed virtual buffers such as `_stdin` must supply an
+explicit key. Their JSON shape keeps automatic keys disjoint from explicit keys.
+Repeated inclusions share analysis and receive unique Verso IDs. Local
+definition links select the first occurrence in traversal order across pages.
+
+`VersoRosetta.enrich` and the generic renderers accept
+`externalLink : DefinitionTarget → Option String` for a unique definition whose
+local link cannot be resolved. Saved bundles remain renderer-neutral; `enrich`
+resolves and attaches only the site URLs for that render pass. Supply URLs
+trusted by your application. Local links always take precedence.
+Markdown hovers are parsed with `MD4Lean` (CommonMark with strikethrough, raw
+HTML disabled, and links/images rendered as plain text),
+escaping all hover text. Ordinary code shows definition
+footers for failed lookups and multiple targets. Explicit references also
+report unresolved and unsupported lookups, and show a success footer when
+there is no hover content.
 
 Session close is bounded. The writer owns stdin exclusively and dropping it
 signals EOF. `CloseReport.workers` records reader, writer, stderr and watchdog

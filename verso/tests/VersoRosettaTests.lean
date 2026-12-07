@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 import VersoRosetta
 import RosettaWorkflow
+import WorkflowSupport
 
 open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -16,7 +17,7 @@ namespace VersoRosettaTests
 foreign code
 ```
 
-A named reference {lspRef "reference" "foreign" (context := "demo")}[] shares its context.
+A named reference {lspRef "reference" (context := "demo")}[`foreign`] shares its context.
 :::::::
 
 #guard (collect (fun _ => .ok "file:///workspace/VersoRosettaTests.lean") document.toPart).toOption.any fun requests =>
@@ -34,7 +35,7 @@ run_cmd do
 ```lspCode "mixed" (context := "demo")
 "# ++ "alpha\r😀beta\n" ++ r#"```
 
-A named reference {lspRef "after" "alpha" (context := "demo")}[].
+A named reference {lspRef "after" (context := "demo")}[`alpha`].
 :::::::
 "#
   let virtual := source ++ r#"
@@ -72,6 +73,137 @@ A named reference {lspRef "after" "alpha" (context := "demo")}[].
       options (some fileName)
     for message in messages.toList do
       if message.severity == .error then Lean.logError message.data
+
+run_cmd do
+  let source := r#"open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
+
+#docs (Genre.Manual) keylessFirst "Keyless snippets" :=
+:::::::
+```lspCode (context := "stable")
+step
+```
+{lspRef (context := "stable")}[`step`]
+:::::::
+
+#docs (Genre.Manual) keylessSecond "Additional snippets" :=
+:::::::
+```lspCode (context := "stable")
+step
+```
+{lspRef (context := "stable")}[step]
+{lspRef "auto" (context := "stable")}[`step`]
+:::::::
+
+run_cmd do
+  let resolveSource : SourceResolver := fun _ => .ok "file:///Stable.lean"
+  let first ← IO.ofExcept (collect resolveSource keylessFirst.toPart)
+  let second ← IO.ofExcept (collect resolveSource keylessSecond.toPart)
+  Lean.logInfo (Lean.toJson ((first ++ second).map (·.key))).compress
+"#
+  let env := (← Lean.getEnv).setMainModule `Stable
+  let options ← Lean.getOptions
+  let mut previous? := none
+  for (fileName, prose) in #[("/checkout-a/Stable.lean", ""), ("/checkout-b/Stable.lean", "New prose.\n\n")] do
+    let content := source.replace ":::::::\n```" (":::::::\n" ++ prose ++ "```")
+    let (_, messages) ← Lean.Elab.process content env options (some fileName)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+    let mut keys := #[]
+    for message in messages.toList do
+      if message.severity == .information then
+        if let .ok (observed : Array String) := Lean.Json.parse (← message.data.toString) >>= Lean.fromJson? then
+          keys := observed
+    unless keys.size == 5 && keys.toList.Nodup && keys[4]? == some (requestKey "stable" "auto") do
+      Lean.throwError m!"expected four distinct automatic keys and one explicit key, got {Lean.toJson keys}"
+    for (key, occurrence) in (keys.extract 0 4).zip #[0, 0, 1, 1] do
+      let .ok (.arr #[.str "stable", .str "auto", .str tag]) := Lean.Json.parse key
+        | Lean.throwError "expected a compact three-element automatic key"
+      let [digest, index] := tag.splitOn "-"
+        | Lean.throwError m!"expected <digest>-<index> automatic key tag, got {tag}"
+      let isHex := fun (c : Char) => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+      unless digest.length == 16 && digest.all isHex && index == toString occurrence do
+        Lean.throwError m!"unexpected automatic key digest or occurrence: {tag}"
+      unless !key.contains "step" do
+        Lean.throwError m!"automatic key embedded raw snippet text: {key}"
+    let digestOf (key : String) :=
+      match Lean.Json.parse key with
+      | .ok (.arr #[_, _, .str tag]) => (tag.splitOn "-")[0]?.getD ""
+      | _ => ""
+    unless digestOf keys[0]! == digestOf keys[2]! && digestOf keys[1]! == digestOf keys[3]! &&
+        digestOf keys[0]! != digestOf keys[1]! do
+      Lean.throwError m!"unexpected automatic key digests: {Lean.toJson keys}"
+    if let some previous := previous? then
+      unless keys == previous do Lean.throwError "prose or checkout relocation changed automatic keys"
+    previous? := some keys
+  let virtualSource := r#"open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
+
+#docs (Genre.Manual) virtualDoc "Virtual keyless" :=
+:::::::
+{lspRef (context := "stable")}[`step`]
+:::::::
+
+run_cmd do
+  let requests ← IO.ofExcept (collect (fun _ => .error "virtual source resolved a module") virtualDoc.toPart)
+  Lean.logInfo (Lean.toJson (requests.map (·.key))).compress
+"#
+  let mut virtualKeys := #[]
+  for (mod, fileName) in #[(`First, "untitled:First"), (`Second, "untitled:Second")] do
+    let (_, messages) ← Lean.Elab.process virtualSource (env.setMainModule mod) options (some fileName)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+    let mut observed := #[]
+    for message in messages.toList do
+      if message.severity == .information then
+        if let .ok (ks : Array String) := Lean.Json.parse (← message.data.toString) >>= Lean.fromJson? then
+          observed := ks
+    unless observed.size == 1 do
+      Lean.throwError m!"expected one virtual automatic key for {mod}, got {Lean.toJson observed}"
+    virtualKeys := virtualKeys.push observed[0]!
+  unless virtualKeys.size == 2 && virtualKeys[0]! != virtualKeys[1]! do
+    Lean.throwError m!"named virtual modules collided on automatic key: {Lean.toJson virtualKeys}"
+  for fileName in #["vscode-notebook-cell:/checkout-a/Book.ipynb#cell1",
+      "vscode-notebook-cell:/checkout-b/Book.ipynb#cell2"] do
+    let (_, messages) ← Lean.Elab.process virtualSource (env.setMainModule `_stdin) options (some fileName)
+    unless ← messages.toList.anyM (fun message => do
+        return message.severity == .error &&
+          (← message.data.toString).contains "keyless Rosetta requests require a named Lean module") do
+      Lean.throwError m!"unnamed virtual buffer {fileName} should require an explicit key"
+  let keyedNotebook := virtualSource.replace "{lspRef (context := \"stable\")}" "{lspRef \"cell\" (context := \"stable\")}"
+  let mut keyed := #[]
+  for fileName in #["vscode-notebook-cell:/checkout-a/Book.ipynb#cell",
+      "vscode-notebook-cell:/checkout-b/Book.ipynb#cell"] do
+    let (_, messages) ← Lean.Elab.process keyedNotebook (env.setMainModule `_stdin) options (some fileName)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+    let mut observed := #[]
+    for message in messages.toList do
+      if message.severity == .information then
+        if let .ok (ks : Array String) := Lean.Json.parse (← message.data.toString) >>= Lean.fromJson? then
+          observed := ks
+    unless observed.size == 1 do
+      Lean.throwError m!"expected one keyed notebook request for {fileName}, got {Lean.toJson observed}"
+    keyed := keyed.push observed[0]!
+  unless keyed == #[requestKey "stable" "cell", requestKey "stable" "cell"] do
+    Lean.throwError m!"explicitly keyed virtual notebook changed across checkouts: {Lean.toJson keyed}"
+
+run_cmd do
+  let env ← Lean.getEnv
+  let options ← Lean.getOptions
+  for (body, expected) in #[
+      ("", "lspRef requires exactly one"),
+      ("`first` and `second`", "lspRef requires exactly one"),
+      ("`first\nsecond`", "lspRef requires a nonempty single-line"),
+      ("step\n", "lspRef requires a nonempty single-line"),
+      ("`  `", "lspRef requires a nonempty single-line"),
+      ("**bold**", "lspRef expects inline code or plain text"),
+      ("escaped\\]text", "lspRef text must match its authored source exactly")] do
+    let source := "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta\n" ++
+      "#docs (Genre.Manual) badReference \"Invalid reference\" :=\n:::::::\n" ++
+      "{lspRef (context := \"demo\")}[" ++ body ++ "]\n:::::::\n"
+    let (_, messages) ← Lean.Elab.process source env options
+    unless ← messages.toList.anyM (fun message => do
+        return message.severity == .error && (← message.data.toString).contains expected) do
+      Lean.throwError m!"expected {expected} for {repr body}"
 
 -- Generate a large block so this test exercises compilation without a long fixture file.
 run_cmd do
@@ -126,6 +258,14 @@ A new introduction adds lines before the unchanged code.
   😀sample <>&
     βeta
   ```
+:::::::
+
+#docs (Genre.Manual) referenceOrigins "Exact reference origins" :=
+:::::::
+😀 {lspRef (context := "isabelle")}[`\<forall> "β"`].
+😀 {lspRef "fact" (context := "isabelle")}[`HOL.if_True`].
+😀 {lspRef "plain" (context := "isabelle")}[λstep].
+😀 {lspRef (context := "isabelle")}[`` β`tail ``].
 :::::::
 
 private def check (condition : Bool) (message : String) : IO Unit :=
@@ -236,6 +376,7 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
 def checkCompiledOrigins (sourceRoot : System.FilePath) : IO Unit := do
   for (relative, part) in #[("tests/VersoRosettaTests.lean", document.toPart),
       ("tests/VersoRosettaTests.lean", unicodeDocument.toPart),
+      ("tests/VersoRosettaTests.lean", referenceOrigins.toPart),
       ("examples/RosettaWorkflow.lean", RosettaWorkflow.document)] do
     let dirs := #[sourceRoot / "tests", sourceRoot / "examples"]
     let resolveSource ← IO.ofExcept (← (resolveModuleSources dirs part).run)
@@ -244,6 +385,15 @@ def checkCompiledOrigins (sourceRoot : System.FilePath) : IO Unit := do
     for request in requests do
       checkOrigins (sourceRoot / relative) request
   IO.println s!"Checked compiled origins under {System.Uri.pathToUri sourceRoot}"
+
+private def referenceOriginChecks (root : System.FilePath) : IO Unit := do
+  let part := referenceOrigins.toPart
+  let resolveSource ← WorkflowSupport.sourceResolver #[root / "tests"] part
+  let requests ← IO.ofExcept (collect resolveSource part)
+  check (requests.map (·.text) == #["\\<forall> \"β\"", "HOL.if_True", "λstep", "β`tail"])
+    "reference body lost escapes, quotes, Unicode, or a literal backtick"
+  for request in requests do
+    checkOrigins (root / "tests/VersoRosettaTests.lean") request
 
 private def snapshotHtmlChecks : IO Unit := do
   let extent : Lsp.Range := ⟨⟨1, 0⟩, ⟨1, 3⟩⟩
@@ -262,10 +412,115 @@ private def snapshotHtmlChecks : IO Unit := do
   check (state.dedup.get? 0 |>.any fun hover => (hover.render.splitOn "type &lt;info&gt;").length > 1)
     "snapshot hover did not use Verso's escaped hover table"
 
+private def hoverRenderingChecks : IO Unit := do
+  let extent : Lsp.Range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩
+  let target : DefinitionTarget := {
+    uri := "file:///workspace/target.cpp", range := extent, selectionRange := extent }
+  let query : QuerySnapshot := {
+    range := extent, hover := .ok none, definitions := .ok #[target], localTargets := #["body"] }
+  let request : Request := {
+    key := "ref", context := "demo", kind := .reference, text := "foo", origins := #[⟨"file:///book", 0, 0⟩] }
+  let snapshot (query : QuerySnapshot) : RequestSnapshot := {
+    request, languageId := "cpp", tokens := .ok #[], diagnostics := #[], queries := #[query] }
+  let source (query : QuerySnapshot) : SourceSnapshot := {
+    uri := "file:///workspace/source.cpp", range := extent, text := request.text, languageId := "cpp"
+    tokens := .ok #[], diagnostics := #[], queries := #[{ query with localTargets := #[] }] }
+  let render (action : Code.HighlightHtmlM Genre.Manual Html) : String × String :=
+    let (html, state) := (action.run {
+      linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+    (html.render, (state.dedup.get? 0).map Html.render |>.getD "")
+  let code (query : QuerySnapshot) := render (codeHtml request.text (some (snapshot query)))
+  let reference (query : QuerySnapshot) := render (referenceHtml request.text (some (snapshot query)))
+  let markdown := "```cpp\n<script>alert(1)</script>&\n```\n\n---\n\n" ++
+    "Docs for `foo` and <script>alert(1)</script>&.\n\n***\n\nUnmatched ` tick."
+  let markdownQuery := { query with hover := .ok (some ⟨"markdown", markdown⟩) }
+  let (html, tooltip) := code markdownQuery
+  check (html.contains "data-verso-hover") "the rendered Markdown hover is unreachable"
+  for expected in #[
+      "<div class=\"lsp-hover\">",
+      "<pre><code>&lt;script&gt;alert(1)&lt;/script&gt;&amp;</code></pre>",
+      "<hr/>", "<p>Docs for <code>foo</code>",
+      "Docs for <code>foo</code> and &lt;script&gt;alert(1)&lt;/script&gt;&amp;.",
+      "Unmatched ` tick."] do
+    check (tooltip.contains expected) s!"Markdown hover lost {expected}: {tooltip}"
+  check (!tooltip.contains "<script>" && !tooltip.contains "Definition found" &&
+      !(reference markdownQuery).2.contains "Definition found")
+    "Markdown hover emitted unescaped HTML or an unnecessary definition footer"
+  let inlineTriple := (code { query with hover := .ok (some ⟨"markdown", "```foo```"⟩) }).2
+  check (inlineTriple.contains "<code>foo</code>" && !inlineTriple.contains "<pre>")
+    s!"one-line triple-backtick code span lost content: {inlineTriple}"
+  let fourTicks := "````markdown\n```rust\n<script>1</script>\n```\n````\n\ntrailing prose with ``a ` b``"
+  let nestedTooltip := (code { query with hover := .ok (some ⟨"markdown", fourTicks⟩) }).2
+  for expected in #[
+      "<pre><code>```rust\n&lt;script&gt;1&lt;/script&gt;\n```</code></pre>",
+      "<p>trailing prose with <code>a ` b</code></p>"] do
+    check (nestedTooltip.contains expected) s!"four-backtick Markdown fence lost {expected}: {nestedTooltip}"
+  check (!nestedTooltip.contains "<script>") "four-backtick Markdown fence emitted unescaped HTML"
+  let indentedFence := "```text\n    ```\n```\n\ntrailing paragraph"
+  let indentedTooltip := (code { query with hover := .ok (some ⟨"markdown", indentedFence⟩) }).2
+  for expected in #[
+      "<pre><code>    ```</code></pre>",
+      "<p>trailing paragraph</p>"] do
+    check (indentedTooltip.contains expected) s!"indented backtick line broke fenced hover ({expected}): {indentedTooltip}"
+  let tabRule := (code { query with hover := .ok (some ⟨"markdown", "\t---"⟩) }).2
+  check (tabRule.contains "<pre><code>---</code></pre>" && !tabRule.contains "<hr")
+    s!"leading tab turned literal dashes into a horizontal rule: {tabRule}"
+  let richMarkdown := "# Heading\n\n- *em* **strong** ~~del~~ &amp;\n- [click](javascript:alert(1)) ![alt](https://evil.invalid/x.png)\n\n3. third\n\n> quoted\n\n~~~rust\nfn f()\n~~~"
+  let richTooltip := (code { query with hover := .ok (some ⟨"markdown", richMarkdown⟩) }).2
+  for expected in #[
+      "<p><strong>Heading</strong></p>",
+      "<ul>",
+      "<em>em</em> <strong>strong</strong> <del>del</del> &amp;",
+      "<li>click alt</li>",
+      "<ol start=\"3\"><li>third</li></ol>",
+      "<blockquote><p>quoted</p></blockquote>",
+      "<pre><code>fn f()</code></pre>"] do
+    check (richTooltip.contains expected) s!"CommonMark hover lost {expected}: {richTooltip}"
+  for forbidden in #["<h1", "<a ", "<img", "javascript:", "evil.invalid", "&amp;amp;"] do
+    check (!richTooltip.contains forbidden) s!"CommonMark hover emitted forbidden markup {forbidden}: {richTooltip}"
+  let headerOnlyTable := (code { query with hover := .ok (some ⟨"markdown", "| Col |\n| --- |\n"⟩) }).2
+  check (headerOnlyTable.contains "<p>| Col |" && !headerOnlyTable.contains "<table")
+    s!"header-only Markdown table did not render safely as text: {headerOnlyTable}"
+  let nulHover := "```text\na\x00b\n```\n\ninline `c\x00d` and e\x00f"
+  let nulTooltip := (code { query with hover := .ok (some ⟨"markdown", nulHover⟩) }).2
+  for expected in #[
+      "<pre><code>a\uFFFDb</code></pre>",
+      "inline <code>c\uFFFDd</code> and e\uFFFDf"] do
+    check (nulTooltip.contains expected) s!"NUL hover did not replace U+0000 with U+FFFD ({expected}): {nulTooltip}"
+  for definitions in #[.ok #[target], .ok #[], .unsupported] do
+    let query := { query with definitions }
+    let (html, tooltip) := code query
+    let (standalone, _) := render (snapshotHtml (source query))
+    check (!html.contains "data-verso-hover" && tooltip.isEmpty && !standalone.contains "data-verso-hover")
+      "code with no useful evidence rendered an empty hover"
+  for (definitions, expected, showInCode) in #[
+      (.ok #[target], "Definition found", false),
+      (.ok #[], "Unresolved reference", false),
+      (.unsupported, "Definition lookup unsupported", false),
+      (.failed "offline", "Definition lookup failed: offline", true),
+      (.ok #[target, { target with uri := "file:///other" }], "Multiple definition targets: 2", true)] do
+    let query := { query with definitions }
+    check ((reference query).2.contains expected && ((code query).2.contains expected) == showInCode)
+      s!"incorrect hover footer for {expected}"
+  let external (definition : DefinitionTarget) := if definition.uri == target.uri then some "/external" else none
+  let localLink := fun key => if key == "body" then some "#body" else none
+  let snapshot := some (snapshot query)
+  for fallback in #[sourceHtml request.text snapshot (externalLink := external),
+      referenceHtml request.text snapshot (externalLink := external),
+      snapshotHtml (source query) (externalLink := external)] do
+    check ((render fallback).1.contains "href=\"/external\"") "missing external definition link"
+  for linked in #[sourceHtml request.text snapshot localLink external,
+      referenceHtml request.text snapshot (localLink := localLink) (externalLink := external)] do
+    let (html, _) := render linked
+    check (html.contains "href=\"#body\"" && !html.contains "/external")
+      "external definition link replaced the resolved local link"
+
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."
   validationChecks
+  referenceOriginChecks sourceRoot
   snapshotHtmlChecks
+  hoverRenderingChecks
   let executable := (← IO.appPath).parent.getD "." / "rosetta-workflow"
   let emptyPath := output / "empty-path"
   IO.FS.createDir emptyPath
@@ -280,10 +535,10 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   runWorkflow "analyze" "../tests/lsp/mock_server.py" analyzed
   runWorkflow "replay" saved (output / "replayed")
   let original := RosettaWorkflow.document
-  let resolveSource ← RosettaWorkflow.exampleSourceResolver original
+  let resolveSource ← WorkflowSupport.sourceResolver #["examples"] original
   let requests ← IO.ofExcept <| collect resolveSource original
   check (requests.size == 4) "repeated inclusions were not collected"
-  let bundle ← RosettaWorkflow.loadBundle saved
+  let bundle ← WorkflowSupport.loadBundle saved
   check (bundle.requests.size == 2) "identical requests did not share analysis"
   check (bundle.contexts[0]?.any fun context => context.completion.getObjValD "kind" == toJson "full")
     "analysis did not save the mock's diagnostic report"
@@ -293,12 +548,15 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   check (bundle.requests.all fun snapshot => snapshot.queries.all fun query => match query.hover with
     | .ok (some hover) => !hover.text.isEmpty | _ => false) "analysis did not produce successful hovers"
   -- Untrusted hover text must remain text even after saved-data replay.
+  let hover : Hover := {
+    format := "markdown"
+    text := "```text\n<script>alert('hover')</script>&\n```\n\n<script>alert('hover')</script>&" }
   let bundle := { bundle with requests := bundle.requests.map fun snapshot =>
     { snapshot with queries := snapshot.queries.map fun query =>
-      { query with hover := .ok (some { format := "plaintext", text := "<script>alert('hover')</script>&" }) } } }
+      { query with hover := .ok (some hover) } } }
   let escaped := output / "escaped.json"
-  RosettaWorkflow.saveBundle escaped bundle
-  let replay ← RosettaWorkflow.loadBundle escaped
+  WorkflowSupport.saveBundle escaped bundle
+  let replay ← WorkflowSupport.loadBundle escaped
   check (toJson replay == toJson bundle) "bundle round trip changed evidence"
   let some first := requests[0]? | throw <| IO.userError "missing test request"
   for changed in #[{ first with text := first.text.replace "sample" "changed" },
@@ -371,6 +629,49 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let html ← IO.FS.readFile (shiftedOutput / "html-single/index.html")
   check ((html.splitOn s!"sample warning (source line {origin.line + 1})").length > 1)
     "rendered diagnostic kept the previous authored line number"
+  -- Verify externalLink wired through Manual.enrich (with local links taking precedence).
+  let externalTarget : DefinitionTarget := {
+    uri := "file:///external/Lib.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
+  let localTarget : DefinitionTarget := {
+    uri := "file:///workspace/Local.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
+  let docRequests ← IO.ofExcept (collect resolveUnicode document.toPart)
+  let #[docCode, docRef] := docRequests | throw (IO.userError "expected code and reference in document")
+  let externalBundle : Bundle := {
+    contexts := #[{
+      key := "demo", languageId := "mock", diagnosticCoverage := "fixture"
+      completion := .null, generatedDiagnostics := #[] }]
+    requests := #[
+      { request := docCode, languageId := "mock", tokens := .ok #[], diagnostics := #[]
+        queries := #[{
+          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩, hover := .ok none
+          definitions := .ok #[externalTarget], localTargets := #[] }] },
+      { request := docRef, languageId := "mock", tokens := .ok #[], diagnostics := #[]
+        queries := #[{
+          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩, hover := .ok none
+          definitions := .ok #[localTarget], localTargets := #[docCode.key] }] }] }
+  let resolveExternal (target : DefinitionTarget) : Option String :=
+    if target.uri == externalTarget.uri then some "https://docs.example/Lib#def"
+    else if target.uri == localTarget.uri then some "https://docs.example/Local#shadowed"
+    else none
+  let externalPart ← IO.ofExcept <|
+    enrich resolveUnicode externalBundle document.toPart (externalLink := resolveExternal)
+  let externalOut := output / "external"
+  let code ← manualMain externalPart (options := []) (config := {
+    destination := externalOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (code == 0) "external-link Manual HTML generation failed"
+  let externalHtml ← IO.FS.readFile (externalOut / "html-single/index.html")
+  check (externalHtml.contains "href=\"https://docs.example/Lib#def\"")
+    "Manual.enrich did not render resolved externalLink URL"
+  check (!externalHtml.contains "https://docs.example/Local#shadowed")
+    "Manual.enrich let externalLink override a resolved local target"
+  let strippedPart ← IO.ofExcept <| enrich resolveUnicode externalBundle externalPart
+  let strippedOut := output / "external-stripped"
+  let code ← manualMain strippedPart (options := []) (config := {
+    destination := strippedOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (code == 0) "re-enriched Manual HTML generation failed"
+  let strippedHtml ← IO.FS.readFile (strippedOut / "html-single/index.html")
+  check (!strippedHtml.contains "https://docs.example/Lib#def")
+    "re-enriching without externalLink kept stale external URLs"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

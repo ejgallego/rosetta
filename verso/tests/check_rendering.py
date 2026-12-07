@@ -105,7 +105,8 @@ def check(output):
         assert hover_ids, "missing hover attributes"
         for hover in hover_ids:
             content = docs[int(hover)] if isinstance(docs, list) else docs[hover]
-            assert "&lt;script&gt;" in content and "<script>" not in content, content
+            assert 'class="lsp-hover"' in content and '<pre><code>' in content and '<p>' in content, content
+            assert content.count("&lt;script&gt;") == 2 and "<script>" not in content, content
         for path, page in pages.items():
             assert len(page.ids) == len(set(page.ids)), f"duplicate IDs in {path}"
             for href in page.links:

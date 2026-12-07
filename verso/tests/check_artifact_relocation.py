@@ -43,7 +43,7 @@ PATH_BOOK = """open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
 #docs (Genre.Manual) book "A Manual with an unusual path" :=
 :::::::
-{lspRef "ref" "visible" (context := "demo")}[]
+{lspRef "ref" (context := "demo")}[`visible`]
 :::::::
 """
 
@@ -154,7 +154,7 @@ open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
 #docs (Genre.Manual) outside "A standalone Manual" :=
 :::::::
-{lspRef "ref" "x" (context := "demo")}[]
+{lspRef "ref" (context := "demo")}[`x`]
 :::::::
 """
         outside = root / "Outside.lean"

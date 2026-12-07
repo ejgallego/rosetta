@@ -19,7 +19,7 @@ structure DefinitionTarget where
   range : Lsp.Range
   selectionRange : Lsp.Range
   originSelectionRange? : Option Lsp.Range := none
-deriving Inhabited, ToJson, FromJson
+deriving Inhabited, BEq, ToJson, FromJson
 
 /-- Preserve every definition target and both LocationLink ranges. -/
 def definitionTargets (result : Json) : Except String (Array DefinitionTarget) := do

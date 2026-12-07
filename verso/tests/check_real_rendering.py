@@ -7,6 +7,23 @@ from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
 MODES = ("html-single", "html-multi")
+DISALLOWED_HOVER_TAGS = {"a", "img", "script", "iframe", "style"}
+EXPECTED_MARKDOWN_HOVERS = {
+    ("rust", "step"): (
+        "\n```rust\nrosetta_real_acceptance\n```\n\n```rust\npub fn step(n: u64) -> u64\n```",
+        [
+            ("pre", "rosetta_real_acceptance"),
+            ("pre", "pub fn step(n: u64) -> u64"),
+        ],
+    ),
+    ("rocq", "step"): (
+        "```coq\nstep: nat -> nat\n```\n - **full path**: `Probe.step`\n",
+        [
+            ("pre", "step: nat -> nat"),
+            ("ul", "full path: Probe.step"),
+        ],
+    ),
+}
 SITE = "https://manual.invalid/"
 
 
@@ -169,13 +186,36 @@ def check_mode(root, snapshots, occurrences):
             assert target_request["kind"] == "code", target_request
             assert target_request["context"] == request["context"], (location, target_request)
             target = local_target(href, base)
-            expected_hovers = [q["hover"]["ok"]["value"]["text"] for q in queries
+            expected_hovers = [q["hover"]["ok"]["value"] for q in queries
                                if isinstance(q["hover"], dict) and q["hover"].get("ok", {}).get("value")]
             html = docs[int(hover_id)] if isinstance(docs, list) else docs[hover_id]
-            tooltips = list(Document(html).root.find(lambda n: n.has_class("lsp-hover-content")))
-            assert len(tooltips) == 1, (location, html)
-            hover = tooltips[0].text()
-            assert hover in expected_hovers and request["text"] in hover, (location, hover)
+            hover_root = Document(html).root
+            assert not any(hover_root.find(lambda n: n.tag in DISALLOWED_HOVER_TAGS)), (location, html)
+            box = next(hover_root.find(lambda n: n.has_class("lsp-hover")), None)
+            assert box is not None, (location, html)
+            sections = [c for c in box.children if isinstance(c, Node) and c.tag != "hr"]
+            assert sections, (location, html)
+
+            def is_plain_pre(node):
+                return node.tag == "pre" and not any(isinstance(c, Node) and c.tag == "code" for c in node.children)
+
+            # HTML parsing drops one initial newline in a plaintext <pre>.
+            fragments = [n.text().removeprefix("\n") if is_plain_pre(n) else n.text()
+                         for n in sections]
+            hover = "\n".join(fragments)
+            rendered_blocks = [(n.tag, n.text()) for n in sections]
+            expected_markdown = EXPECTED_MARKDOWN_HOVERS.get((request["context"], request["text"]))
+
+            def matches_hover(item):
+                raw = item["text"]
+                if item["format"] != "markdown":
+                    return hover == raw.removeprefix("\n")
+                if expected_markdown is None:
+                    return False
+                expected_raw, expected_blocks = expected_markdown
+                return raw == expected_raw and rendered_blocks == expected_blocks
+
+            assert any(map(matches_hover, expected_hovers)) and request["text"] in hover, (location, hover)
             linked_references.append((target_key, {
                 "mode": root.name, "page": path, "id": identifier, "href": href,
                 "target": target, "context": request["context"], "text": request["text"], "hover": hover,

@@ -20,7 +20,7 @@ alpha
   βeta
 ```
 
-😀 {lspRef "ref" "target" (context := "demo")}[].
+😀 {lspRef "ref" (context := "demo")}[`target`].
 :::::::
 
 end CHAPTER_NAME
@@ -44,7 +44,7 @@ def main : IO Unit := do
     let uri := System.Uri.pathToUri file
     unless body.kind == .code && body.text == "alpha\n  βeta\n" &&
         body.origins == #[⟨uri, 8, 0⟩, ⟨uri, 9, 0⟩, ⟨uri, 10, 0⟩] &&
-        ref.kind == .reference && ref.text == "target" && ref.origins == #[⟨uri, 12, 18⟩] do
+        ref.kind == .reference && ref.text == "target" && ref.origins == #[⟨uri, 12, 39⟩] do
       throw (IO.userError s!"unexpected authored origins: {Lean.toJson #[body, ref]}")
   IO.FS.withTempDir fun temporary => do
     let dir ← IO.FS.realPath temporary

@@ -3,7 +3,7 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import RosettaWorkflow.Support
+import WorkflowSupport
 import RosettaProverProfiles
 import Rosetta.FileUri
 
@@ -24,8 +24,8 @@ lemma rosetta_all: "(\<forall>q::'a. q = q) ∧ (∀z::nat. z = z)"
   by simp
 ```
 
-The local fact {lspRef "local" "rosetta_identity" (context := "isabelle")}[]
-and the imported fact {lspRef "imported" "HOL.if_True" (context := "isabelle")}[]
+The local fact {lspRef "local" (context := "isabelle")}[`rosetta_identity`]
+and the imported fact {lspRef "imported" (context := "isabelle")}[`HOL.if_True`]
 come from the checked theory.
 :::::::
 
@@ -172,18 +172,18 @@ open IsabelleWorkflow in
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["analyze", isabelle, root, output] =>
-    let resolveSource ← RosettaWorkflow.exampleSourceResolver document.toPart
+    let resolveSource ← WorkflowSupport.sourceResolver #["tests"] document.toPart
     let config : IsabelleConfig := { executable := isabelle, root }
     let bundle ← (do
       let bundle ← analyzeManual resolveSource config
       analyzePure config
       pure bundle).toIO (IO.userError ∘ toString)
     IO.FS.createDirAll output
-    RosettaWorkflow.saveBundle (System.FilePath.mk output / "analysis.json") bundle
-    RosettaWorkflow.renderDocument resolveSource bundle document.toPart output
+    WorkflowSupport.saveBundle (System.FilePath.mk output / "analysis.json") bundle
+    WorkflowSupport.renderDocument resolveSource bundle document.toPart output
   | ["replay", bundle, output] =>
-    let resolveSource ← RosettaWorkflow.exampleSourceResolver document.toPart
-    RosettaWorkflow.renderDocument resolveSource (← RosettaWorkflow.loadBundle bundle) document.toPart output
+    let resolveSource ← WorkflowSupport.sourceResolver #["tests"] document.toPart
+    WorkflowSupport.renderDocument resolveSource (← WorkflowSupport.loadBundle bundle) document.toPart output
   | [mode, isabelle, root] =>
     unless mode == "hung" || mode == "abrupt" do throw (IO.userError "expected hung or abrupt")
     (exerciseClose { executable := isabelle, root } (mode == "hung")).toIO (IO.userError ∘ toString)
