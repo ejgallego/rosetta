@@ -51,7 +51,7 @@ def analyzeDocument (resolveSource : SourceResolver) (server : System.FilePath) 
       client := {
         command := "python3", args := #[server.toString], root
         initializationOptions := Json.mkObj [("mode", toJson "analysis")] }
-      document := file, referencePrefix := "", referenceSuffix := ""
+      overlay := AnalysisOverlay.static file
       provenance := Json.mkObj [("profile", toJson "rosetta-workflow-mock")]
       collectDiagnostics := diagnostics }
     let requests ← EIO.ofExcept <| (collect resolveSource document).mapError ClientError.invalidInput

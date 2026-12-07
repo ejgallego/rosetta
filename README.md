@@ -62,10 +62,11 @@ runner terminates the probe and reaps its remaining descendants before removing
 the temporary projects. The output directory retains any evidence written by
 that point.
 
-The optional `RosettaProverProfiles` library supplies Rust and Rocq profiles
-for an existing member of a project. Pass a `Rosetta.ProverProfiles.Config` with the
-client configuration, optional provenance, and a readiness timeout (60 seconds
-by default) to `rustProfile config key document` or `coqProfile config key document`.
+The optional `RosettaProverProfiles` library supplies Rust, Rocq, clangd, and
+Isabelle profiles. Each builder takes a context key followed by its config,
+for example `rustProfile key { client, document }` or
+`coqProfile key { client, document }`. These profiles use an existing project
+member and accept a readiness timeout and caller-owned provenance.
 
 - The Rust profile enables native diagnostics and disables check-on-save, build
   scripts, and proc macros. It records the process-wide status that satisfied
@@ -79,9 +80,33 @@ by default) to `rustProfile config key document` or `coqProfile config key docum
   terminal result. This preserves both successful completion and failure when
   Rocq reaches its error limit.
 
-Both profiles forward cancellation through their waits and requests.
+For direct requests on project files, use `rustClientConfig`,
+`coqClientConfig` or `clangdClientConfig` with `Client.withSession`, then
+call the corresponding diagnostic function on an admitted `Document`.
 
-The same library provides `isabelleProfile config key` for Isabelle2025-2.
+### C and C++ with clangd
+
+Use `clangdProfile key config` with a real C-family project member. Set
+`languageId := "c"` for C source. The default is `"cpp"`. Set
+`compileCommandsDir?` for a compilation database outside clangd's normal
+search path. Relative database paths resolve under the project root.
+`backgroundIndex` defaults to false. The profile uses UTF-16 offsets and
+waits for versioned push diagnostics. Each reference is an ordinary expression
+inside a generated function named by its index in the overlay. Qualified C++ references
+such as `::arithmetic::step` query the final identifier.
+
+The opt-in check uses clangd's default diagnostics on C11, C++17 and C++20
+fixtures. It compiles the generated overlays with strict warnings treated as
+errors, including code-only batches and repeated references at the same
+authored `#line`.
+
+```sh
+nice -n 10 python3 scripts/check_clangd.py
+```
+
+### Isabelle
+
+Use `isabelleProfile key config` for Isabelle2025-2.
 Supply an Isabelle executable and project directory in `IsabelleConfig`.
 With the defaults it loads the built `HOL` session and imports `Main`. Write
 theory commands in `lspCode` using LF or CRLF and omit the outer

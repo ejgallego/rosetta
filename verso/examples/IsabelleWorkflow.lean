@@ -73,7 +73,7 @@ private def validate (bundle : Bundle) : EIO ClientError Unit := do
     else check (query.localTargets.contains body.request.key) "local fact did not resolve to the code block"
 
 private def analyzeManual (resolveSource : SourceResolver) (config : IsabelleConfig) : EIO ClientError Bundle := do
-  let profile ← isabelleProfile config "isabelle"
+  let profile ← isabelleProfile "isabelle" config
   let requests ← EIO.ofExcept <| (collect resolveSource document.toPart).mapError ClientError.invalidInput
   Client.withSession profile.client fun client => do
     let valid ← analyzeWithClient client profile requests
@@ -97,7 +97,7 @@ private def analyzeManual (resolveSource : SourceResolver) (config : IsabelleCon
       check (match rejected with
         | .error (.invalidInput message) => message.contains "bare CR"
         | _ => false) "bare CR should be rejected before opening a theory"
-    let termProfile ← isabelleProfile { config with termReferences := true } "term"
+    let termProfile ← isabelleProfile "term" { config with termReferences := true }
     let term := request "term" "successor" "Suc" .reference
     let terms ← analyzeWithClient client termProfile #[term]
     let snapshot ← EIO.ofExcept <| (terms.find term).mapError ClientError.protocol
@@ -110,7 +110,7 @@ private def analyzeManual (resolveSource : SourceResolver) (config : IsabelleCon
     return valid
 
 private def analyzePure (config : IsabelleConfig) : EIO ClientError Unit := do
-  let profile ← isabelleProfile { config with logic := "Pure", imports := #["Pure"] } "pure"
+  let profile ← isabelleProfile "pure" { config with logic := "Pure", imports := #["Pure"] }
   let declaration := request "pure" "type" "typedecl zebra\r\n"
   let bundle ← analyze #[profile] #[declaration]
   let uri ← checkedUri bundle
@@ -124,7 +124,7 @@ private def analyzePure (config : IsabelleConfig) : EIO ClientError Unit := do
   IO.println (Json.mkObj [("pureOverlay", toJson uri), ("crlfAccepted", toJson true)]).compress
 
 private def exerciseClose (config : IsabelleConfig) (hang : Bool) : EIO ClientError Unit := do
-  let profile ← isabelleProfile config "isabelle"
+  let profile ← isabelleProfile "isabelle" config
   let client ← Client.start profile.client
   let experiment ← (show EIO ClientError Unit from do
     let uri := System.Uri.pathToUri (config.root / "Fault.thy")

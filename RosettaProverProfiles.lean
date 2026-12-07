@@ -22,100 +22,181 @@ private def objectOptions (value : Json) (name : String) : EIO ClientError Json 
   unless value.getObj?.isOk do throw <| ClientError.invalidInput s!"{name} must be an object or null"
   return value
 
-private def isSimpleRustPathSegment (segment : String) : Bool :=
+private def isIdentifierCandidate (segment : String) : Bool :=
   let isStart (character : Char) :=
     character.isAlpha || character == '_' || character.toNat ≥ 128
-  match (segment.dropPrefix "r#").toString.toList with
+  match segment.toList with
   | [] => false
   | first :: rest => isStart first && rest.all (fun character => isStart character || character.isDigit)
 
-private def rustReferenceOffset (reference : String) : Nat := Id.run do
+private def qualifiedReferenceOffset (isSegment : String → Bool) (reference : String) : Nat := Id.run do
   let segments := (reference.dropPrefix "::").toString.splitOn "::"
-  if segments.all isSimpleRustPathSegment then
+  if segments.all isSegment then
     if let some last := segments.getLast? then
       return reference.utf8ByteSize - last.utf8ByteSize
   return 0
 
-/-- The rust-analyzer profile enables native pull diagnostics and disables check-on-save,
-build scripts and proc macros in the initialization options. Readiness observes process-wide
-quiescence, which may predate the overlay. The diagnostic request uses the admitted document
-handle. Simple paths separated by `::` are queried at the final segment, with optional leading
-`::` and raw identifiers. Non-ASCII characters are identifier candidates for rust-analyzer to
-validate. Other references start at byte zero. Callers can set `referenceQueryOffset` on the
-returned profile for other reference syntax. -/
-def rustProfile (config : Config) (key : String) (document : System.FilePath) :
-    EIO ClientError ContextProfile := do
-  let options ← objectOptions config.client.initializationOptions "initializationOptions"
+private def rustReferenceOffset : String → Nat :=
+  qualifiedReferenceOffset fun segment => isIdentifierCandidate (segment.dropPrefix "r#").toString
+
+private def clangdReferenceOffset : String → Nat :=
+  qualifiedReferenceOffset isIdentifierCandidate
+
+structure RustConfig extends Config where
+  document : System.FilePath
+
+structure CoqConfig extends Config where
+  document : System.FilePath
+
+structure ClangdConfig extends Config where
+  document : System.FilePath
+  languageId : String := "cpp"
+  compileCommandsDir? : Option System.FilePath := none
+  backgroundIndex : Bool := false
+  preamble : String := ""
+
+/-- Enable rust-analyzer native diagnostics and disable check-on-save, build scripts and proc macros. -/
+def rustClientConfig (client : ClientConfig) : EIO ClientError ClientConfig := do
+  let options ← objectOptions client.initializationOptions "initializationOptions"
   let cargo ← objectOptions (options.getObjValD "cargo") "cargo"
   let scripts ← objectOptions (cargo.getObjValD "buildScripts") "cargo.buildScripts"
   let procMacro ← objectOptions (options.getObjValD "procMacro") "procMacro"
   let diagnostics ← objectOptions (options.getObjValD "diagnostics") "diagnostics"
-  let experimental ← objectOptions config.client.experimentalCapabilities "experimentalCapabilities"
-  let client := { config.client with
+  let experimental ← objectOptions client.experimentalCapabilities "experimentalCapabilities"
+  return { client with
     initializationOptions := options.mergeObj <| Json.mkObj [
       ("checkOnSave", toJson false),
       ("cargo", cargo.mergeObj <| Json.mkObj [("buildScripts", scripts.mergeObj <| Json.mkObj [("enable", toJson false)])]),
       ("procMacro", procMacro.mergeObj <| Json.mkObj [("enable", toJson false)]),
       ("diagnostics", diagnostics.mergeObj <| Json.mkObj [("enable", toJson true)])]
     experimentalCapabilities := experimental.mergeObj <| Json.mkObj [("serverStatusNotification", toJson true)]
-    retainedNotificationMethods := config.client.retainedNotificationMethods.push "experimental/serverStatus" }
+    retainedNotificationMethods := client.retainedNotificationMethods.push "experimental/serverStatus" }
+
+private def remainingTime (operation : String) (deadline : Nat) : EIO ClientError Nat := do
+  let now ← IO.monoMsNow
+  if now ≥ deadline then throw (.deadline operation)
+  return deadline - now
+
+/-- Observe process-wide quiescence, then pull diagnostics for this admitted document
+using the same deadline. -/
+def rustDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
+    (cancel? : Option Std.CancellationToken := none) : EIO ClientError DiagnosticEvidence := do
+  let deadline := (← IO.monoMsNow) + timeoutMs
+  let status ← doc.client.waitForNotification "experimental/serverStatus" (fun status =>
+    (status.getObjValAs? Bool "quiescent").toOption == some true) timeoutMs cancel?
+  let params := Json.mkObj [("textDocument", Json.mkObj [("uri", toJson doc.uri)])]
+  let report ← doc.request "textDocument/diagnostic" params
+    (← remainingTime "textDocument/diagnostic" deadline) cancel?
+  let diagnostics ← EIO.ofExcept <| (report.getObjValAs? (Array Lsp.Diagnostic) "items").mapError ClientError.protocol
   return {
-    key, languageId := "rust", client, document
-    referencePrefix := "const _: () = { let _ = ", referenceSuffix := "; };"
+    coverage := "rust-analyzer native pull diagnostics (cargo check disabled)"
+    completion := Json.mkObj [("observedProcessStatus", status),
+      ("admittedDocumentVersion", toJson doc.version)]
+    diagnostics }
+
+/-- Analyze an existing Rust project member. Simple qualified references query the final
+segment, including Rust raw identifiers. Set referenceQueryOffset for other expressions. -/
+def rustProfile (key : String) (config : RustConfig) : EIO ClientError ContextProfile := do
+  return {
+    key, languageId := "rust", client := ← rustClientConfig config.client
+    overlay := AnalysisOverlay.static config.document
+    referenceEnvelope := fun _ => ("const _: () = { let _ = ", "; };")
     referenceQueryOffset := rustReferenceOffset
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => do
-      let status ← doc.client.waitForNotification "experimental/serverStatus" (fun status =>
-        (status.getObjValAs? Bool "quiescent").toOption == some true) config.readinessTimeoutMs cancel?
-      let params := Json.mkObj [("textDocument", Json.mkObj [("uri", toJson doc.uri)])]
-      let report ← doc.request "textDocument/diagnostic" params config.readinessTimeoutMs cancel?
-      let diagnostics ← EIO.ofExcept <| (report.getObjValAs? (Array Lsp.Diagnostic) "items").mapError ClientError.protocol
-      return {
-        coverage := "rust-analyzer native pull diagnostics (cargo check disabled)"
-        completion := Json.mkObj [("observedProcessStatus", status),
-          ("admittedDocumentVersion", toJson doc.version)]
-        diagnostics } }
+    collectDiagnostics := fun doc cancel? => rustDiagnostics doc config.readinessTimeoutMs cancel? }
 
-private def waitForCoqDiagnostics (doc : Document) (timeoutMs : Nat)
+private def waitForVersionDiagnostics (operation : String) (doc : Document) (deadline : Nat)
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticSnapshot := do
-  let operation := "coq-lsp current-version diagnostics"
-  let deadline := (← IO.monoMsNow) + timeoutMs
   repeat
     if let some token := cancel? then
       if ← token.isCancelled then throw <| ClientError.cancelled operation
     if let some snapshot ← doc.diagnostics then
       if snapshot.version? == some doc.version then return snapshot
-    if (← IO.monoMsNow) ≥ deadline then throw <| ClientError.deadline operation
-    IO.sleep 10
+    let now ← IO.monoMsNow
+    if now ≥ deadline then throw <| ClientError.deadline operation
+    IO.sleep (min 10 (deadline - now)).toUInt32
   throw <| ClientError.protocol "unreachable diagnostic wait"
 
-/-- The coq-lsp profile enables automatic checking and final push diagnostics.
-It waits for the admitted document version's final push before asking for
-`coq/getDocument`. coq-lsp 0.2.4 can leave an earlier request pending if checking
-ends in `Failed`. The recorded `Yes` or `Failed` status describes completion,
-and the diagnostic set reports errors in the checked portion. -/
-def coqProfile (config : Config) (key : String) (document : System.FilePath) :
-    EIO ClientError ContextProfile := do
-  let options ← objectOptions config.client.initializationOptions "initializationOptions"
-  let client := { config.client with initializationOptions := options.mergeObj <| Json.mkObj [
+/-- Enable automatic checking and final push diagnostics in coq-lsp. -/
+def coqClientConfig (client : ClientConfig) : EIO ClientError ClientConfig := do
+  let options ← objectOptions client.initializationOptions "initializationOptions"
+  return { client with initializationOptions := options.mergeObj <| Json.mkObj [
     ("check_only_on_request", toJson false),
     ("eager_diagnostics", toJson false),
     ("send_diags", toJson true)] }
+
+/-- Wait for the admitted version's final push before asking for the terminal
+coq/getDocument result. Both steps share a deadline. An earlier request can
+remain pending after a failure. -/
+def coqDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
+    (cancel? : Option Std.CancellationToken := none) : EIO ClientError DiagnosticEvidence := do
+  let deadline := (← IO.monoMsNow) + timeoutMs
+  let snapshot ← waitForVersionDiagnostics "coq-lsp current-version diagnostics" doc deadline cancel?
+  let params := Json.mkObj [("textDocument", Json.mkObj [
+    ("uri", toJson doc.uri), ("version", toJson doc.version)])]
+  let completion ← doc.request "coq/getDocument" params (← remainingTime "coq/getDocument" deadline) cancel?
+  let status ← EIO.ofExcept <| ((completion.getObjVal? "completed") >>= (·.getObjValAs? (Array String) "status")).mapError ClientError.protocol
+  unless status == #["Yes"] || status == #["Failed"] do
+    throw <| ClientError.protocol s!"expected terminal coq-lsp completion status: {repr status}"
   return {
-    key, languageId := "coq", client, document
-    referencePrefix := "Check ", referenceSuffix := "."
+    coverage := "coq-lsp final current-version push diagnostics and getDocument", completion
+    diagnostics := snapshot.diagnostics }
+
+/-- Analyze an existing Rocq project member and query references with Check. -/
+def coqProfile (key : String) (config : CoqConfig) : EIO ClientError ContextProfile := do
+  return {
+    key, languageId := "coq", client := ← coqClientConfig config.client
+    overlay := AnalysisOverlay.static config.document
+    referenceEnvelope := fun _ => ("Check ", ".")
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => do
-      let snapshot ← waitForCoqDiagnostics doc config.readinessTimeoutMs cancel?
-      let params := Json.mkObj [("textDocument", Json.mkObj [
-        ("uri", toJson doc.uri), ("version", toJson doc.version)])]
-      let completion ← doc.request "coq/getDocument" params config.readinessTimeoutMs cancel?
-      let status ← EIO.ofExcept <| ((completion.getObjVal? "completed") >>= (·.getObjValAs? (Array String) "status")).mapError ClientError.protocol
-      unless status == #["Yes"] || status == #["Failed"] do
-        throw <| ClientError.protocol s!"expected terminal coq-lsp completion status: {repr status}"
-      return {
-        coverage := "coq-lsp final current-version push diagnostics and getDocument", completion
-        diagnostics := snapshot.diagnostics } }
+    collectDiagnostics := fun doc cancel? => coqDiagnostics doc config.readinessTimeoutMs cancel? }
+
+/-- Configure clangd's compilation database and background index, using UTF-16 offsets.
+Relative database directories resolve against the client's project root. -/
+def clangdClientConfig (client : ClientConfig) (compileCommandsDir? : Option System.FilePath := none)
+    (backgroundIndex : Bool := false) : EIO ClientError ClientConfig := do
+  for arg in client.args do
+    let flag := (arg.splitOn "=").head!
+    if #["--offset-encoding", "-offset-encoding", "--compile-commands-dir", "-compile-commands-dir",
+        "--background-index", "-background-index"].contains flag then
+      throw (.invalidInput s!"configure clangd flag {flag} through clangdClientConfig")
+  let mut args := client.args ++ #["--offset-encoding=utf-16",
+    if backgroundIndex then "--background-index" else "--background-index=false"]
+  if let some dir := compileCommandsDir? then
+    if dir.toString.isEmpty || dir.toString.contains '\x00' then
+      throw (.invalidInput "clangd compilation database directory must be a nonempty path without NUL")
+    let dir ← if dir.isAbsolute then pure dir else do
+      let root ← IO.FS.realPath client.root
+      pure (root / dir)
+    args := args.push s!"--compile-commands-dir={dir}"
+  return { client with args }
+
+/-- Await clangd's push diagnostics for the admitted document version. -/
+def clangdDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
+    (cancel? : Option Std.CancellationToken := none) : EIO ClientError DiagnosticEvidence := do
+  let deadline := (← IO.monoMsNow) + timeoutMs
+  let snapshot ← waitForVersionDiagnostics "clangd current-version diagnostics" doc deadline cancel?
+  return {
+    coverage := "clangd current-version push diagnostics"
+    completion := Json.mkObj [("admittedDocumentVersion", toJson doc.version)]
+    diagnostics := snapshot.diagnostics }
+
+/-- Analyze an existing C-family project member. Each reference expression is
+wrapped in an indexed function. Simple qualified names query their final segment. -/
+def clangdProfile (key : String) (config : ClangdConfig) : EIO ClientError ContextProfile := do
+  unless #["c", "cpp", "objective-c", "objective-cpp"].contains config.languageId do
+    throw (.invalidInput s!"unsupported clangd language ID: {config.languageId}")
+  let preamble := config.preamble ++
+    (if config.preamble.isEmpty || config.preamble.endsWith "\n" then "" else "\n")
+  return {
+    key, languageId := config.languageId
+    client := ← clangdClientConfig config.client config.compileCommandsDir? config.backgroundIndex
+    overlay := AnalysisOverlay.static config.document preamble
+    referenceEnvelope := fun index =>
+      (s!"__attribute__((__unused__)) static void rosetta_reference_{index}(void) \{ (void)(", "); }")
+    referenceQueryOffset := clangdReferenceOffset
+    provenance := config.provenance
+    collectDiagnostics := fun doc cancel? => clangdDiagnostics doc config.readinessTimeoutMs cancel? }
 
 /-- Isabelle executable and project settings for a generated scratch theory.
 Session directories resolve on the server relative to root. -/
@@ -275,31 +356,35 @@ private def validateIsabelleSource (text : String) : Except String Unit := do
   unless (text.splitOn "\r").drop 1 |>.all (·.startsWith '\n') do
     throw "Isabelle source has a bare CR line ending. Use LF or CRLF."
 
-/-- Analyze code inside a fresh theory with the given imports. Code requests
-contain theory commands. Reference requests contain a fact name or a term,
-according to termReferences. Each analysis gets a distinct file URI and a
-generated trailer whose semantic markup witnesses processing of that overlay.
-Isabelle2025-2 retains these theory models after didClose until the server exits. -/
-def isabelleProfile (config : IsabelleConfig) (key : String) : EIO ClientError ContextProfile := do
+/-- Configure Isabelle's vscode_server for the requested session and project. -/
+def isabelleClientConfig (config : IsabelleConfig) : EIO ClientError ClientConfig := do
   unless !config.imports.isEmpty && config.imports.all (fun name =>
       !name.isEmpty && name.toList.all (fun c => c >= ' ' && c != '"' && c != '\\')) do
     throw (.invalidInput "expected nonempty Isabelle import names without quotes or backslashes")
   let executable ← if config.executable.isAbsolute || config.executable.toString == "isabelle"
     then pure config.executable else pure ((← IO.currentDir) / config.executable)
   let root ← IO.FS.realPath config.root
-  let imports := String.intercalate " " (config.imports.toList.map fun name => "\"" ++ name ++ "\"")
   let args := #["vscode_server", "-o", "vscode_pide_extensions=true",
     "-o", "vscode_caret_perspective=0", "-l", config.logic] ++
     (if config.noBuild then #["-n"] else #[]) ++
     config.sessionDirectories.flatMap (fun dir => #["-d", dir.toString])
   return {
-    key, languageId := "isabelle", document := root / "Rosetta.thy"
-    client := {
-      command := executable.toString, args, root, env := config.env
-      timeoutMs := config.timeoutMs, retainedNotificationMethods := #[decorationMethod] }
-    referencePrefix := if config.termReferences then "term \\<open>" else "thm "
-    referenceSuffix := if config.termReferences then "\\<close>" else ""
-    makeOverlay? := some (isabelleOverlay root imports)
+    command := executable.toString, args, root, env := config.env
+    timeoutMs := config.timeoutMs, retainedNotificationMethods := #[decorationMethod] }
+
+/-- Analyze code inside a fresh theory with the given imports. Code requests
+contain theory commands. Reference requests contain a fact name or a term,
+according to termReferences. Each analysis gets a distinct file URI and a
+generated trailer whose semantic markup witnesses processing of that overlay.
+Isabelle2025-2 retains these theory models after didClose until the server exits. -/
+def isabelleProfile (key : String) (config : IsabelleConfig) : EIO ClientError ContextProfile := do
+  let client ← isabelleClientConfig config
+  let imports := String.intercalate " " (config.imports.toList.map fun name => "\"" ++ name ++ "\"")
+  return {
+    key, languageId := "isabelle", client
+    overlay := isabelleOverlay client.root imports
+    referenceEnvelope := fun _ =>
+      if config.termReferences then ("term \\<open>", "\\<close>") else ("thm ", "")
     validateSource := validateIsabelleSource
     provenance := config.provenance
     collectDiagnostics := fun doc cancel? => isabelleEvidence doc config.readinessTimeoutMs cancel? }

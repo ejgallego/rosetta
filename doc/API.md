@@ -262,9 +262,9 @@ names and containers without parsing language-specific syntax.
 | `staleDocument uri expected actual?` | Handle version differs; `none` means the URI is closed |
 | `invalidInput detail` | Invalid local input, query ownership, plan, or saved-data validation |
 | `queueFull` / `pendingFull` | Outbound admission or pending-request capacity exhausted |
-| `unsupported feature` | Required synchronization/encoding is unsupported |
+| `unsupported feature` | A required feature such as document synchronization is unsupported |
 | `disconnected` | Transport EOF or retirement |
-| `protocol detail` | Malformed framing, JSON-RPC, or server feature data |
+| `protocol detail` | Malformed framing, JSON-RPC, or server feature data, including incompatible `positionEncoding` or `offsetEncoding` |
 | `io cause` | Original `IO.Error`, preserving its constructor and fields |
 | `server code message data?` | A valid server error response; arbitrary integer codes survive |
 | `documentCleanup uri version cause original?` | Scoped document release failed, retaining any primary failure |
@@ -337,14 +337,18 @@ them before projecting them into each request. Explicit `Outcome.failed` and
 `Outcome.unsupported` are carried to the request snapshots. The same saved
 token representation supports offline replay.
 
-Set `ContextProfile.makeOverlay?` when an analysis needs a document path or
-enclosing text chosen at preparation time. Its `AnalysisOverlay` provides
-`document`, `preamble` and `postamble`. The path follows the same resolution
-rules as `ContextProfile.document`. Coordinates in the envelope are generated
-source, so they can appear in the context's generated diagnostics and are
-outside authored request ranges. Set `ContextProfile.validateSource` to check
+Set `ContextProfile.overlay` to an action that supplies the document,
+preamble and postamble during analysis preparation. Use
+`AnalysisOverlay.static path` for a fixed document, with optional preamble and
+postamble arguments. Relative paths resolve under the client's project root.
+The envelope can produce generated diagnostics outside the authored request
+ranges. Set `ContextProfile.validateSource` to check
 each authored input during preparation. A failed check returns
 `ClientError.invalidInput` before the overlay opens.
+
+`ContextProfile.referenceEnvelope` supplies the text before and after each
+reference. Its index starts at zero in each overlay and advances only for
+reference requests. The default supplies two empty strings.
 
 Each `SourceRange` stores its immutable `SourceIndex`. To split a file into
 many pieces, construct that index once and pass it to each slice. A second
@@ -400,10 +404,36 @@ pipe open, in which case the report shows incomplete worker cleanup.
 Group termination after leader exit is best-effort because Linux can reuse
 the numeric group ID. See the [Lean 4.37 migration notes](MIGRATION.md#lean-and-verso-v4370-rc1).
 
+## Prover profiles
+
+Import `RosettaProverProfiles` and open `Rosetta.ProverProfiles`. For direct
+requests on real project files, use `rustClientConfig`, `coqClientConfig`,
+`clangdClientConfig`, or `isabelleClientConfig` to configure a session. The
+`rustDiagnostics`, `coqDiagnostics`, and `clangdDiagnostics` functions take
+an admitted document plus an optional timeout and cancellation token.
+Rocq and clangd wait for a push matching the admitted document version,
+including an empty diagnostic set. Rocq then requests its completion result.
+Rust and Rocq each share one diagnostic deadline across readiness and the
+subsequent request.
+
+For composed analysis, use `rustProfile key config`, `coqProfile key config`,
+`clangdProfile key config`, or `isabelleProfile key config`. The Rust, Rocq and
+clangd configs extend `Config` with the path to a project member. Configure
+clangd's compilation database with `compileCommandsDir?` and control its
+index with `backgroundIndex`. The client builder owns those CLI flags and
+sets `--offset-encoding=utf-16`. Rosetta rejects non-UTF-16 encodings reported
+during initialization, including the clangd extension.
+Use `preamble` to add generated text before the authored blocks.
+Supported clangd language IDs are `c`, `cpp`, `objective-c`, and
+`objective-cpp`. The profile wraps each reference in an indexed static
+function, so it can contain ordinary expressions and multiple references
+can share an authored `#line`. For simple C++ qualified names, Rosetta
+queries the final identifier.
+
 ## Isabelle profile
 
 Import `RosettaProverProfiles` and register the result of
-`Rosetta.ProverProfiles.isabelleProfile config key` with `analyze` or
+`Rosetta.ProverProfiles.isabelleProfile key config` with `analyze` or
 `analyzeWithClient`. `IsabelleConfig` takes the `executable` and project `root`
 and defaults to `logic := "HOL"`, `imports := #["Main"]` and `noBuild := true`.
 Set `sessionDirectories` for Isabelle's repeatable `-d` flag. Build the target

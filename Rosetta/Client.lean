@@ -827,10 +827,13 @@ def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken
           ("hover", Json.mkObj [("contentFormat", toJson #["plaintext", "markdown"])])])])]
     let result ← client.requestCore "initialize" (some params) config.timeoutMs cancel? (cancelOnWire := false)
     checkCancelled
+    let caps := result.getObjValD "capabilities"
+    -- clangd can report its extension beside capabilities.
+    for (fields, name) in #[(caps, "positionEncoding"), (result, "offsetEncoding"), (caps, "offsetEncoding")] do
+      if let .ok encoding := fields.getObjVal? name then
+        unless encoding == toJson "utf-16" do
+          throw <| ClientError.protocol s!"expected UTF-16 for {name}, got {encoding.compress}"
     initializeResult.set result
-    let caps ← client.capabilities
-    let encoding := (caps.getObjValAs? String "positionEncoding").toOption.getD "utf-16"
-    unless encoding == "utf-16" do throw <| ClientError.unsupported s!"position encoding: {encoding}"
     checkCancelled
     client.notify "initialized" (Json.mkObj [])
   try
