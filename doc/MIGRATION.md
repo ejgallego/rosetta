@@ -244,10 +244,15 @@ See the [Isabelle profile API](API.md#isabelle-profile).
 Pass a `SourceResolver` as the first argument to
 `VersoRosetta.collect resolveSource part` and
 `VersoRosetta.enrich resolveSource bundle part`. To build the resolver in IO,
-call `resolveModuleSources srcDirs part` with the current absolute Lake source
+call `resolveModuleSources srcDirs part` with the current absolute source
 directories. Use `IO.ofExcept (← (resolveModuleSources srcDirs part).run)` from IO.
 The resolver maps module names to authored URIs, including after a change to
 Lake's `srcDir`. Rebuild Manuals compiled with an older pending payload format.
+
+Elaboration checks the named Lean module and its source path suffix. Sibling
+Lake dependencies and non-Lake layouts can supply authored modules.
+`resolveModuleSources` checks canonical filesystem containment and rejects
+symlinks that escape a supplied source directory.
 
 The generic HTML helpers `sourceHtml`, `codeHtml` and `referenceHtml` now
 take the source text directly. Pass `request.text` at existing call sites.

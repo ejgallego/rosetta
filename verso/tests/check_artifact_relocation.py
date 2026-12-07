@@ -149,22 +149,27 @@ def main():
         if (second / "verso/source-b/MoveBook.lean").as_uri() not in moved:
             raise RuntimeError("the restored MoveBook did not report its new source directory")
         check_source_paths(second / "verso", env)
-        outside = root / "Outside.lean"
-        outside.write_text("""import VersoRosetta
+        outside_source = """import VersoRosetta
 open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
-#docs (Genre.Manual) outside "Outside the workspace" :=
+#docs (Genre.Manual) outside "A standalone Manual" :=
 :::::::
 {lspRef "ref" "x" (context := "demo")}[]
 :::::::
-""", encoding="utf-8")
-        rejected = subprocess.run(["lake", "env", "lean", str(outside)], cwd=second / "verso",
-                                  env=env, text=True, capture_output=True)
-        if rejected.returncode == 0 or "outside the workspace directory" not in rejected.stdout + rejected.stderr:
-            raise RuntimeError(f"Outside source should fail during elaboration:\n{rejected.stdout}{rejected.stderr}")
+"""
+        outside = root / "Outside.lean"
+        outside.write_text(outside_source, encoding="utf-8")
+        stdin_file = root / "_stdin.lean"
+        stdin_file.write_text(outside_source, encoding="utf-8")
+        for unnamed in (outside, stdin_file):
+            rejected = subprocess.run(["lake", "env", "lean", str(unnamed)], cwd=second / "verso",
+                                      env=env, text=True, capture_output=True)
+            if rejected.returncode == 0 or "requires a named Lean module" not in rejected.stdout + rejected.stderr:
+                raise RuntimeError(f"Elaboration should require a named module for {unnamed.name}:\n{rejected.stdout}{rejected.stderr}")
+        run(["lake", "env", "lean", f"--root={root}", str(outside)], second / "verso", env)
         print(result.strip())
         print(moved.strip())
-        print("Elaboration rejected a real source file outside the workspace.")
+        print("Checked standalone Manual elaboration with and without a named Lean module.")
         print(f"Restored all three Manual modules from Lake's cache after removing checkout A ({revision}).")
 
 

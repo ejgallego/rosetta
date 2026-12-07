@@ -346,18 +346,21 @@ A change to the resolved URI requires a new bundle from the pending Manual.
 Replay does not verify dependencies.
 
 Compiled Manuals store the exact string components of Lean module names and
-compact maps of UTF-16 line starts. Physical files must belong to a named Lean
-module within the workspace used for elaboration. Angle-bracket placeholders,
-`untitled:` names, and non-file URIs beginning with `scheme:/` use
-`authored:///<input>`. Single-letter prefixes such as `C:/` and `z://` are
-reserved for drive paths.
+compact maps of UTF-16 line starts. During elaboration, a physical source path
+must match the suffix for its named Lean module. The supplied path or its
+resolved symlink target can provide that match. This works for sibling Lake
+dependencies and non-Lake source layouts.
+Angle-bracket placeholders, `untitled:` names, and non-file URIs beginning
+with `scheme:/` use `authored:///<input>`. Single-letter prefixes such as
+`C:/` and `z://` are reserved for drive paths.
 
 `resolveModuleSources srcDirs part` builds a pure resolver in
-`ExceptT String IO`. Supply the current absolute Lake source directories,
-including the directories of contributing modules. The helper canonicalizes
-them, finds one regular source file per referenced module, and checks that
-canonical files remain within their source directories. Repeated matches to the
-same canonical file count once. Missing or ambiguous modules and symlink
+`ExceptT String IO`. Supply the current absolute source directories,
+including the directories of contributing modules. This helper enforces
+filesystem containment. It canonicalizes the directories, finds one regular
+source file per referenced module, and checks that canonical files remain
+within their source directories. Repeated matches to the same canonical file
+count once. Missing or ambiguous modules and symlink
 escapes are rejected. Callers with their own source index can supply a resolver
 directly. A custom `file:` URI must decode to an absolute local path. Encode
 whitespace and control characters with percent escapes. Lake's artifact cache

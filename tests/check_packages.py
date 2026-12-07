@@ -8,6 +8,78 @@ import subprocess
 import tempfile
 
 
+CHAPTER = """import VersoRosetta
+open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
+
+namespace CHAPTER_NAME
+
+#docs (Genre.Manual) book "A chapter in a sibling package" :=
+:::::::
+```lspCode "body" (context := "demo")
+alpha
+  βeta
+```
+
+😀 {lspRef "ref" "target" (context := "demo")}[].
+:::::::
+
+end CHAPTER_NAME
+"""
+
+CHECK_SIBLING_ORIGINS = r"""import VersoRosetta
+import DepChapter
+import LeanChapter
+open VersoRosetta
+
+def main : IO Unit := do
+  let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
+  let leanDir ← IO.FS.realPath "../lean-dep/nested/modules/chapters"
+  for (part, file) in #[(DepChapter.book.toPart, tomlDir / "DepChapter.lean"),
+      (LeanChapter.book.toPart, leanDir / "LeanChapter.lean")] do
+    let resolve ← IO.ofExcept (← (resolveModuleSources #[tomlDir, leanDir] part).run)
+    let #[body, ref] ← IO.ofExcept (collect resolve part)
+      | throw (IO.userError "expected the code block and reference")
+    let uri := System.Uri.pathToUri file
+    unless body.kind == .code && body.text == "alpha\n  βeta\n" &&
+        body.origins == #[⟨uri, 8, 0⟩, ⟨uri, 9, 0⟩, ⟨uri, 10, 0⟩] &&
+        ref.kind == .reference && ref.text == "target" && ref.origins == #[⟨uri, 12, 18⟩] do
+      throw (IO.userError s!"unexpected authored origins: {Lean.toJson #[body, ref]}")
+  IO.FS.withTempDir fun temporary => do
+    let dir ← IO.FS.realPath temporary
+    let part := DepChapter.book.toPart
+    let checkRejected (dirs : Array System.FilePath) (message : String) : IO Unit := do
+      let .error error ← (resolveModuleSources dirs part).run
+        | throw (IO.userError s!"expected source resolution error: {message}")
+      unless error.startsWith message do
+        throw (IO.userError s!"expected {message}, got {error}")
+    checkRejected #[dir / "missing"] "cannot resolve authored source path"
+    checkRejected #[dir] "missing authored source for DepChapter"
+    let linked ← IO.Process.output { cmd := "ln", args := #[
+      "-s", (tomlDir / "DepChapter.lean").toString, (dir / "DepChapter.lean").toString] }
+    unless linked.exitCode == 0 do throw (IO.userError linked.stderr)
+    checkRejected #[dir] "authored source for DepChapter escapes source directory"
+"""
+
+def sibling_dependencies(root, repo, revision):
+    toml_dep = root / "dep-pkg"
+    lean_dep = root / "lean-dep/nested"
+    for package, chapter in ((toml_dep, "DepChapter"), (lean_dep, "LeanChapter")):
+        source = package / f"modules/chapters/{chapter}.lean"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(CHAPTER.replace("CHAPTER_NAME", chapter), encoding="utf-8")
+    # Give both sibling packages their own declared dependency on the same pinned revision.
+    (toml_dep / "lakefile.toml").write_text(
+        'name = "SiblingDep"\n[[lean_lib]]\nname = "DepChapter"\nsrcDir = "modules/chapters"\n'
+        f'\n[[require]]\nname = "verso-rosetta"\ngit = {json.dumps(repo.as_uri())}\n'
+        f'rev = "{revision}"\nsubDir = "verso"\n')
+    (lean_dep / "lakefile.lean").write_text(
+        'import Lake\nopen Lake DSL\npackage LeanSibling\n\nlean_lib LeanChapter where\n'
+        f'  srcDir := "modules/chapters"\n\nrequire «verso-rosetta» from git {json.dumps(repo.as_uri())} '
+        f'@ "{revision}" / "verso"\n', encoding="utf-8")
+    return ('\n[[require]]\nname = "SiblingDep"\npath = "../dep-pkg"\n'
+            '\n[[require]]\nname = "LeanSibling"\npath = "../lean-dep/nested"\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
@@ -22,7 +94,7 @@ def main():
         output = args.output.resolve() if args.output else Path(temporary)
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n", None),
-            ("bridge", "verso-rosetta", "import VersoRosetta\n#check VersoRosetta.collect\n#check VersoRosetta.resolveModuleSources\n", "verso"),
+            ("bridge", "verso-rosetta", CHECK_SIBLING_ORIGINS, "verso"),
         ]:
             consumer = output / name
             consumer.mkdir(parents=True, exist_ok=True)
@@ -31,7 +103,7 @@ def main():
                       f'[[require]]\nname = "{dependency}"\ngit = {json.dumps(repo.as_uri())}\n'
                       f'rev = "{revision}"\n')
             if subdir:
-                config += 'subDir = "verso"\n'
+                config += 'subDir = "verso"\n' + sibling_dependencies(output, repo, revision)
                 # Copy exact warmed dependencies into this consumer's package directory.
                 for entry in bridge_manifest["packages"]:
                     if entry["type"] != "git":
@@ -48,7 +120,7 @@ def main():
                     if not destination.exists():
                         shutil.copytree(source, destination, symlinks=True)
             (consumer / "lakefile.toml").write_text(config + '[[lean_lib]]\nname = "Consumer"\n')
-            (consumer / "Consumer.lean").write_text(imports)
+            (consumer / "Consumer.lean").write_text(imports, encoding="utf-8")
             subprocess.run(["lake", "build"], cwd=consumer, check=True)
             manifest = json.loads((consumer / "lake-manifest.json").read_text())
             names = {entry["name"].strip("«»") for entry in manifest["packages"]}
@@ -65,6 +137,9 @@ def main():
                                     capture_output=True, text=True)
             assert result.returncode != 0 and forbidden in result.stdout + result.stderr
             print(f"{name}: pinned Git consumer and import isolation passed", flush=True)
+            if subdir:
+                subprocess.run(["lake", "env", "lean", "--run", "Consumer.lean"], cwd=consumer, check=True)
+                print("bridge: sibling sources, exact UTF-16 origins and resolver checks passed", flush=True)
 
 
 if __name__ == "__main__":

@@ -264,16 +264,16 @@ private def authoredSourceModule : DocElabM (Option Name) := do
       | some path => pure path
       | none => throwError "expected a local authored file URI: {fileName}"
     else pure (System.FilePath.mk fileName)
-  let root ← IO.FS.realPath (← IO.currentDir)
-  let file ← IO.FS.realPath path
-  unless isWithinDirectory root file do
-    throwError "authored source file {file} is outside the workspace directory {root}"
   let mod ← getMainModule
-  if mod.isAnonymous then throwError "authored source file {file} requires a named Lean module"
+  -- The Lean CLI uses _stdin when it cannot infer a module from the filename.
+  if mod.isAnonymous || mod == `_stdin then
+    throwError "authored source file {path} requires a named Lean module"
   if let .error message := validateSourceModule mod then throwError message
   let suffix := ((Lean.modToFilePath "." mod "lean").components.drop 1).reverse
-  unless suffix.isPrefixOf path.components.reverse || suffix.isPrefixOf file.components.reverse do
-    throwError "authored source file {file} does not match Lean module {mod}"
+  unless suffix.isPrefixOf path.components.reverse do
+    let canonical ← (IO.FS.realPath path).toBaseIO
+    unless canonical.toOption.any (fun file => suffix.isPrefixOf file.components.reverse) do
+      throwError "authored source file {path} does not match Lean module {mod}"
   return some mod
 
 private def encodeLineStart (position : Lsp.Position) : String :=
