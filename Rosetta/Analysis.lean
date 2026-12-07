@@ -26,24 +26,26 @@ structure AnalysisOverlay where
   preamble : String := ""
   postamble : String := ""
 
+/-- Reuse a fixed document path and optional generated envelope. -/
+def AnalysisOverlay.static (document : System.FilePath) (preamble postamble : String := "") :
+    EIO ClientError AnalysisOverlay :=
+  pure { document, preamble, postamble }
+
 /-- Profiles supply valid project membership, reference syntax, and diagnostic
 readiness. No language switch or process defaults live in the analysis core.
-The document must already belong to the configured project; it is opened with
-an unsaved overlay and is never rewritten on disk by this library. Relative
-document paths resolve against the client's canonical project root. -/
+Relative overlay paths resolve against the client's canonical project root.
+Rosetta opens the overlay without rewriting the document on disk. -/
 structure ContextProfile where
   key : String
   languageId : String
   client : ClientConfig
-  document : System.FilePath
-  referencePrefix : String
-  referenceSuffix : String
+  /-- Allocate the document and its envelope during analysis preparation. -/
+  overlay : EIO ClientError AnalysisOverlay
+  /-- Generated text before and after each reference, indexed from zero per overlay. -/
+  referenceEnvelope : Nat → String × String := fun _ => ("", "")
   /-- The UTF-8 byte offset of a character inside the authored reference. -/
   referenceQueryOffset : String → Nat := fun _ => 0
   provenance : Json := .null
-  /-- Optionally allocate a document and its envelope for each analysis. The
-  factory runs during preparation. Paths follow the same rules as document. -/
-  makeOverlay? : Option (EIO ClientError AnalysisOverlay) := none
   /-- Check each authored source before opening the composed overlay. -/
   validateSource : String → Except String Unit := fun _ => pure ()
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
@@ -86,15 +88,17 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
   let mut pieces := #[.generated overlay.preamble]
   let mut offset := overlay.preamble.utf8ByteSize
   let mut pending : Array (Request × Option (Nat × Lsp.Range)) := #[]
+  let mut referenceIndex := 0
   for request in requests do
     profile.validateSource request.text
     let sourceIndex ← request.checkedSourceIndex
     let range := sourceIndex.fullRange
-    let beforeText := if request.kind == .reference then profile.referencePrefix else ""
-    let suffix := if request.kind == .reference then profile.referenceSuffix else ""
+    let isReference := request.kind == .reference
+    let (beforeText, suffix) := if isReference then profile.referenceEnvelope referenceIndex else ("", "")
+    if isReference then referenceIndex := referenceIndex + 1
     pieces := pieces.push (.generated beforeText)
     offset := offset + beforeText.utf8ByteSize
-    let reference? ← if request.kind == .reference then do
+    let reference? ← if isReference then do
         let bodyOffset := profile.referenceQueryOffset request.text
         unless bodyOffset < request.text.utf8ByteSize do
           throw "reference query offset is outside its text"
@@ -118,7 +122,7 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
 
 private def prepareContext (profile : ContextProfile) (requests : Array Request) :
     EIO ClientError PreparedContext := do
-  let overlay ← profile.makeOverlay?.getD (pure { document := profile.document })
+  let overlay ← profile.overlay
   EIO.ofExcept <| (prepare profile overlay requests).mapError ClientError.invalidInput
 
 private def attempt (action : EIO ClientError α) : EIO ClientError (Outcome α) := do

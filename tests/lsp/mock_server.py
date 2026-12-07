@@ -215,12 +215,13 @@ class AnalysisPeer:
                 "hold-definition": "textDocument/definition"}
     identifier = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
-    def __init__(self, token_mode, hold_first_diagnostic):
+    def __init__(self, token_mode, hold_first_diagnostic, push_diagnostics):
         self.token_mode = token_mode
         self.documents = {}
         self.document_events = []
         self.requests = []
         self.hold_next_diagnostic = hold_first_diagnostic
+        self.push_diagnostics = push_diagnostics
 
     def tokens(self, text):
         data = []
@@ -279,12 +280,17 @@ class AnalysisPeer:
             if self.token_mode != "none":
                 capabilities["semanticTokensProvider"] = {"full": True, "legend": {
                     "tokenTypes": ["keyword", "function"], "tokenModifiers": []}}
-            reply(request_id, {"capabilities": capabilities})
+            result = {"capabilities": capabilities}
+            if self.push_diagnostics:
+                result["offsetEncoding"] = "utf-16"
+            reply(request_id, result)
         elif method == "textDocument/didOpen":
             document = params["textDocument"]
             assert document["uri"] not in self.documents
             self.documents[document["uri"]] = document["text"]
             self.document_events.append([method, document["uri"]])
+            if self.push_diagnostics:
+                diagnostics(document["uri"], document["version"])
         elif method == "textDocument/didChange":
             uri = params["textDocument"]["uri"]
             assert uri in self.documents
@@ -336,7 +342,8 @@ while True:
     if method == "initialize":
         options = params.get("initializationOptions") or {}
         if options.get("mode") == "analysis":
-            analysis_peer = AnalysisPeer(options.get("tokenMode"), options.get("holdFirstDiagnostic", False))
+            analysis_peer = AnalysisPeer(options.get("tokenMode"), options.get("holdFirstDiagnostic", False),
+                                         options.get("pushDiagnostics", False))
     if analysis_peer is not None and analysis_peer.handle(method, request_id, params):
         continue
     if method == "initialize":
@@ -386,7 +393,21 @@ while True:
                         "tokenModifiers": ["declaration"],
                     },
                 }
-        reply(request_id, {"capabilities": capabilities})
+        result = {"capabilities": capabilities}
+        if mode == "wrong-offset-encoding":
+            result["offsetEncoding"] = "utf-8"
+        elif mode == "wrong-capability-offset-encoding":
+            capabilities["offsetEncoding"] = "utf-8"
+        elif mode == "malformed-encoding":
+            capabilities["positionEncoding"] = None
+        reply(request_id, result)
+    elif method == "textDocument/diagnostic" and mode == "profile":
+        assert options["prover"] == "rust"
+        reply(request_id, {"kind": "full", "items": []})
+    elif method == "coq/getDocument" and mode == "profile":
+        assert options["prover"] == "coq"
+        reply(request_id, {"completed": {"status": ["Yes"]},
+                           "version": params["textDocument"]["version"]})
     elif method == "workspace/symbol":
         query = params["query"]
         if query == "measure":
@@ -517,6 +538,16 @@ while True:
     elif method == "textDocument/didOpen":
         document_opens += 1
         document = params["textDocument"]
+        if mode == "profile":
+            prover = options["prover"]
+            if prover == "rust":
+                send({"method": "experimental/serverStatus", "params": {"quiescent": True}})
+            if document["text"] == "hold diagnostics":
+                diagnostics(document["uri"], None, "unversioned diagnostic")
+            else:
+                diagnostics(document["uri"], document["version"] - 1, "stale diagnostic")
+                diagnostics(document["uri"], document["version"], prover + " diagnostic")
+            continue
         if mode in ("incremental", "scope"):
             assert document["uri"] not in documents
             documents[document["uri"]] = document["text"]

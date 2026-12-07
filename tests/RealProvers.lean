@@ -131,11 +131,11 @@ private def cancelRocqWait (client : Client) (profile : ContextProfile) (long : 
     "Rocq sent terminal diagnostics before cancellation released the overlay"
   return Json.mkObj [("phase", toJson label), ("admittedDocumentVersion", toJson version)]
 
-private def runCases (client : Client) (profile : ContextProfile) (trace : System.FilePath) :
+private def runCases (client : Client) (profile : ContextProfile) (document trace : System.FilePath) :
     EIO ClientError Json := do
   let language := profile.key
   let rust := language == "rust"
-  let path := client.config.root / profile.document
+  let path := client.config.root / document
   let uri := (System.Uri.pathToUri path : String)
   let original ← IO.FS.readFile path
   let body := request language "body" (if rust then "    pub fn step(n: u64) -> u64 { n + 1 }\n"
@@ -201,13 +201,14 @@ private def runCases (client : Client) (profile : ContextProfile) (trace : Syste
 private def run (language command root wrapper trace : String) : EIO ClientError Unit := do
   let rust := language == "rust"
   check (rust || language == "rocq") "unknown real acceptance language"
-  let profile ← (if rust then rustProfile else coqProfile)
-    { client := {
+  let document : System.FilePath := if rust then "src/lib.rs" else "Probe.v"
+  let config : Config := { client := {
         command := "python3", args := #[wrapper, trace, command], root := root, timeoutMs := 60000
         initializationOptions := if rust then rustOptions else coqOptions } }
-    language (if rust then "src/lib.rs" else "Probe.v")
+  let profile ← if rust then rustProfile language { toConfig := config, document }
+    else coqProfile language { toConfig := config, document }
   let client ← Client.start profile.client
-  let result ← (runCases client profile trace).toBaseIO
+  let result ← (runCases client profile document trace).toBaseIO
   let closed ← client.close
   let cleanup := Json.mkObj [("language", toJson language), ("cleanup", Json.mkObj [
     ("complete", toJson closed.complete), ("reaped", toJson closed.reaped),
@@ -222,7 +223,78 @@ private def run (language command root wrapper trace : String) : EIO ClientError
   EIO.ofExcept <| logged.mapError ClientError.io
   IO.println report.compress
 
+private def runClangd (command root output : String) : EIO ClientError Unit := do
+  let root ← IO.FS.realPath root
+  let raw : ClientConfig := { command, root, timeoutMs := 10000 }
+  let database : System.FilePath := "../compile-db"
+  let configured ← clangdClientConfig raw (some database)
+  let cases : Array (String × String × String × String × Lsp.Position) := #[
+    ("c", "probe.c", "c_step", "c_step", ⟨1, "int c_example(void) { /* Ω😀 */ return ".utf16Length⟩),
+    ("cpp", "probe.cpp", "step", "arithmetic::step", ⟨4, "int example() { /* Ω😀 */ return arithmetic::".utf16Length⟩)]
+  Client.withSession configured fun client => do
+    for (language, document, symbol, qualifiedName, position) in cases do
+      let file := root / document
+      let uri := System.Uri.pathToUri file
+      let original ← IO.FS.readFile file
+      client.withDocument uri language original fun doc => do
+        let evidence ← clangdDiagnostics doc 10000
+        check (evidence.diagnostics.isEmpty &&
+          evidence.completion.getObjValD "admittedDocumentVersion" == toJson doc.version)
+          s!"clangd rejected {document}: {(toJson evidence.diagnostics).compress}"
+        let hover ← doc.hover position
+        let definitions ← doc.definitions position
+        let indexed ← client.lookupSymbol symbol
+        check (hover.any (·.text.contains symbol) && definitions.any (·.uri == uri) && indexed.uri == uri)
+          "clangd did not return real-file symbol evidence at the UTF-16 position after emoji"
+
+      let profile ← clangdProfile language {
+        client := raw, document, languageId := language, compileCommandsDir? := some database
+        readinessTimeoutMs := 10000, preamble := "#define ROSETTA_PREAMBLE 1" }
+      let capture (batch : String) := { profile with
+        collectDiagnostics := fun doc cancel? => do
+          let evidence ← profile.collectDiagnostics doc cancel?
+          IO.FS.writeFile (System.FilePath.mk output / batch / document) (← doc.text)
+          pure evidence }
+      let code := request language "body" (original ++
+        "#if ROSETTA_PREAMBLE != 1\n#error Missing overlay preamble\n#endif\nint x;\n")
+      let first := request language "first" qualifiedName .reference
+      let second := request language "second" (if language == "c" then qualifiedName else "::" ++ qualifiedName) .reference
+      let line := request language "line-first" "#line 42"
+      let increment := request language "increment" "x++" .reference
+      let lambda := request language "lambda" "(([] { return 1; })())" .reference
+      let references := #[code, line, first, { line with key := "line-second" }, second, increment]
+      let references := if language == "cpp" then references.push lambda else references
+      let bundle ← analyzeWithClient client (capture "references")
+        references { maxQueriesPerCodeBlock := 0 }
+      check ((diagnostics bundle).isEmpty)
+        s!"clangd reported diagnostics for repeated references: {(toJson (diagnostics bundle)).compress}"
+      let body ← IO.ofExcept (bundle.find code)
+      check (match body.tokens with | .ok spans => spans.any (·.tokenType == "function") | _ => false)
+        "clangd omitted function tokens in the authored code"
+      for (reference, name) in #[(first, symbol), (second, symbol), (increment, "x")] do
+        let snapshot ← IO.ofExcept (bundle.find reference)
+        check (match snapshot.queries with
+          | #[{ hover := .ok (some hover), localTargets, .. }] =>
+            hover.text.contains name && localTargets.contains code.key
+          | _ => false) "clangd did not resolve an overlay reference to its code request"
+      if language == "cpp" then
+        let snapshot ← IO.ofExcept (bundle.find lambda)
+        check (snapshot.queries.size == 1) "clangd did not analyze the lambda reference"
+      let codeOnly ← analyzeWithClient client (capture "code-only") #[code] { maxQueriesPerCodeBlock := 0 }
+      check ((diagnostics codeOnly).isEmpty)
+        s!"clangd reported diagnostics for a code-only overlay: {(toJson (diagnostics codeOnly)).compress}"
+      let invalid := request language "invalid" "int rosetta_invalid(void) { return missing_name; }\n"
+      let rejected ← analyzeWithClient client profile #[code, invalid] { maxQueriesPerCodeBlock := 0 }
+      let snapshot ← IO.ofExcept (rejected.find invalid)
+      check (snapshot.diagnostics.any (·.severity? == some .error))
+        "clangd did not project an error into the invalid request"
+      check ((← IO.FS.readFile file) == original && (← client.document? uri).isNone)
+        "clangd analysis altered the file or leaked its document scope"
+      IO.println s!"clangd {language}: real file, indexed symbol, overlay references, tokens and diagnostics passed"
+
 def main (args : List String) : IO Unit :=
   match args with
+  | ["clangd", command, root, output] => (runClangd command root output).toIO (IO.userError ∘ toString)
   | [language, command, root, wrapper, trace] => (run language command root wrapper trace).toIO (IO.userError ∘ toString)
-  | _ => throw <| IO.userError "usage: rosetta-real-provers (rust|rocq) SERVER PROJECT CAPTURE.py TRACE"
+  | _ => throw <| IO.userError
+    "usage: rosetta-real-provers (rust|rocq) SERVER PROJECT CAPTURE.py TRACE | clangd SERVER PROJECT OVERLAYS"

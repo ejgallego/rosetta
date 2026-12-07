@@ -135,7 +135,7 @@ also make `didClose` fail. If you previously matched on
 `ClientError.disconnected`, also check the original error carried by
 `ClientError.documentCleanup`.
 
-Relative `ContextProfile.document` paths now resolve under the client's project
+Relative `AnalysisOverlay.document` paths resolve under the client's project
 root. Use an absolute path if your profile previously depended on a document
 elsewhere. A profile's `referenceQueryOffset` must point to the start of a
 UTF-8 character inside the reference text and have an LSP position in the
@@ -217,12 +217,9 @@ Set `termReferences := true` on a context whose references are term expressions.
 The saved bundle supports offline Manual replay with the usual
 `VersoRosetta.enrich` API.
 
-Existing profiles retain their behavior. A profile supplying live semantic
-spans can set `DiagnosticEvidence.tokens?`, and a profile needing a new
-overlay URI or generated envelope can set `ContextProfile.makeOverlay?`.
-Both fields default to `none`. The optional source validation behavior is
-configured with `ContextProfile.validateSource`, which accepts all input by
-default. The Isabelle profile uses it to reject bare CR before opening an
+Profiles supplying live semantic spans can set `DiagnosticEvidence.tokens?`.
+`ContextProfile.validateSource` accepts all input by default. The Isabelle
+profile uses it to reject bare CR before opening an
 overlay. Use LF or CRLF for Isabelle authored source. Bundle revision 2 is
 unchanged.
 
@@ -286,3 +283,24 @@ hover and definition queries. The expanded default includes types such as
 references only. Positional calls to `AnalysisOptions.mk` take
 `queryTokenTypes` after `maxQueriesPerCodeBlock`. Use record syntax to
 pick up the default.
+
+## Analysis overlays and prover profiles
+
+Replace `ContextProfile.document` with
+`overlay := AnalysisOverlay.static document` for a fixed project member.
+Move actions previously stored in `makeOverlay?` directly into `overlay`.
+Each analysis runs that action to obtain its path and generated envelope.
+
+Replace `referencePrefix` and `referenceSuffix` with
+`referenceEnvelope := fun _ => (prefix, suffix)` for a fixed wrapper.
+Use the zero-based index to vary the wrapper per reference in the overlay.
+
+Call `rustProfile key config` or `coqProfile key config` with a `RustConfig`
+or `CoqConfig` that includes the `document` field. Call
+`isabelleProfile key config` with the existing `IsabelleConfig`. Use the
+client configuration and diagnostic functions directly for sessions on
+individual project files.
+
+Remove raw `--offset-encoding` settings from clangd client arguments. The
+clangd client builder selects UTF-16, and incompatible encodings reported
+during initialization produce `ClientError.protocol`.

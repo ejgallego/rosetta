@@ -39,13 +39,20 @@ inspect its hover popups.
 profile and generation stages. [WorkflowMain.lean](examples/WorkflowMain.lean)
 handles the command line. Repeated inclusions share analysis while receiving
 separate HTML IDs. The example waits for the mock's pull-diagnostic response.
-For a real prover, supply its executable, project file, reference wrapper and
-diagnostic readiness policy in `ContextProfile`.
+For a real prover, use `RosettaProverProfiles` or supply a `ContextProfile`
+with its executable, overlay action, reference wrapper and diagnostic readiness
+policy. Use `AnalysisOverlay.static` for a fixed project member.
 
 Bundles match exact compiled requests, including their authored origins. Moving
 or editing the example source can require a new analysis. The optional
 `AnalysisOptions` controls query budgets, request deadlines and cancellation.
 `analyzeWithClient` reuses a caller-owned initialized server for one profile.
+
+For C-family code blocks, build a `clangdProfile key config` for the
+translation unit. Include the declarations or headers needed by the code
+and references in the configured preamble or the authored blocks. The same
+bundle collection and replay workflow applies. See the [clangd acceptance
+command](../README.md#c-and-c-with-clangd).
 
 ## Real Rust and Rocq acceptance
 

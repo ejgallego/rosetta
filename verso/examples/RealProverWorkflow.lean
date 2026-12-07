@@ -94,8 +94,8 @@ def analyzeDocument (resolveSource : SourceResolver) (rustServer coqServer rustR
         args := #[(absolute recorder).toString,
           (absolute directory / s!"{language}.wire.jsonl").toString, server] }
     { client, provenance := Json.mkObj [("consumer", toJson "Verso Manual")] : ProverProfiles.Config }
-  let rust ← rustProfile (config "rust" rustServer rustRoot) "rust" "src/lib.rs"
-  let rocq ← coqProfile (config "rocq" coqServer rocqRoot) "rocq" "Probe.v"
+  let rust ← rustProfile "rust" { toConfig := config "rust" rustServer rustRoot, document := "src/lib.rs" }
+  let rocq ← coqProfile "rocq" { toConfig := config "rocq" coqServer rocqRoot, document := "Probe.v" }
   let requests ← EIO.ofExcept <| (collect resolveSource document).mapError ClientError.invalidInput
   let bundle ← analyze #[rust, rocq] requests
   EIO.ofExcept <| (validateEvidence bundle).mapError ClientError.invalidInput

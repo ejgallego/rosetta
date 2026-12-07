@@ -96,6 +96,7 @@ def main():
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
+             "#check Rosetta.AnalysisOverlay.static\n"
              "#check Rosetta.AnalysisOptions.queryTokenTypes\n", None),
             ("bridge", "verso-rosetta", CHECK_SIBLING_ORIGINS, "verso"),
         ]:
@@ -143,6 +144,20 @@ def main():
             if subdir:
                 subprocess.run(["lake", "env", "lean", "--run", "Consumer.lean"], cwd=consumer, check=True)
                 print("bridge: sibling sources, exact UTF-16 origins and resolver checks passed", flush=True)
+            else:
+                # Check the optional profiles after verifying the core consumer's isolation.
+                profile_api = consumer / "ProfileAPI.lean"
+                profile_api.write_text(
+                    "import RosettaProverProfiles\nopen Rosetta.ProverProfiles\n" +
+                    "".join(f"#check {name}\n" for name in (
+                        "RustConfig", "CoqConfig", "ClangdConfig", "IsabelleConfig",
+                        "rustClientConfig", "rustDiagnostics", "rustProfile",
+                        "coqClientConfig", "coqDiagnostics", "coqProfile",
+                        "clangdClientConfig", "clangdDiagnostics", "clangdProfile",
+                        "isabelleClientConfig", "isabelleProfile",
+                    )), encoding="utf-8")
+                subprocess.run(["lake", "build", "rosetta/RosettaProverProfiles"], cwd=consumer, check=True)
+                subprocess.run(["lake", "env", "lean", profile_api.name], cwd=consumer, check=True)
 
 
 if __name__ == "__main__":
