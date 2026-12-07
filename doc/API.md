@@ -112,6 +112,7 @@ no filesystem resolution or dot-segment normalization.
 | `document.text` | Read the exact text through a current versioned handle |
 | `document.request method params timeoutMs cancel?` | RPC with matching URI/version, checked at admission and delivery |
 | `document.hover position timeoutMs cancel?` | Decode hover contents from this version, including a successful empty result |
+| `document.languageId` | Read the language ID supplied when this version was admitted |
 | `document.sourceExcerpt range timeoutMs cancel?` | Read the selected text and semantic coloring from this version |
 | `owner.change text` | Admit an edit and return the owner for the new version |
 | `document.diagnostics` | Read the snapshot through a current handle |
@@ -250,6 +251,41 @@ with an eviction count. Diagnostics remain in `Document.diagnostics`, outside
 both general-notification stores. The generic API accepts server-reported symbol
 names and containers without parsing language-specific syntax.
 
+## Workspace source snapshots
+
+Use `snapshotRange doc range options evidence?` for a slice of a live document,
+or `snapshotDocument doc options evidence?` for its full admitted text.
+A range must be in bounds on UTF-16 boundaries. The resulting `SourceSnapshot`
+stores the workspace URI, selected range, text and language ID. It clips tokens
+and intersecting diagnostics to the slice and records their ranges relative to
+the captured text. The stored workspace range must span exactly the text's
+line breaks and UTF-16 columns. Query ranges are also slice-relative. Definition locations
+retain their server coordinates. Standalone snapshots have no request keys or
+`localTargets`.
+
+Snapshots use the same `AnalysisOptions` as composed analysis, including
+`queryTokenTypes`, `maxQueriesPerCodeBlock`, `requestTimeoutMs?` and `cancel?`.
+By default they request semantic tokens for the selected range when the server
+supports range tokens, fall back to full-document tokens when available, and
+use the latest diagnostics admitted for the document version. Supply `DiagnosticEvidence` from a readiness collector
+for that version to control diagnostics and optionally supply tokens.
+
+Use `snapshotSymbol client languageId name container? options collectDiagnostics?`
+to resolve a unique workspace symbol and capture its indexed range. It returns
+the indexed `Lsp.Location` and the snapshot. An oversized column on
+an existing line is clamped for the snapshot range. The location retains the
+original indexed range. Like `sourceExcerpt`, it enters `client.withSourceDocument`:
+an already-open live overlay is borrowed (requiring the same `languageId`), and
+an unopened file is read from disk and opened for the duration of the capture.
+The optional diagnostics collector receives the admitted document and cancellation
+token. The caller waits for workspace indexing as needed.
+
+`SourceSnapshot.validate`, `SourceSnapshot.parseJson` and
+`SourceSnapshot.toJsonString` check the stored range and slice-relative evidence.
+`VersoRosetta.snapshotHtml snapshot` renders a standalone panel using the same
+styles and hover table as Manual replay and displays diagnostics with
+one-based workspace line numbers.
+
 ## Error contract
 
 `ClientError` is the machine-facing failure interface:
@@ -295,7 +331,7 @@ no-compatibility policy between revisions.
 
 ## Analysis, snapshots and rendering
 
-There are four distinct operations:
+The analysis and lookup operations have distinct roles:
 
 - `lspCode` records authored source to analyze in a registered context.
 - `lspRef` queries an expression in that context's composed scope, using the
@@ -304,6 +340,9 @@ There are four distinct operations:
   and optional container. `lookupSymbol` requires one location.
 - `sourceExcerpt` presents an existing source range, using an open overlay when
   available. `symbolSource` combines lookup and excerpt in one call.
+- `snapshotRange` captures reusable evidence for a live workspace slice.
+  `snapshotDocument` captures the full document. `snapshotSymbol` combines
+  indexed lookup and slice capture.
 
 `analyze` degrades explicit optional-feature server errors into `Outcome.failed`
 and unavailable capabilities into `Outcome.unsupported`. Transport, protocol,
@@ -357,10 +396,15 @@ version of the file gets its own index, even if the URI is the same.
 `ContextProfile.provenance : Json` is caller-owned evidence copied into the
 context observation. It can record project revision, server version and profile
 identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches exact requests, including authored source URIs. Both pending and
-already-enriched parts resolve their compiled intent using the current resolver.
-A change to the resolved URI requires a new bundle from the pending Manual.
-Replay does not verify dependencies.
+Replay matches the request key, context, kind and exact text. `Bundle.find`
+validates the live line map and returns evidence bound to that live request.
+Both pending and already-enriched Manual parts resolve their compiled intent
+using the current resolver. A checkout move or a prose edit that shifts authored
+line starts can reuse the same bundle. `Request.authoredLocations` then reports
+the current URI and lines. Workspace definition targets and provenance retain
+their captured values. Callers remain responsible for dependency freshness.
+Live analysis and Manual enrichment both reject distinct authored requests
+with a shared key. Repeated inclusions of the same request are allowed.
 
 Compiled Manuals store the exact string components of Lean module names and
 compact maps of UTF-16 line starts. During elaboration, a physical source path

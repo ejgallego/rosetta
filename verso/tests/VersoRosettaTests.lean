@@ -116,6 +116,18 @@ namespace VersoRosettaTests
   ```
 :::::::
 
+#docs (Genre.Manual) shiftedUnicodeDocument "Unicode after editing prose" :=
+:::::::
+A new introduction adds lines before the unchanged code.
+
+* A nested code block:
+
+  ```lspCode "unicode" (context := "unicode")
+  😀sample <>&
+    βeta
+  ```
+:::::::
+
 private def check (condition : Bool) (message : String) : IO Unit :=
   unless condition do throw <| IO.userError message
 
@@ -233,9 +245,27 @@ def checkCompiledOrigins (sourceRoot : System.FilePath) : IO Unit := do
       checkOrigins (sourceRoot / relative) request
   IO.println s!"Checked compiled origins under {System.Uri.pathToUri sourceRoot}"
 
+private def snapshotHtmlChecks : IO Unit := do
+  let extent : Lsp.Range := ⟨⟨1, 0⟩, ⟨1, 3⟩⟩
+  let snapshot : SourceSnapshot := {
+    uri := "file:///workspace/sample.cpp", range := ⟨⟨8, 2⟩, ⟨9, 3⟩⟩, text := "😀\nfoo", languageId := "cpp"
+    tokens := .ok #[{ range := extent, tokenType := "function", modifiers := #[] }]
+    diagnostics := #[{ range := extent, message := "sample warning", severity? := some .error }]
+    queries := #[{ range := extent, hover := .ok (some ⟨"plaintext", "type <info>"⟩), definitions := .ok #[] }] }
+  IO.ofExcept snapshot.validate
+  let (html, state) := ((snapshotHtml (g := Genre.Manual) snapshot #[("id", "sample")]).run {
+    linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+  let rendered := html.render
+  for expected in #["id=\"sample\"", "class=\"lsp-panel\"", "lsp-function lsp-error",
+      "data-verso-hover=\"0\"", "sample warning (line 10)"] do
+    check ((rendered.splitOn expected).length > 1) s!"snapshot panel lost {expected}: {rendered}"
+  check (state.dedup.get? 0 |>.any fun hover => (hover.render.splitOn "type &lt;info&gt;").length > 1)
+    "snapshot hover did not use Verso's escaped hover table"
+
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."
   validationChecks
+  snapshotHtmlChecks
   let executable := (← IO.appPath).parent.getD "." / "rosetta-workflow"
   let emptyPath := output / "empty-path"
   IO.FS.createDir emptyPath
@@ -271,27 +301,24 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let replay ← RosettaWorkflow.loadBundle escaped
   check (toJson replay == toJson bundle) "bundle round trip changed evidence"
   let some first := requests[0]? | throw <| IO.userError "missing test request"
-  check (!(replay.find { first with text := first.text ++ "changed" }).isOk) "accepted changed source"
-  check (!(replay.find { first with origins := first.origins.map fun o => { o with line := o.line + 1 } }).isOk)
-    "accepted changed authored origins"
+  for changed in #[{ first with text := first.text.replace "sample" "changed" },
+      { first with context := "other" }, { first with kind := .reference }] do
+    check (rejects "analysis request changed" (replay.find changed)) "accepted changed request content"
+  check (rejects "invalid authored line map" (replay.find { first with origins := #[] }))
+    "accepted an invalid live line map"
   check (!(enrich resolveSource { replay with formatRevision := 1 } original).isOk) "accepted old bundle revision"
   let enriched ← IO.ofExcept <| enrich resolveSource replay original
   let mixed := { original with subParts := #[original.subParts[0]!, enriched.subParts[1]!] }
-  let alternate : SourceResolver := fun _ => .ok "file:///moved/RosettaWorkflow.lean"
+  let alternateUri := "file:///moved/RosettaWorkflow.lean"
+  let alternate : SourceResolver := fun _ => .ok alternateUri
   let moved ← IO.ofExcept <| collect alternate original
-  let movedSnapshots ← replay.requests.mapM fun snapshot => do
-    let some request := moved.find? (·.key == snapshot.request.key)
-      | throw <| IO.userError "missing relocated request"
-    pure { snapshot with request }
-  let movedBundle := { replay with requests := movedSnapshots }
-  discard <| IO.ofExcept (enrich alternate movedBundle original)
-  for part in #[enriched, mixed] do
+  check (moved != requests && moved.all (fun request => request.origins.all (·.uri == alternateUri)))
+    "alternate resolver did not move the compiled requests"
+  for part in #[original, enriched, mixed] do
     check ((← IO.ofExcept <| collect resolveSource part) == requests) "enrichment changed authored requests"
-    discard <| IO.ofExcept (enrich resolveSource replay part)
-    check (rejects "analysis request changed" (collect alternate part))
-      "collection accepted a stale authored URI"
-    check (rejects "analysis request changed" (enrich alternate movedBundle part))
-      "enrichment accepted a stale authored URI"
+    check ((← IO.ofExcept <| collect alternate part) == moved) "collection did not resolve live origins"
+    let relocated ← IO.ofExcept <| enrich alternate replay part
+    check ((← IO.ofExcept <| collect alternate relocated) == moved) "same bundle did not replay after relocation"
   runWorkflow "replay" escaped (output / "escaped")
   let resolveUnicode ← IO.ofExcept (← (resolveModuleSources #[sourceRoot / "tests"] unicodeDocument.toPart).run)
   let unicodeRequests ← IO.ofExcept <| collect resolveUnicode unicodeDocument.toPart
@@ -303,7 +330,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       key := "unicode", languageId := "mock", diagnosticCoverage := "fixture"
       completion := .null, generatedDiagnostics := #[] }]
     requests := #[{
-      request := unicode, languageId := "mock", diagnostics := #[], queries := #[]
+      request := unicode, languageId := "mock", queries := #[]
+      diagnostics := #[{ range := ⟨⟨0, 2⟩, ⟨0, 8⟩⟩, message := "sample warning" }]
       tokens := .ok #[
         { range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, tokenType := "namespace", modifiers := #[] },
         { range := ⟨⟨0, 2⟩, ⟨0, 8⟩⟩, tokenType := "macro", modifiers := #[] },
@@ -313,6 +341,36 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let code ← manualMain unicodePart (options := []) (config := {
     destination := output / "unicode", emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
   check (code == 0) "Unicode HTML generation failed"
+  let shiftedUri := "file:///moved/VersoRosettaTests.lean"
+  let resolveShifted : SourceResolver := fun _ => .ok shiftedUri
+  let shiftedReplay ← IO.ofExcept (Bundle.parseJson (← IO.ofExcept unicodeBundle.toJsonString))
+  let #[shifted] ← IO.ofExcept (collect resolveShifted shiftedUnicodeDocument.toPart)
+    | throw (IO.userError "missing prose-shifted request")
+  check (unicode.sameContent shifted && unicode.origins[0]!.line != shifted.origins[0]!.line)
+    "prose edit did not shift the origin of the same request"
+  let shiftedManual := shiftedUnicodeDocument.toPart
+  let conflicting := { shiftedManual with subParts := #[unicodeDocument.toPart] }
+  check (rejects "conflicting request identity" (enrich resolveShifted shiftedReplay conflicting))
+    "enrichment accepted two separately authored blocks with the same logical key"
+  let repeated := { shiftedManual with subParts := #[shiftedManual] }
+  let repeated ← IO.ofExcept (enrich resolveShifted shiftedReplay repeated)
+  check ((← IO.ofExcept (collect resolveShifted repeated)) == #[shifted, shifted])
+    "enrichment rejected repeated inclusion after relocating and shifting the authored block"
+  let rebound ← IO.ofExcept (shiftedReplay.find shifted)
+  let #[location] ← IO.ofExcept (rebound.request.authoredLocations rebound.diagnostics[0]!.range)
+    | throw (IO.userError "missing rebound diagnostic location")
+  let origin := shifted.origins[0]!
+  check (location.uri == shiftedUri && location.range ==
+    ⟨⟨origin.line, origin.character + 2⟩, ⟨origin.line, origin.character + 8⟩⟩)
+    "diagnostic did not rebind to the new URI and prose-shifted UTF-16 range"
+  let shiftedPart ← IO.ofExcept (enrich resolveShifted shiftedReplay shiftedUnicodeDocument.toPart)
+  let shiftedOutput := output / "shifted"
+  let code ← manualMain shiftedPart (options := []) (config := {
+    destination := shiftedOutput, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (code == 0) "prose-shifted HTML generation failed"
+  let html ← IO.FS.readFile (shiftedOutput / "html-single/index.html")
+  check ((html.splitOn s!"sample warning (source line {origin.line + 1})").length > 1)
+    "rendered diagnostic kept the previous authored line number"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

@@ -129,6 +129,22 @@ private def bundleChecks : IO Unit := do
   let json ← IO.ofExcept bundle.toJsonString
   let replay ← IO.ofExcept <| Bundle.parseJson json
   check (toJson replay == toJson bundle) "bundle replay lost caller provenance"
+  let live := { request with origins := #[⟨"file:///relocated", 40, 4⟩, ⟨"file:///relocated", 41, 0⟩] }
+  check (request.sameContent live) "authored origins changed request content"
+  let rebound ← IO.ofExcept (replay.find live)
+  check (rebound.request == live) "bundle lookup did not rebind the request"
+  let mapped ← IO.ofExcept (rebound.request.authoredLocations (range 0 1 0 3))
+  check (mapped[0]?.any fun location =>
+    location.uri == "file:///relocated" && location.range == range 40 5 40 7)
+    "replayed evidence did not use both the new URI and the shifted origin"
+  for changed in #[{ live with text := "different\n" },
+      { live with context := "other" }, { live with kind := .reference }] do
+    check (!request.sameContent changed && (match replay.find changed with
+      | .error "analysis request changed: body" => true | _ => false))
+      "bundle replay accepted changed request content"
+  check (match replay.find { live with origins := #[] } with
+    | .error "invalid authored line map: body" => true | _ => false)
+    "bundle replay accepted a malformed live line map"
   let obsolete := { bundle with formatRevision := 1 }
   let obsoleteJson := (toJson obsolete).compress
   check (!obsolete.toJsonString.isOk && !(Bundle.parseJson obsoleteJson).isOk)
@@ -151,6 +167,46 @@ private def bundleChecks : IO Unit := do
     { range := range 1 0 1 2, tokenType := "test", modifiers := #[] }] }
   check (!({ bundle with requests := #[invalid] }.validate).isOk)
     "saved tokens accepted an oversized column"
+
+private def sourceSnapshotChecks : IO Unit := do
+  let diagnostic : Lsp.Diagnostic := { range := range 1 0 1 1, message := "sample" }
+  let query : QuerySnapshot := {
+    range := range 0 2 0 5, hover := .ok (some ⟨"plaintext", "type info"⟩), definitions := .ok #[] }
+  let snapshot : SourceSnapshot := {
+    uri := "file:///source.cpp", range := range 4 2 5 1, text := "😀foo\nx", languageId := "cpp"
+    tokens := .ok #[{ range := query.range, tokenType := "function", modifiers := #[] }]
+    diagnostics := #[diagnostic], queries := #[query] }
+  IO.ofExcept snapshot.validate
+  let json ← IO.ofExcept snapshot.toJsonString
+  let saved ← IO.ofExcept (SourceSnapshot.parseJson json)
+  check (toJson snapshot == toJson saved) "source snapshot JSON changed the evidence"
+  for invalid in #[{ snapshot with uri := "" }, { snapshot with range := range 5 0 4 1 },
+      { snapshot with tokens := .ok #[{ range := range 0 1 0 5, tokenType := "function", modifiers := #[] }] },
+      { snapshot with queries := #[{ query with range := range 0 0 0 6 }] },
+      { snapshot with queries := #[{ query with localTargets := #["other"] }] },
+      { snapshot with diagnostics := #[{ diagnostic with range := range 1 0 1 2 }] }] do
+    check (!invalid.validate.isOk && !invalid.toJsonString.isOk &&
+      !(SourceSnapshot.parseJson (toJson invalid).compress).isOk)
+      "source snapshot validation accepted malformed saved coordinates"
+  let multiline := { snapshot with
+    text := "α\n😀", range := range 7 4 8 2
+    tokens := .ok #[], diagnostics := #[], queries := #[] }
+  let empty := { multiline with text := "", range := range 7 4 7 4 }
+  for valid in #[multiline, empty,
+      { multiline with text := "α\r\n😀" },
+      { multiline with text := "😀", range := range 7 4 7 6 }] do
+    IO.ofExcept valid.validate
+    let restored ← IO.ofExcept (valid.toJsonString >>= SourceSnapshot.parseJson)
+    check (toJson restored == toJson valid) "exact UTF-16 snapshot range did not survive replay"
+  for wrongRange in #[range 7 4 7 4, range 7 4 8 1, range 7 4 9 2] do
+    let invalid := { multiline with range := wrongRange }
+    let rejectsExtent {α : Type} : Except String α → Bool
+      | .error error => error == "source snapshot range does not match the captured text"
+      | .ok _ => false
+    check (rejectsExtent invalid.validate && rejectsExtent invalid.toJsonString &&
+      rejectsExtent (SourceSnapshot.parseJson (toJson invalid).compress))
+      s!"snapshot accepted an extent inconsistent with its text: {toJson wrongRange}"
+  check (!(SourceSnapshot.parseJson "{").isOk) "source snapshot accepted malformed JSON"
 
 private def awaitNotification (client : Client) (method : String) : IO Unit := do
   let deadline := (← IO.monoMsNow) + 2000
@@ -1138,6 +1194,74 @@ private def featureInterruptionChecks (client : Client) (label method : String)
   check ((← IO.monoMsNow) - started < 2500) s!"{label} used the default deadline for {method}"
   awaitNotification client signal
 
+private def snapshotRangeChecks (server : String) : EIO ClientError Unit :=
+  Client.withSession {
+      command := "python3", args := #[server], root := "."
+      initializationOptions := Json.mkObj [("mode", toJson "analysis")] } fun client => do
+    let uri := "file:///snapshot.cpp"
+    let text := "outside\n😀abcdef word\nnext tail\nlast"
+    let selection := range 1 4 2 7
+    let owner ← client.openDocument uri "cpp" "old"
+    check (owner.languageId == "cpp") "openDocument lost the language ID"
+    let doc ← owner.change text
+    check (doc.languageId == "cpp") "change lost the language ID"
+    check (← failsWith (snapshotDocument owner.toDocument) (fun error => error matches .staleDocument ..))
+      "snapshotDocument accepted a stale handle"
+    check ((← client.document? uri).any (·.languageId == "cpp")) "document? lost the language ID"
+    let pushed : Array Lsp.Diagnostic := #[
+      { range := range 0 0 0 7, message := "outside" },
+      { range := range 1 2 2 99, message := "overlap" }]
+    discard <| client.request "test/publish-diagnostics" <| Json.mkObj [
+      ("uri", toJson uri), ("version", toJson doc.version), ("diagnostics", toJson pushed)]
+    client.withDocument uri "cpp" text fun borrowed => do
+      check (borrowed.languageId == "cpp") "withDocument lost the borrowed language ID"
+      let snapshot ← snapshotRange borrowed selection { maxQueriesPerCodeBlock := 1 }
+      check (snapshot.uri == uri && snapshot.range == selection && snapshot.languageId == "cpp" &&
+        snapshot.text == "cdef word\nnext ta") "snapshot did not slice the UTF-16 range exactly"
+      check (match snapshot.tokens with
+        | .ok spans => spans.map (·.range) == #[range 0 0 0 4, range 0 5 0 9, range 1 0 1 4, range 1 5 1 7]
+        | _ => false) "semantic tokens were not clipped and projected"
+      check (snapshot.diagnostics.size == 1 && snapshot.diagnostics[0]?.any (fun diagnostic =>
+        diagnostic.message == "overlap" && diagnostic.range == range 0 0 1 7))
+        "snapshot did not trim overlapping diagnostics to the slice"
+      check (snapshot.queries.size == 1 && snapshot.queries[0]?.any (fun query =>
+        query.range == range 0 0 0 4 && query.localTargets.isEmpty &&
+        (match query.hover with | .ok (some hover) => hover.text == "mock hover abcdef" | _ => false) &&
+        (match query.definitions with
+          | .ok targets => targets[0]?.any fun target => target.selectionRange == range 1 2 1 8
+          | _ => false)))
+        "bounded queries lost their relative ranges or workspace definition targets"
+      let filtered ← snapshotRange borrowed selection { queryTokenTypes := #["type"] }
+      check (filtered.queries.isEmpty && toJson filtered.tokens == toJson snapshot.tokens)
+        "queryTokenTypes affected coloring or failed to filter the queries"
+      let evidence : DiagnosticEvidence := {
+        coverage := "test", completion := .null
+        diagnostics := #[{ range := range 2 5 2 9, message := "supplied" }]
+        tokens? := some (.ok #[{ range := range 2 5 2 9, tokenType := "property", modifiers := #[] }]) }
+      let supplied ← snapshotRange borrowed selection {} (some evidence)
+      check (supplied.diagnostics[0]?.any (fun diagnostic =>
+        diagnostic.message == "supplied" && diagnostic.range == range 1 5 1 7))
+        "supplied diagnostics did not replace pushed diagnostics"
+      check (match supplied.tokens with
+        | .ok spans => spans.size == 1 && spans[0]?.any (fun span =>
+            span.tokenType == "property" && span.range == range 1 5 1 7)
+        | _ => false) "supplied tokens did not replace the RPC tokens"
+      check (supplied.queries[0]?.any (fun query => match query.hover with
+        | .ok (some hover) => hover.text == "mock hover tail" | _ => false))
+        "queries did not use the supplied spans in workspace coordinates"
+      let whole ← snapshotDocument borrowed { maxQueriesPerCodeBlock := 0 }
+      check (whole.text == text && whole.range == (SourceIndex.ofString text).fullRange &&
+        whole.diagnostics.size == 2 && whole.queries.isEmpty)
+        "snapshotDocument did not capture the full admitted text"
+      for invalid in #[range 1 1 1 4, range 1 0 4 0, range 2 0 1 0] do
+        check (← failsWith (snapshotRange borrowed invalid)
+          (fun error => error matches .invalidInput _)) "snapshot accepted an invalid document range"
+      featureInterruptionChecks client "snapshotRange" "textDocument/hover" fun timeoutMs cancel? =>
+        snapshotRange borrowed selection { requestTimeoutMs? := some timeoutMs, cancel? }
+    doc.close
+    client.withDocument uri "c" "word" fun opened =>
+      check (opened.languageId == "c") "withDocument lost the new overlay's language ID"
+
 private def hoverDecodingChecks (document : Document) (position : Lsp.Position) :
     EIO ClientError Unit := do
   let hoverResult (result : Json) := do
@@ -1212,6 +1336,62 @@ private def workspaceFeatureChecks (config : ClientConfig) (uri text : String) :
 
 /-- The indexed declaration starts at a return type whose definition is in another file.
 The preceding Unicode comment and the CRLF terminator exercise exact source slicing. -/
+private def snapshotSymbolChecks (config : ClientConfig) (expected : Lsp.Location) :
+    EIO ClientError Unit := Client.withSession config fun client => do
+  let container := some "Container"
+  let (symbol, snapshot) ← snapshotSymbol client "cpp" "measure" container
+  check (symbol == expected && snapshot.uri == symbol.uri && snapshot.range == symbol.range &&
+    snapshot.text == "MyType measure();" && snapshot.languageId == "cpp")
+    "symbol snapshot did not capture the indexed workspace slice"
+  check (!snapshot.queries.isEmpty && snapshot.queries.all (·.localTargets.isEmpty))
+    "symbol snapshot did not collect standalone queries"
+  let warning : Lsp.Diagnostic := { range := range 0 16 0 23, message := "ready" }
+  let (_, observed) ← snapshotSymbol client "cpp" "measure" container
+      (collectDiagnostics? := some fun doc _ => do
+        check (doc.languageId == "cpp" && doc.uri == expected.uri) "collector received a different document"
+        pure { coverage := "test", completion := .null, diagnostics := #[warning] })
+  check (observed.diagnostics[0]?.any (fun diagnostic =>
+    diagnostic.message == "ready" && diagnostic.range == range 0 7 0 14))
+    "symbol snapshot did not project the readiness evidence"
+  for name in #["missing", "measure"] do
+    check (← failsWith (snapshotSymbol client "cpp" name) (fun error => error matches .invalidInput _))
+      "symbol snapshot accepted missing or ambiguous symbols"
+  featureInterruptionChecks client "snapshotSymbol" "workspace/symbol" fun timeoutMs cancel? =>
+    snapshotSymbol client "cpp" "measure" container { requestTimeoutMs? := some timeoutMs, cancel? }
+  let cancel ← Std.CancellationToken.new
+  check (← failsWith
+    (snapshotSymbol client "cpp" "measure" container { cancel? := some cancel }
+      (some fun _ cancel? => do
+        let some token := cancel? | throw (.invalidInput "missing collector cancellation")
+        token.cancel
+        pure { coverage := "test", completion := .null, diagnostics := #[] }))
+    (fun error => error matches .cancelled _)) "symbol snapshot did not honor collector cancellation"
+  check ((← client.document? symbol.uri).isNone) "symbol snapshots left their scoped overlay open"
+  -- A live modified overlay must be borrowed instead of re-reading stale disk text.
+  let modified := "/* 😀 */ Edited measure();\r\n"
+  let live ← client.openDocument expected.uri "cpp" modified
+  try
+    let (liveSymbol, liveSnapshot) ← snapshotSymbol client "cpp" "measure" container
+    check (liveSymbol == expected && liveSnapshot.text == "Edited measure();" &&
+      liveSnapshot.range == expected.range)
+      "symbol snapshot did not borrow the live modified overlay"
+    let emptyRange := range 0 9 0 9
+    let emptySnap ← snapshotRange live.toDocument emptyRange {}
+      (some { coverage := "test", completion := .null, diagnostics := #[] })
+    check (emptySnap.text.isEmpty && emptySnap.range == emptyRange && emptySnap.diagnostics.isEmpty)
+      "empty slice snapshot did not preserve an empty range"
+    let eofPos := (SourceIndex.ofString modified).endPosition
+    let eofRange : Lsp.Range := ⟨eofPos, eofPos⟩
+    let point : Lsp.Diagnostic := { range := eofRange, message := "eof" }
+    let eofSnap ← snapshotRange live.toDocument eofRange {}
+      (some { coverage := "test", completion := .null, diagnostics := #[point] })
+    check (eofSnap.text.isEmpty && eofSnap.range == eofRange &&
+      eofSnap.diagnostics.size == 1 && eofSnap.diagnostics[0]!.range == range 0 0 0 0)
+      "EOF empty slice snapshot did not project a point diagnostic"
+  finally
+    live.close
+  check ((← client.document? symbol.uri).isNone) "closed live overlay remained admitted"
+
 def workspaceChecks (server : String) : EIO ClientError Unit :=
   IO.FS.withTempFile fun indexHandle indexFile => IO.FS.withTempFile fun targetHandle targetFile => do
     let symbolText := "/* 😀 */ MyType measure();\r\n"
@@ -1228,6 +1408,36 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
         initializationOptions := Json.mkObj <| [
           ("mode", toJson "workspace"), ("sourceUri", toJson uri), ("targetUri", toJson targetUri)] ++ options }
     workspaceFeatureChecks (workspaceConfig sourceUri []) sourceUri symbolText
+    snapshotSymbolChecks (workspaceConfig sourceUri []) indexedLocation
+    let rangeOnly := workspaceConfig sourceUri [
+      ("tokenMode", "range"), ("expectedTokenRange", toJson indexedLocation.range)]
+    Client.withSession rangeOnly fun client => do
+      let (_, indexed) ← snapshotSymbol client "cpp" "measure" container
+      let direct ← client.withDocument sourceUri "cpp" symbolText fun doc =>
+        snapshotRange doc indexedLocation.range
+      for snapshot in #[indexed, direct] do
+        assertCheck (match snapshot.tokens with
+          | .ok spans => spans.map (·.range) == #[range 0 0 0 6, range 0 7 0 14]
+          | _ => false) "range-only server did not color the requested slice"
+        assertCheck (snapshot.queries.size == 2 && snapshot.queries[0]?.any (fun query =>
+          query.range == range 0 0 0 6 &&
+          (match query.hover with | .ok (some hover) => hover.text.startsWith "MyType" | _ => false) &&
+          (match query.definitions with
+            | .ok targets => targets[0]?.any (·.uri == targetUri)
+            | _ => false))) "range-only tokens did not drive successful hover and definition queries"
+    IO.FS.withTempFile fun shortHandle shortFile => do
+      let shortText := "/* 😀 */ MyType"
+      shortHandle.putStr shortText
+      shortHandle.flush
+      let shortUri := (System.Uri.pathToUri shortFile : String)
+      let oversized := { indexedLocation with uri := shortUri }
+      Client.withSession (workspaceConfig shortUri [("tokenMode", "none")]) fun client => do
+        let (symbol, snapshot) ← snapshotSymbol client "cpp" "measure" container
+        assertCheck (symbol == oversized && snapshot.range == range 0 9 0 15 &&
+          snapshot.text == "MyType") "symbol snapshot did not preserve the original match and clamp its slice"
+        client.withDocument shortUri "cpp" shortText fun doc => do
+          assertCheck (← failsWith (snapshotRange doc oversized.range)
+            (fun error => error matches .invalidInput _)) "caller-supplied snapshot range was clamped"
     Client.withSession { workspaceConfig sourceUri [] with
         retainedNotificationMethods := #["test/status", "test/null-status", "missing/readiness"] } fun client => do
       assertCheck ((← client.latestNotification "test/status").any (fun params =>
@@ -1437,6 +1647,8 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
           ("definitionProvider", definitionProvider), ("tokenMode", "none")]) fun client => do
         assertCheck ((← client.lookupSymbol "measure" container) == virtualLocation)
           s!"lookup could not return an unopened virtual symbol with definition provider {definitionProvider}"
+        assertCheck (← failsWith (snapshotSymbol client "test-language" "measure" container)
+          (fun error => error matches .unsupported _)) "symbol snapshot accepted a non-file URI"
         let readSource := client.symbolSource "test-language" "measure" container
         assertCheck (← failsWith readSource (fun error => error matches .unsupported _))
           "the source helper hid the unsupported URI"
@@ -1943,6 +2155,10 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
           { range := range 2 0 2 5, message := "generated warning" },
           { range := range 0 10 2 8, message := "mixed warning" },
           { range := range 2 8 2 12, message := "reference warning" }] } }
+    let shifted := { code with origins := code.origins.map fun origin => { origin with line := origin.line + 1 } }
+    check (← failsWith (analyze #[profile] #[code, shifted])
+      (fun error => error matches .invalidInput "conflicting request identity: body"))
+      "live analysis deduplicated conflicting authored locations"
     let bundle ← analyze #[profile] #[code, reference, code]
     check (bundle.requests.size == 2 && bundle.contexts.size == 1) "analysis did not deduplicate requests"
     let body ← IO.ofExcept <| bundle.find code
@@ -2121,8 +2337,9 @@ def main (args : List String) : IO Unit := do
   | ["mock", server] =>
     pureChecks
     bundleChecks
+    sourceSnapshotChecks
     (profileChecks *> directProfileChecks server *> clangdProfileChecks server *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
       analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
-      workspaceChecks server).toIO (IO.userError ∘ toString)
+      snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

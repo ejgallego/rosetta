@@ -130,7 +130,7 @@ private def readSource (uri : String) : EIO ClientError String := do
   IO.FS.readFile file
 
 /-- Use a live overlay when available; only unopened files are read from disk. -/
-private def withSourceDocument (client : Client) (uri languageId : String)
+def Client.withSourceDocument (client : Client) (uri languageId : String)
     (action : Document → EIO ClientError α) : EIO ClientError α := do
   if let some document ← client.document? uri then
     return ← document.withBorrowed languageId action
@@ -188,7 +188,6 @@ apply to the semantic token request. Return plain text when tokens are unsupport
 def Document.sourceExcerpt (document : Document) (range : Lsp.Range)
     (timeoutMs : Nat := document.client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
     EIO ClientError SourceExcerpt := do
-  let languageId ← document.languageId
   let text ← document.text
   let index := SourceIndex.ofString text
   let some (clampedRange, start, stop) := index.clampedByteRange? range
@@ -214,7 +213,7 @@ def Document.sourceExcerpt (document : Document) (range : Lsp.Range)
       tokenType := span.tokenType, modifiers := span.modifiers }
     offset := right
   if offset < stop then pieces := pieces.push { text := String.Pos.Raw.extract text ⟨offset⟩ ⟨stop⟩ }
-  return { location := { uri := document.uri, range }, languageId, pieces }
+  return { location := { uri := document.uri, range }, languageId := document.languageId, pieces }
 
 /-- Read a source range from a live overlay or an unopened local file, retaining
 the supplied location. The deadline and cancellation token apply to the semantic
@@ -223,7 +222,7 @@ def Client.sourceExcerpt (client : Client) (languageId : String) (location : Lsp
     (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) :
     EIO ClientError SourceExcerpt := do
   checkCancelled "textDocument/semanticTokens" cancel?
-  withSourceDocument client location.uri languageId fun document => do
+  client.withSourceDocument location.uri languageId fun document => do
     let excerpt ← document.sourceExcerpt location.range timeoutMs cancel?
     return { excerpt with location }
 

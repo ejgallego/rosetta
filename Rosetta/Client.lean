@@ -93,6 +93,8 @@ structure Document where
   private mk ::
   client : Client
   uri : String
+  /-- The language ID supplied when this document was opened. -/
+  languageId : String
   version : Int
 
 /-- A caller-owned overlay. Editing returns the handle for the new version. -/
@@ -541,7 +543,7 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
     if let some (uri, doc) := s.findOverlay? uri fileIdentity.toOption.join then
       unless temporary do throw <| ClientError.invalidInput "document is already open"
       doc.requireCallerOwner
-      return .borrowed { client, uri, version := doc.version }
+      return .borrowed { client, uri, languageId := doc.languageId, version := doc.version }
     let filePath? ← EIO.ofExcept fileIdentity
     let version := s.nextVersion
     let payload := notification "textDocument/didOpen" <| some <| Json.mkObj [
@@ -552,7 +554,7 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
     set { s with
       nextVersion := version + 1
       documents := s.documents.insert uri { languageId, version, text, filePath?, owner } }
-    return .opened { client, uri, version }
+    return .opened { client, uri, languageId, version }
 
 /-- Open a document using the supplied wire URI. Reject an already open local alias. -/
 def Client.openDocument (client : Client) (uri languageId text : String) : EIO ClientError OwnedDocument := do
@@ -593,9 +595,9 @@ def OwnedDocument.change (document : OwnedDocument) (text : String) : EIO Client
     return version
   return { document with version }
 
-private def Document.closeCore (document : Document) (owner : OverlayOwner) : EIO ClientError Unit := do
-  let client := document.client
-  let payload := notification "textDocument/didClose" (some (didCloseParams document.uri))
+private def Client.closeDocument (client : Client) (uri : String) (version : Int)
+    (owner : OverlayOwner) : EIO ClientError Unit := do
+  let payload := notification "textDocument/didClose" (some (didCloseParams uri))
   let releaseScope := owner == .scoped
   let retryDeadline := (← IO.monoMsNow) + client.config.timeoutMs
   let mut retry := false
@@ -603,17 +605,17 @@ private def Document.closeCore (document : Document) (owner : OverlayOwner) : EI
     let closed ← client.state.atomically do
       let s ← get
       admit s
-      let doc ← checkedDocument s document.uri document.version
+      let doc ← checkedDocument s uri version
       unless doc.owner == owner do
         throw <| ClientError.invalidInput (if owner == .awaitingClose then "document is not awaiting close"
           else "document ownership does not match the close operation")
       let now ← IO.monoMsNow
       if retry && now ≥ retryDeadline then
-        set { s with documents := s.documents.insert document.uri { doc with owner := .awaitingClose } }
+        set { s with documents := s.documents.insert uri { doc with owner := .awaitingClose } }
         throw ClientError.queueFull
       try
         let s ← enqueue client.config s { payload, deadline := now + client.config.timeoutMs }
-        set { s with documents := s.documents.erase document.uri }
+        set { s with documents := s.documents.erase uri }
         return true
       catch
       | .queueFull => if releaseScope then return false else throw ClientError.queueFull
@@ -625,15 +627,11 @@ private def Document.closeCore (document : Document) (owner : OverlayOwner) : EI
 
 /-- Close a caller-owned overlay, checking that its version is still current. -/
 def OwnedDocument.close (document : OwnedDocument) : EIO ClientError Unit :=
-  document.toDocument.closeCore .caller
+  document.client.closeDocument document.uri document.version .caller
 
 /-- The exact text belonging to this admitted document version. -/
 def Document.text (document : Document) : EIO ClientError String := do
   return (← document.snapshot).text
-
-/-- The language of this admitted document version. -/
-def Document.languageId (document : Document) : EIO ClientError String := do
-  return (← document.snapshot).languageId
 
 /-- Find the currently admitted version for a URI or local file alias.
 The query handle uses the URI supplied when the document was opened. A path
@@ -643,16 +641,16 @@ def Client.document? (client : Client) (uri : String) : EIO ClientError (Option 
     client.state.atomically do
       let s ← get
       admit s
-      return (s.findOverlay? uri filePath?).map fun (uri, doc) => { client, uri, version := doc.version }
+      return (s.findOverlay? uri filePath?).map fun (uri, doc) =>
+        { client, uri, languageId := doc.languageId, version := doc.version }
   if let some document ← lookup none then return some document
   let .ok (some filePath) ← (fileIdentity? uri).toBaseIO | return none
   lookup (some filePath)
 
 /-- Retry closing a temporary overlay whose release could not admit its close.
 Pass the original wire URI and version from `ClientError.documentCleanup`. -/
-def Client.retryDocumentClose (client : Client) (uri : String) (version : Int) : EIO ClientError Unit := do
-  let document : Document := { client, uri, version }
-  document.closeCore .awaitingClose
+def Client.retryDocumentClose (client : Client) (uri : String) (version : Int) : EIO ClientError Unit :=
+  client.closeDocument uri version .awaitingClose
 
 private def Document.withRelease (document : Document) (release : EIO ClientError Unit)
     (action : Document → EIO ClientError α) : EIO ClientError α := do
@@ -684,7 +682,7 @@ Both action and release failures are retained. -/
 def Client.withDocument (client : Client) (uri languageId text : String)
     (action : Document → EIO ClientError α) : EIO ClientError α := do
   match ← client.admitDocument uri languageId text (temporary := true) with
-  | .opened document => document.withRelease (document.closeCore .scoped) action
+  | .opened document => document.withRelease (client.closeDocument document.uri document.version .scoped) action
   | .borrowed document => document.withBorrowed languageId action (some text)
 
 def Document.diagnostics (document : Document) : EIO ClientError (Option DiagnosticSnapshot) := do

@@ -138,7 +138,7 @@ private def supports (capabilities : Json) (key : String) : Bool :=
   | .error _ | .ok .null | .ok (.bool false) => false
   | _ => true
 
-private def query (document : Document) (caps : Json) (projection : Projection)
+private def query (document : Document) (caps : Json) (projection? : Option Projection)
     (position : Lsp.Position) (range : Lsp.Range) (options : AnalysisOptions) :
     EIO ClientError QuerySnapshot := do
   options.checkCancelled
@@ -152,7 +152,7 @@ private def query (document : Document) (caps : Json) (projection : Projection)
       attempt (document.definitions position timeoutMs options.cancel?)
     else pure .unsupported
   let mut localTargets := #[]
-  if let .ok targets := definitions then
+  if let (some projection, .ok targets) := (projection?, definitions) then
     for target in targets do
       if target.uri != uri then
         let targetDocument? ← document.client.document? target.uri
@@ -184,13 +184,71 @@ private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projec
   return { result with diagnostics, generatedDiagnostics }
 
 private def ProjectedEvidence.addSpan (result : ProjectedEvidence) (projection : Projection)
-    (token : SemanticSpan) : Except String ProjectedEvidence := do
-  let mapped ← projection.mapRange token.range
+    (token : SemanticSpan) (clip? : Option Lsp.Range) : Except String ProjectedEvidence := do
+  let range := match clip? with
+    | none => token.range
+    | some clip => {
+        start := if compare token.range.start clip.start == .lt then clip.start else token.range.start
+        «end» := if compare token.range.end clip.end == .gt then clip.end else token.range.end }
+  if compare range.start range.end != .lt then return result
+  let mapped ← projection.mapRange range
   if mapped.containsGenerated then return result
   let mut spans := result.spans
   for location in mapped.locations do
-    spans := prependFor spans location.uri ({ token with range := location.range }, token.range.start)
+    spans := prependFor spans location.uri ({ token with range := location.range }, range.start)
   return { result with spans }
+
+private def collectTokens (document : Document) (index : SourceIndex) (options : AnalysisOptions)
+    (evidence? : Option DiagnosticEvidence) (range? : Option Lsp.Range := none) :
+    EIO ClientError (Outcome (Array SemanticSpan)) := do
+  options.checkCancelled
+  match evidence?.bind (·.tokens?) with
+  | some outcome =>
+    if let .ok spans := outcome then
+      EIO.ofExcept <| (index.validateSemanticSpans spans).mapError ClientError.protocol
+    return outcome
+  | none =>
+    let timeoutMs := options.requestTimeoutMs?.getD document.client.config.timeoutMs
+    attempt <| document.semanticTokens (range? := range?) (timeoutMs := timeoutMs) (cancel? := options.cancel?)
+      (sourceIndex? := some index)
+
+private def projectEvidence (projection : Projection) (tokens : Outcome (Array SemanticSpan))
+    (diagnostics : Array Lsp.Diagnostic) (options : AnalysisOptions) (clip? : Option Lsp.Range := none) :
+    EIO ClientError ProjectedEvidence := do
+  let mut projected : ProjectedEvidence := {}
+  for diagnostic in diagnostics do
+    options.checkCancelled
+    projected ← EIO.ofExcept <| (projected.addDiagnostic projection diagnostic).mapError ClientError.protocol
+  if let .ok spans := tokens then
+    for span in spans do
+      options.checkCancelled
+      projected ← EIO.ofExcept <| (projected.addSpan projection span clip?).mapError ClientError.protocol
+  return projected
+
+private def ProjectedEvidence.spansFor (projected : ProjectedEvidence) (key : String) :
+    List (SemanticSpan × Lsp.Position) :=
+  (projected.spans[key]?.getD []).reverse
+
+private def ProjectedEvidence.diagnosticsFor (projected : ProjectedEvidence) (key : String) :
+    Array Lsp.Diagnostic :=
+  (projected.diagnostics[key]?.getD []).reverse.toArray
+
+private def projectedTokens (tokens : Outcome (Array SemanticSpan)) (spans : List (SemanticSpan × Lsp.Position)) :
+    Outcome (Array SemanticSpan) :=
+  match tokens with
+  | .ok _ => .ok (spans.toArray.map (·.1))
+  | .unsupported => .unsupported
+  | .failed message => .failed message
+
+private def queryTokens (document : Document) (caps : Json) (projection? : Option Projection)
+    (spans : List (SemanticSpan × Lsp.Position)) (options : AnalysisOptions) :
+    EIO ClientError (Array QuerySnapshot) := do
+  let mut queries := #[]
+  for (token, position) in spans do
+    if queries.size ≥ options.maxQueriesPerCodeBlock then break
+    unless options.queryTokenTypes.contains token.tokenType do continue
+    queries := queries.push (← query document caps projection? position token.range options)
+  return queries
 
 private def analyzeContext (client : Client) (prepared : PreparedContext) (options : AnalysisOptions) :
     EIO ClientError (Array RequestSnapshot × ContextObservation) := do
@@ -201,54 +259,77 @@ private def analyzeContext (client : Client) (prepared : PreparedContext) (optio
   client.withDocument uri profile.languageId projection.text fun document => do
     options.checkCancelled
     let evidence ← profile.collectDiagnostics document options.cancel?
-    options.checkCancelled
     let caps ← client.capabilities
-    let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
-    let tokens ← match evidence.tokens? with
-      | some outcome => do
-        if let .ok spans := outcome then
-          EIO.ofExcept <| (projection.sourceIndex.validateSemanticSpans spans).mapError ClientError.protocol
-        pure outcome
-      | none =>
-        attempt <| document.semanticTokens (timeoutMs := timeoutMs) (cancel? := options.cancel?)
-          (sourceIndex? := some projection.sourceIndex)
-    options.checkCancelled
-    let mut projected : ProjectedEvidence := {}
-    for diagnostic in evidence.diagnostics do
-      options.checkCancelled
-      projected ← EIO.ofExcept <| (projected.addDiagnostic projection diagnostic).mapError ClientError.protocol
-    if let .ok tokens := tokens then
-      for token in tokens do
-        options.checkCancelled
-        projected ← EIO.ofExcept <| (projected.addSpan projection token).mapError ClientError.protocol
+    let tokens ← collectTokens document projection.sourceIndex options (some evidence)
+    let projected ← projectEvidence projection tokens evidence.diagnostics options
     let mut snapshots := #[]
     for placement in placements do
       options.checkCancelled
       let request := placement.request
-      let spans := (projected.spans[request.key]?.getD []).reverse
-      let localTokens := match tokens with
-        | .ok _ => Outcome.ok (spans.toArray.map (·.1))
-        | .unsupported => .unsupported
-        | .failed message => .failed message
-      let mut queries := #[]
-      if let some (position, range) := placement.reference? then
-        queries := queries.push (← query document caps projection position range options)
-      else
-        -- Bound eager hover/navigation work. No token support means plain code,
-        -- while explicit reference queries continue to work independently.
-        for (token, position) in spans do
-          if queries.size ≥ options.maxQueriesPerCodeBlock then break
-          unless options.queryTokenTypes.contains token.tokenType do
-            continue
-          queries := queries.push (← query document caps projection position token.range options)
+      let spans := projected.spansFor request.key
+      let queries ← if let some (position, range) := placement.reference? then
+          pure #[← query document caps (some projection) position range options]
+        else queryTokens document caps (some projection) spans options
       snapshots := snapshots.push {
-        request, languageId := profile.languageId, tokens := localTokens, queries
-        diagnostics := (projected.diagnostics[request.key]?.getD []).reverse.toArray }
+        request, languageId := document.languageId, tokens := projectedTokens tokens spans, queries
+        diagnostics := projected.diagnosticsFor request.key }
     options.checkCancelled
     return (snapshots, {
       key := profile.key, languageId := profile.languageId,
       diagnosticCoverage := evidence.coverage, completion := evidence.completion,
       provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray })
+
+private def snapshotSource (doc : Document) (range? : Option Lsp.Range)
+    (options : AnalysisOptions) (evidence? : Option DiagnosticEvidence) : EIO ClientError SourceSnapshot := do
+  options.checkCancelled
+  let docIndex := SourceIndex.ofString (← doc.text)
+  let range := range?.getD docIndex.fullRange
+  let (projection, sliceIndex) ← EIO.ofExcept <|
+    (Projection.slice docIndex doc.uri range).mapError ClientError.invalidInput
+  let diagnostics ← match evidence? with
+    | some evidence => pure evidence.diagnostics
+    | none => pure ((← doc.diagnostics).map (·.diagnostics) |>.getD #[])
+  let tokens ← collectTokens doc docIndex options evidence? (range? := some range)
+  let projected ← projectEvidence projection tokens diagnostics options (some range)
+  let spans := projected.spansFor doc.uri
+  let caps ← doc.client.capabilities
+  let queries ← queryTokens doc caps none spans options
+  let snapshot : SourceSnapshot := {
+    uri := doc.uri, range, text := sliceIndex.text, languageId := doc.languageId
+    tokens := projectedTokens tokens spans, diagnostics := projected.diagnosticsFor doc.uri, queries }
+  options.checkCancelled
+  EIO.ofExcept <| snapshot.validate.mapError ClientError.protocol
+  return snapshot
+
+/-- Capture a document slice with request-relative evidence and workspace-relative definition targets.
+Profile-supplied evidence must describe this admitted version. -/
+def snapshotRange (doc : Document) (range : Lsp.Range) (options : AnalysisOptions := {})
+    (evidence? : Option DiagnosticEvidence := none) : EIO ClientError SourceSnapshot :=
+  snapshotSource doc (some range) options evidence?
+
+/-- Capture the whole admitted document using the same evidence as a range snapshot. -/
+def snapshotDocument (doc : Document) (options : AnalysisOptions := {})
+    (evidence? : Option DiagnosticEvidence := none) : EIO ClientError SourceSnapshot :=
+  snapshotSource doc none options evidence?
+
+/-- Capture the unique indexed location of a local workspace symbol.
+Borrows an open live overlay when present; otherwise opens the file from disk
+for the duration of the capture. -/
+def snapshotSymbol (client : Client) (languageId name : String) (container? : Option String := none)
+    (options : AnalysisOptions := {})
+    (collectDiagnostics? : Option (Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence) := none) :
+    EIO ClientError (Lsp.Location × SourceSnapshot) := do
+  options.checkCancelled
+  let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
+  let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
+  options.checkCancelled
+  client.withSourceDocument symbol.uri languageId fun doc => do
+    options.checkCancelled
+    let index := SourceIndex.ofString (← doc.text)
+    let some (clampedRange, _, _) := index.clampedByteRange? symbol.range
+      | throw (.protocol "invalid workspace symbol range")
+    let evidence? ← collectDiagnostics?.mapM fun collect => collect doc options.cancel?
+    return (symbol, ← snapshotRange doc clampedRange options evidence?)
 
 private def uniqueRequests (requests : Array Request) (options : AnalysisOptions) :
     EIO ClientError (Array Request) := do

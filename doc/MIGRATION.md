@@ -257,9 +257,25 @@ take the source text directly. Pass `request.text` at existing call sites.
 Compiled Manuals store module names as arrays of raw string components and
 encode authored line starts in one string. A custom resolver returning a
 `file:` URI must supply an absolute local path and percent-encode whitespace
-and control characters. Bundle revision 2 is unchanged. Bundles and enriched
-parts still bind the analysis to exact authored URIs. Regenerate a bundle
-from the pending Manual when a resolver produces a different URI.
+and control characters.
+
+## Portable Bundle replay and workspace snapshots
+
+Bundle revision 2 is unchanged. `Bundle.find` compares the key, context, kind
+and text via `Request.sameContent`, then returns the snapshot with the live
+request. Pass the current source resolver to `VersoRosetta.collect` and
+`VersoRosetta.enrich`. Saved analysis can serve pending, enriched and mixed
+parts after a checkout move or a prose edit that shifts the line origins.
+Regenerate analysis when the analyzable content changes or when the captured
+workspace evidence needs refreshing.
+
+Read `document.languageId` as a field. It carries the language supplied at
+admission and is preserved on change and in scoped views.
+
+Use `snapshotRange`, `snapshotDocument` or `snapshotSymbol` for standalone
+workspace evidence. They produce `SourceSnapshot` values with validation and
+JSON helpers. Render them offline with `VersoRosetta.snapshotHtml` using the
+same styles and hover data as request snapshots.
 
 ## Hover, workspace symbols, and bundle JSON
 

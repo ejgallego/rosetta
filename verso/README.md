@@ -43,10 +43,19 @@ For a real prover, use `RosettaProverProfiles` or supply a `ContextProfile`
 with its executable, overlay action, reference wrapper and diagnostic readiness
 policy. Use `AnalysisOverlay.static` for a fixed project member.
 
-Bundles match exact compiled requests, including their authored origins. Moving
-or editing the example source can require a new analysis. The optional
-`AnalysisOptions` controls query budgets, request deadlines and cancellation.
+Bundles match the request key, context, kind and exact code or reference text.
+Replay uses the current authored origins, so moving a checkout or shifting code
+by editing its surrounding prose can reuse the saved bundle. Pass the current
+source resolver when collecting and enriching. The optional `AnalysisOptions`
+controls query budgets, request deadlines and cancellation.
 `analyzeWithClient` reuses a caller-owned initialized server for one profile.
+
+For standalone workspace source, capture a `Rosetta.SourceSnapshot` with
+`snapshotRange`, `snapshotDocument` or `snapshotSymbol`. Use
+`VersoRosetta.snapshotHtml` in the Verso highlighting monad to render tokens,
+hovers and diagnostics from the saved evidence. The panel displays diagnostic
+line numbers from the original workspace file and uses the same CSS and hover
+assets as Manual replay.
 
 For C-family code blocks, build a `clangdProfile key config` for the
 translation unit. Include the declarations or headers needed by the code
