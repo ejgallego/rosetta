@@ -131,7 +131,9 @@ Verso's page registry and select the first rendered occurrence, including in
 multi-page output. The renderer remains usable by other genres through explicit
 ID attributes and a local-link resolver.
 
-Saved bundles use revision 2; regenerate older bundles. Replay matches exact
+The workflow examples validate bundle JSON with `Rosetta.Bundle.toJsonString`
+and `Rosetta.Bundle.parseJson`. Saved bundles use revision 2. Regenerate older
+bundles. Replay matches exact
 requests, including resolved authored file URIs. Regenerate the bundle when
 moving to a different authored URI. Replay does not verify external project
 freshness. Profiles may record caller-owned provenance for review.

@@ -17,6 +17,9 @@ def css : String := "
 .lsp-keyword { color: #7c3aed; font-weight: 600; }
 .lsp-type { color: #0369a1; }
 .lsp-function { color: #9a3412; }
+.lsp-variable { color: #1d4ed8; }
+.lsp-namespace { color: #0f766e; }
+.lsp-operator { color: #9d174d; }
 .lsp-literal { color: #166534; }
 .lsp-comment { color: #64748b; }
 .lsp-error { text-decoration: underline wavy #b91c1c; text-underline-offset: .2em; }
@@ -47,11 +50,16 @@ window.addEventListener('load', async () => {
 "
 
 private def tokenClass (kind : String) : String :=
-  if #["keyword", "modifier"].contains kind then "lsp-keyword"
-  else if #["type", "typeParameter", "struct", "class", "interface", "enum"].contains kind then "lsp-type"
-  else if #["function", "method"].contains kind then "lsp-function"
-  else if #["string", "number", "regexp"].contains kind then "lsp-literal"
-  else if kind == "comment" then "lsp-comment" else "lsp-token"
+  match kind with
+  | "keyword" | "modifier" => "lsp-keyword"
+  | "type" | "typeParameter" | "struct" | "class" | "interface" | "enum" => "lsp-type"
+  | "function" | "method" | "macro" => "lsp-function"
+  | "variable" | "parameter" | "property" | "enumMember" => "lsp-variable"
+  | "namespace" => "lsp-namespace"
+  | "operator" => "lsp-operator"
+  | "string" | "number" | "regexp" => "lsp-literal"
+  | "comment" => "lsp-comment"
+  | _ => "lsp-token"
 
 private def hoverContent (query : QuerySnapshot) : Html :=
   let content := match query.hover with

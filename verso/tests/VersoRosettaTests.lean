@@ -304,9 +304,11 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       completion := .null, generatedDiagnostics := #[] }]
     requests := #[{
       request := unicode, languageId := "mock", diagnostics := #[], queries := #[]
-      tokens := .ok #[{
-        range := { start := ⟨0, 2⟩, «end» := ⟨0, 8⟩ }
-        tokenType := "function", modifiers := #[] }] }] }
+      tokens := .ok #[
+        { range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, tokenType := "namespace", modifiers := #[] },
+        { range := ⟨⟨0, 2⟩, ⟨0, 8⟩⟩, tokenType := "macro", modifiers := #[] },
+        { range := ⟨⟨0, 9⟩, ⟨0, 12⟩⟩, tokenType := "operator", modifiers := #[] },
+        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩, tokenType := "variable", modifiers := #[] }] }] }
   let unicodePart ← IO.ofExcept <| enrich resolveUnicode unicodeBundle unicodeDocument.toPart
   let code ← manualMain unicodePart (options := []) (config := {
     destination := output / "unicode", emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })

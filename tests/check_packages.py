@@ -93,7 +93,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rosetta-consumers-") as temporary:
         output = args.output.resolve() if args.output else Path(temporary)
         for name, dependency, imports, subdir in [
-            ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n", None),
+            ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
+             "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
+             "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
+             "#check Rosetta.AnalysisOptions.queryTokenTypes\n", None),
             ("bridge", "verso-rosetta", CHECK_SIBLING_ORIGINS, "verso"),
         ]:
             consumer = output / name

@@ -263,3 +263,26 @@ encode authored line starts in one string. A custom resolver returning a
 and control characters. Bundle revision 2 is unchanged. Bundles and enriched
 parts still bind the analysis to exact authored URIs. Regenerate a bundle
 from the pending Manual when a resolver produces a different URI.
+
+## Hover, workspace symbols, and bundle JSON
+
+Use `document.hover position` to decode a hover response. It accepts a
+timeout and cancellation token like `document.definitions`. The workspace
+symbol helpers also accept `timeoutMs` and `cancel?`, which apply to search,
+resolve, and semantic-token requests made by the operation. Hover decoding
+requires a supported markup kind or complete `MarkedString` entries and
+validates any non-null range.
+
+Explicit function-type references to `@Client.workspaceSymbols`,
+`@Client.lookupSymbols`, `@Client.lookupSymbol`, and `@Client.symbolSource`
+now include the trailing `timeoutMs` and `cancel?` parameters.
+
+Use `Bundle.parseJson` and `Bundle.toJsonString` to validate evidence when
+decoding or encoding JSON strings.
+
+Set `AnalysisOptions.queryTokenTypes` to control which code tokens receive
+hover and definition queries. The expanded default includes types such as
+`struct` and `typeParameter`. An empty list leaves queries for explicit
+references only. Positional calls to `AnalysisOptions.mk` take
+`queryTokenTypes` after `maxQueriesPerCodeBlock`. Use record syntax to
+pick up the default.

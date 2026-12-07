@@ -115,4 +115,38 @@ def SourceIndex.semanticSpans (index : SourceIndex) (provider result : Json) :
 def semanticSpans (source : String) (provider result : Json) : Except String (Array SemanticSpan) :=
   if result == .null then pure #[] else (SourceIndex.ofString source).semanticSpans provider result
 
+structure Hover where
+  format : String
+  text : String
+deriving ToJson, FromJson
+
+private def decodeMarkedString : Json → Except String String
+  | .str text => pure text
+  | item@(.obj _) => do
+    discard <| item.getObjValAs? String "language"
+    item.getObjValAs? String "value"
+  | _ => throw "expected a MarkedString"
+
+def decodeHover (value : Json) : Except String (Option Hover) := do
+  if value == .null then return none
+  let contents ← value.getObjVal? "contents"
+  if let .ok range := value.getObjVal? "range" then
+    unless range == .null do
+      discard <| (fromJson? range : Except String Lsp.Range)
+  match contents with
+  | .str text => return some { format := "plaintext", text }
+  | .arr items =>
+    let texts ← items.mapM decodeMarkedString
+    return some { format := "plaintext", text := String.intercalate "\n\n" texts.toList }
+  | .obj _ =>
+    if let .ok kind := contents.getObjVal? "kind" then
+      let format ← kind.getStr?
+      unless format == "plaintext" || format == "markdown" do
+        throw s!"unsupported hover markup kind: {format}"
+      let text ← contents.getObjValAs? String "value"
+      return some { format, text }
+    let text ← decodeMarkedString contents
+    return some { format := "plaintext", text }
+  | _ => throw "expected hover contents"
+
 end Rosetta

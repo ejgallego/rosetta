@@ -94,6 +94,8 @@ held = None
 client_request = None
 document_request = None
 hold_next_token = False
+held_feature = None
+hover_override = None
 cancelled_requests = []
 mode = None
 shutdown_seen = False
@@ -326,6 +328,11 @@ while True:
     method = message.get("method")
     request_id = message.get("id")
     params = message.get("params", {})
+    if held_feature is not None and method == held_feature["method"]:
+        assert request_id is not None
+        send({"method": held_feature["signal"], "params": {"id": request_id}})
+        held_feature = None
+        continue
     if method == "initialize":
         options = params.get("initializationOptions") or {}
         if options.get("mode") == "analysis":
@@ -454,6 +461,13 @@ while True:
             assert change == "range"
         params["location"]["range"] = position_range
         reply(request_id, params)
+    elif method == "textDocument/hover" and mode == "workspace":
+        if hover_override is not None:
+            reply(request_id, hover_override)
+            hover_override = None
+        else:
+            contents = [{"language": "test-language", "value": "MyType measure()"}, "Indexed member"]
+            reply(request_id, {"contents": contents} if params["position"]["character"] == 9 else None)
     elif method == "textDocument/definition" and mode == "local-definition":
         end = {1: 1, 2: 99}[params["position"]["line"]]
         start = {"line": 0, "character": 0}
@@ -615,6 +629,11 @@ while True:
     elif method == "test/null":
         assert "params" in message and params is None, message
         reply(request_id, None)
+    elif method == "test/hover-result":
+        hover_override = params
+    elif method == "test/hold-feature":
+        assert held_feature is None
+        held_feature = params
     elif method == "test/cancellations":
         reply(request_id, cancelled_requests)
     elif method == "test/first":

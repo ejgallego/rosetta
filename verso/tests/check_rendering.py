@@ -121,7 +121,10 @@ def check(output):
             assert local_target(urlsplit(href)) == expected_target, (links, expected_target)
     unicode = Page(output / "unicode/html-single/index.html")
     assert unicode.code == ["😀sample <>&\n  βeta\n"], unicode.code
-    assert [text for classes, text in unicode.spans if "lsp-function" in classes] == ["sample"], unicode.spans
+    for style, expected in {
+        "lsp-namespace": "😀", "lsp-function": "sample", "lsp-operator": "<>&", "lsp-variable": "βeta",
+    }.items():
+        assert [text for classes, text in unicode.spans if style in classes] == [expected], unicode.spans
     print("Byte-identical replay, repeated IDs, first-occurrence links, hover escaping and Unicode HTML passed")
 
 
