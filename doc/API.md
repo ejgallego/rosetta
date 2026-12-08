@@ -406,11 +406,12 @@ their captured values. Callers remain responsible for dependency freshness.
 Live analysis and Manual enrichment both reject distinct authored requests
 with a shared key. Repeated inclusions of the same request are allowed.
 
-Compiled Manuals store the exact string components of Lean module names and
-compact maps of UTF-16 line starts. During elaboration, a physical source path
-must match the suffix for its named Lean module. The supplied path or its
-resolved symlink target can provide that match. This works for sibling Lake
-dependencies and non-Lake source layouts.
+Compiled Manuals store an `AuthoredSource` (the exact string components of the
+Lean module name plus a compact 64-bit `sourceContentHash`) and compact maps of
+UTF-16 line starts. During elaboration, a physical source path must match the
+suffix for its named Lean module. The supplied path or its resolved symlink
+target can provide that match. This works for sibling Lake dependencies and
+non-Lake source layouts.
 Angle-bracket placeholders, `untitled:` names, and non-file URIs beginning
 with `scheme:/` use `authored:///<input>`. Single-letter prefixes such as
 `C:/` and `z://` are reserved for drive paths.
@@ -418,14 +419,34 @@ with `scheme:/` use `authored:///<input>`. Single-letter prefixes such as
 `resolveModuleSources srcDirs part` builds a pure resolver in
 `ExceptT String IO`. Supply the current absolute source directories,
 including the directories of contributing modules. This helper enforces
-filesystem containment. It canonicalizes the directories, finds one regular
-source file per referenced module, and checks that canonical files remain
-within their source directories. Repeated matches to the same canonical file
-count once. Missing or ambiguous modules and symlink
-escapes are rejected. Callers with their own source index can supply a resolver
-directly. A custom `file:` URI must decode to an absolute local path. Encode
-whitespace and control characters with percent escapes. Lake's artifact cache
-can reuse the compiled Manual across checkouts and source-directory moves.
+filesystem containment and source freshness. It canonicalizes the directories,
+finds one regular source file per referenced module, checks that canonical
+files remain within their source directories, rejects conflicting compiled
+hashes for a single module, and verifies each module's `sourceContentHash`
+against the file on disk (normalizing CRLF to LF to match Lean's `FileMap`).
+Repeated matches to the same canonical file count once. Missing, ambiguous, or
+stale modules and symlink escapes are rejected. A custom `file:` URI must
+decode to an absolute local path. Encode whitespace and control characters with
+percent escapes. Lake's artifact cache can reuse the compiled Manual across
+checkouts and source-directory moves.
+
+Custom Verso code-block extensions can call `VersoRosetta.pendingCodeRequest`
+to build a `PendingRequest` using the same deindentation line map, authored
+source hash, and automatic key rules as `lspCode`.
+
+`VersoRosetta` strips host filesystem paths (`file:` URIs, multi-segment Unix
+absolute paths, Windows drive paths, and Windows UNC paths) at the rendering
+boundary across `codeHtml`, `referenceHtml`, `snapshotHtml`, `diagnosticsHtml`,
+and Manual HTML/TeX output (`lspCode`, `lspRef`, and `lspContexts`), preserving
+basenames, `:line[:col]` suffixes, and structured `DefinitionTarget` URIs for
+`externalLink`. Markdown hovers are parsed with `MD4Lean` (dropping untrusted
+link/image destinations) and sanitized across inline formatting, entity, and
+code boundaries via `parseSanitizedMarkdown?`. `VersoRosetta.enrich` leaves
+stored snapshots unchanged; callers that want sanitized data before writing or
+inspecting bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
+`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`,
+which also sanitize `diagnostic.relatedInformation` messages (preserving their
+structured locations) and re-serialize Markdown hovers as sanitized CommonMark.
 
 For Manual syntax, write `lspCode (context := "rust")` on a code fence or
 `` {lspRef (context := "rust")}[`step`] `` in prose. Both accept an optional

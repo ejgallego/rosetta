@@ -153,18 +153,27 @@ let requests ← IO.ofExcept (VersoRosetta.collect resolveSource part)
 let enriched ← IO.ofExcept (VersoRosetta.enrich resolveSource bundle part)
 ```
 
-Compiled intent stores Lean module names and compact line maps. Lake can reuse
-these modules across checkouts and `srcDir` changes with
-`LAKE_ARTIFACT_CACHE=true`. A resolver can handle documents from several source
-directories. Each referenced module must have a unique source within those
-directories. Synthetic buffers use a non-file URI.
+Compiled intent stores `AuthoredSource` (Lean module names paired with a 64-bit
+`sourceContentHash`) and compact line maps. Lake can reuse these modules across
+checkouts and `srcDir` changes with `LAKE_ARTIFACT_CACHE=true`. A resolver can
+handle documents from several source directories. Each referenced module must
+have a unique source within those directories, and `resolveModuleSources`
+verifies that each module's file on disk still matches its compiled content
+hash. Synthetic buffers use a non-file URI. Custom Verso code-block extensions
+can reuse `VersoRosetta.pendingCodeRequest` to construct compiled requests.
 
 Repeated inclusions share snapshots and receive distinct Verso IDs. Definition
 links use Verso's page registry and select the first rendered occurrence,
 including in multi-page output. Pass `externalLink` to `VersoRosetta.enrich` or
 the generic renderers to map a unique definition target to an application URL
-when no local target resolves. Markdown hovers parse CommonMark (with strikethrough) via `MD4Lean`, keeping raw
-HTML disabled and rendering links and images as plain text.
+when no local target resolves. Rendering automatically strips host filesystem
+paths from diagnostics, hovers, and failure text across `codeHtml`,
+`referenceHtml`, `snapshotHtml`, and Manual HTML/TeX output while preserving
+basenames and `:line[:col]` suffixes (`sanitizeDiagnosticText`,
+`sanitizeSnapshot`, `sanitizeSourceSnapshot`, `sanitizeContextObservation`,
+`sanitizeBundle`). Markdown hovers parse CommonMark (with strikethrough) via
+`MD4Lean` before sanitizing their text and code leaves, keeping raw HTML
+disabled and rendering links and images as plain text.
 
 The workflow examples validate bundle JSON with `Rosetta.Bundle.toJsonString`
 and `Rosetta.Bundle.parseJson`. Saved bundles use revision 2. Regenerate older

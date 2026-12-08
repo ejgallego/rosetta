@@ -27,6 +27,32 @@ A named reference {lspRef "reference" (context := "demo")}[`foreign`] shares its
 
 #guard requestKey "a:b" "c" != requestKey "a" "b:c"
 
+-- Verify downstream Verso extensions can build PendingRequest via pendingCodeRequest.
+run_cmd do
+  let source := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta
+
+@[code_block]
+def customForeign : CodeBlockExpanderOf CodeConfig
+  | config, contents => do
+    let request ← pendingCodeRequest config contents
+    ``(Block.other (Block.lspCode $(Lean.quote request)) #[])
+
+#docs (Genre.Manual) customDoc "Custom expander" :=
+:::::::
+```customForeign (context := "demo")
+line one
+  line two
+```
+:::::::
+
+#guard (collect (fun _ => .error "virtual") customDoc.toPart).toOption.any fun requests =>
+  requests.size == 1 && requests[0]!.context == "demo" && requests[0]!.kind == .code &&
+    requests[0]!.text == "line one\n  line two\n"
+"#
+  let (_, messages) ← Lean.Elab.process source ((← Lean.getEnv).setMainModule `CustomExt) (← Lean.getOptions)
+  for message in messages.toList do
+    if message.severity == .error then Lean.logError message.data
+
 run_cmd do
   let source := r#"open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -232,6 +258,27 @@ run_cmd do
   if messages.hasErrors then
     for message in messages.toList do Lean.logError message.data
 
+-- Verify compiling a file with `\r\r\n` matches resolveModuleSources without double-normalizing CRLF.
+run_cmd do
+  IO.FS.withTempDir fun temporary => do
+    let dir ← IO.FS.realPath temporary
+    let path := dir / "CrCrLf.lean"
+    let src := "-- comment\r\r\nopen Verso Verso.Doc Verso.Genre.Manual VersoRosetta\n\n" ++
+      "#docs (Genre.Manual) crDoc \"CRCRLF\" :=\n:::::::\n```lspCode \"cr\" (context := \"demo\")\nbody\n```\n:::::::\n\n" ++
+      "run_cmd do\n" ++
+      s!"  let dir ← IO.FS.realPath {repr dir.toString}\n" ++
+      "  let resolve ← IO.ofExcept (← (resolveModuleSources #[dir] crDoc.toPart).run)\n" ++
+      "  let #[req] ← IO.ofExcept (collect resolve crDoc.toPart) | Lean.throwError \"expected one request\"\n" ++
+      "  unless req.text == \"body\\n\" do Lean.throwError \"unexpected text\"\n" ++
+      "  IO.FS.writeFile (dir / \"CrCrLf.lean\") \"-- edited\\n\"\n" ++
+      "  match ← (resolveModuleSources #[dir] crDoc.toPart).run with\n" ++
+      "  | .error msg => unless msg.startsWith \"authored source file\" do Lean.throwError msg\n" ++
+      "  | .ok _ => Lean.throwError \"expected stale-source rejection after edit\"\n"
+    IO.FS.writeFile path src
+    let (_, messages) ← Lean.Elab.process src ((← Lean.getEnv).setMainModule `CrCrLf) (← Lean.getOptions) (some path.toString)
+    for message in messages.toList do
+      if message.severity == .error then Lean.logError message.data
+
 end VersoRosettaTests
 
 open Lean Rosetta
@@ -260,12 +307,32 @@ A new introduction adds lines before the unchanged code.
   ```
 :::::::
 
+#docs (Genre.Manual) nestedFences "Code blocks after list and blockquote prefixes" :=
+:::::::
+- ```lspCode "ul" (context := "demo")
+  ul1
+  ```
+
+1. ```lspCode "ol" (context := "demo")
+   ol1
+   ```
+
+> ```lspCode "bq" (context := "demo")
+  bq1
+  ```
+
+>```lspCode "bq-tight" (context := "demo")
+ bq2
+ ```
+:::::::
+
 #docs (Genre.Manual) referenceOrigins "Exact reference origins" :=
 :::::::
 😀 {lspRef (context := "isabelle")}[`\<forall> "β"`].
 😀 {lspRef "fact" (context := "isabelle")}[`HOL.if_True`].
 😀 {lspRef "plain" (context := "isabelle")}[λstep].
 😀 {lspRef (context := "isabelle")}[`` β`tail ``].
+😀 {lspRef "bracketless" (context := "isabelle")}`step`.
 :::::::
 
 private def check (condition : Bool) (message : String) : IO Unit :=
@@ -297,7 +364,8 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
   let emptyBundle : Bundle := { requests := #[], contexts := #[] }
   let pending : PendingRequest := {
     key := "fixture", context := "demo", kind := .code, text := "code"
-    sourceModule? := some `Nested.Book, lineStarts := "0:0" }
+    source? := some { module := `Nested.Book, contentHash := sourceContentHash "code" }
+    lineStarts := "0:0" }
   let part (request : PendingRequest) := { document.toPart with
     content := #[.other (VersoRosetta.Block.lspCode request) #[]] }
   let checkRejected (resolveSource : SourceResolver) (request : PendingRequest)
@@ -320,7 +388,7 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
   let path := first / "Nested/Book.lean"
   IO.FS.createDirAll (first / "Nested")
   IO.FS.createDirAll (second / "Nested")
-  IO.FS.writeFile path ""
+  IO.FS.writeFile path "code"
   checkDirs #[second] "missing authored source"
   let resolveSource ← IO.ofExcept (← (resolveModuleSources #[first, second] fixture).run)
   let requests ← IO.ofExcept <| collect resolveSource fixture
@@ -330,26 +398,61 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
   let repeated ← IO.ofExcept (← (resolveModuleSources #[first, first / "."] fixture).run)
   check ((← IO.ofExcept <| collect repeated fixture) == requests)
     "equivalent source directories should resolve to a single file"
-  IO.FS.writeFile (second / "Nested/Book.lean") ""
+  IO.FS.writeFile (second / "Nested/Book.lean") "code"
   checkDirs #[first, second] "ambiguous authored source"
   IO.FS.removeFile (second / "Nested/Book.lean")
   let linked ← IO.Process.output { cmd := "ln", args := #["-s", path.toString, (second / "Nested/Book.lean").toString] }
   check (linked.exitCode == 0) linked.stderr
   checkDirs #[second] "authored source for Nested.Book escapes source directory"
 
+  -- Stale-source verification via AuthoredSource.contentHash in resolveModuleSources.
+  for staleContent in #["", "code extra", "other", "prose edit\ncode", "code\n"] do
+    IO.FS.writeFile path staleContent
+    checkDirs #[first] "authored source file"
+  -- CRLF and LF normalize identically, matching Lean's FileMap; bare CR remains distinct.
+  check (sourceContentHash "line1\r\nline2\r\n" == sourceContentHash "line1\nline2\n")
+    "sourceContentHash should normalize CRLF to LF"
+  check (sourceContentHash "line1\rline2\n" != sourceContentHash "line1\nline2\n")
+    "sourceContentHash should preserve bare CR"
+  IO.FS.writeFile path "code\r\n"
+  let crlfPart := part { pending with
+    text := "code\n", lineStarts := "0:0;1:0"
+    source? := some { module := `Nested.Book, contentHash := sourceContentHash "code\n" } }
+  check (← (resolveModuleSources #[first] crlfPart).run).isOk
+    "resolveModuleSources should accept CRLF disk files matching LF compiled hash"
+  IO.FS.writeFile path "code"
+  let conflictingPart := { document.toPart with content := #[
+    .other (VersoRosetta.Block.lspCode pending) #[],
+    .other (VersoRosetta.Block.lspCode { pending with
+      key := "fixture2"
+      source? := some { module := `Nested.Book, contentHash := sourceContentHash "different" } }) #[]] }
+  check (rejects "conflicting authored source hash" (← (resolveModuleSources #[first] conflictingPart).run))
+    "resolveModuleSources should reject conflicting content hashes for one module"
+  for badHash in #["", "0123", "0123456789ABCDEF", "0123456789abcdeg", "0123456789abcdef0"] do
+    let badPending := { pending with source? := some { module := `Nested.Book, contentHash := badHash } }
+    checkRejected resolveSource badPending "invalid authored source hash"
+    check (rejects "invalid authored source hash" (← (resolveModuleSources #[first] (part badPending)).run))
+      s!"resolveModuleSources should reject invalid hash {repr badHash}"
+
   for mod in #[.anonymous, .num `Nested 1] ++
       (#["", ".", "..", "with/slash", "with\\slash", "has:colon", "nul\x00byte"].map Name.mkSimple) do
-    checkRejected resolveSource { pending with sourceModule? := some mod } "invalid authored source module"
+    checkRejected resolveSource { pending with
+      source? := some { module := mod, contentHash := sourceContentHash "code" } } "invalid authored source module"
   for name in #["«Book»", "#Book", "Book.v1"] do
     let mod := Name.str `Nested name
-    let unusual := { pending with sourceModule? := some mod }
+    let expectedHash := sourceContentHash "code"
+    let unusual := { pending with source? := some { module := mod, contentHash := expectedHash } }
     let json := toJson unusual
-    check ((← IO.ofExcept <| json.getObjValAs? (Array String) "sourceModule") == #["Nested", name])
-      "authored module JSON should store raw string components"
+    let sourceJson ← IO.ofExcept <| json.getObjVal? "source"
+    check ((← IO.ofExcept <| sourceJson.getObjValAs? (Array String) "module") == #["Nested", name])
+      "authored source JSON should store raw string components"
+    check ((← IO.ofExcept <| sourceJson.getObjValAs? String "contentHash") == expectedHash)
+      "authored source JSON should store contentHash"
     let decoded : PendingRequest ← IO.ofExcept <| fromJson? json
-    check (decoded.sourceModule? == some mod) "module JSON changed a raw name component"
+    check (decoded.source? == some { module := mod, contentHash := expectedHash })
+      "authored source JSON changed module or contentHash"
     let path := Lean.modToFilePath first mod "lean"
-    IO.FS.writeFile path ""
+    IO.FS.writeFile path "code"
     let fixture := part unusual
     let resolver ← IO.ofExcept (← (resolveModuleSources #[first] fixture).run)
     let requests ← IO.ofExcept <| collect resolver fixture
@@ -376,6 +479,7 @@ private def validationChecks : IO Unit := IO.FS.withTempDir fun temporary => do
 def checkCompiledOrigins (sourceRoot : System.FilePath) : IO Unit := do
   for (relative, part) in #[("tests/VersoRosettaTests.lean", document.toPart),
       ("tests/VersoRosettaTests.lean", unicodeDocument.toPart),
+      ("tests/VersoRosettaTests.lean", nestedFences.toPart),
       ("tests/VersoRosettaTests.lean", referenceOrigins.toPart),
       ("examples/RosettaWorkflow.lean", RosettaWorkflow.document)] do
     let dirs := #[sourceRoot / "tests", sourceRoot / "examples"]
@@ -390,27 +494,51 @@ private def referenceOriginChecks (root : System.FilePath) : IO Unit := do
   let part := referenceOrigins.toPart
   let resolveSource ← WorkflowSupport.sourceResolver #[root / "tests"] part
   let requests ← IO.ofExcept (collect resolveSource part)
-  check (requests.map (·.text) == #["\\<forall> \"β\"", "HOL.if_True", "λstep", "β`tail"])
+  check (requests.map (·.text) == #["\\<forall> \"β\"", "HOL.if_True", "λstep", "β`tail", "step"])
     "reference body lost escapes, quotes, Unicode, or a literal backtick"
   for request in requests do
     checkOrigins (root / "tests/VersoRosettaTests.lean") request
+  let nestedResolver ← WorkflowSupport.sourceResolver #[root / "tests"] nestedFences.toPart
+  let nestedRequests ← IO.ofExcept (collect nestedResolver nestedFences.toPart)
+  check (nestedRequests.map (·.text) == #["ul1\n", "ol1\n", "bq1\n", "bq2\n"])
+    "nested list/blockquote code blocks did not resolve and verify on disk"
 
 private def snapshotHtmlChecks : IO Unit := do
   let extent : Lsp.Range := ⟨⟨1, 0⟩, ⟨1, 3⟩⟩
   let snapshot : SourceSnapshot := {
     uri := "file:///workspace/sample.cpp", range := ⟨⟨8, 2⟩, ⟨9, 3⟩⟩, text := "😀\nfoo", languageId := "cpp"
     tokens := .ok #[{ range := extent, tokenType := "function", modifiers := #[] }]
-    diagnostics := #[{ range := extent, message := "sample warning", severity? := some .error }]
-    queries := #[{ range := extent, hover := .ok (some ⟨"plaintext", "type <info>"⟩), definitions := .ok #[] }] }
+    diagnostics := #[{ range := extent, message := "sample warning in /home/alice/proj/sample.cpp:10", severity? := some .error }]
+    queries := #[{ range := extent, hover := .ok (some ⟨"plaintext", "type <info> at /home/alice/proj/sample.cpp:10"⟩), definitions := .ok #[] }] }
   IO.ofExcept snapshot.validate
   let (html, state) := ((snapshotHtml (g := Genre.Manual) snapshot #[("id", "sample")]).run {
     linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
   let rendered := html.render
   for expected in #["id=\"sample\"", "class=\"lsp-panel\"", "lsp-function lsp-error",
-      "data-verso-hover=\"0\"", "sample warning (line 10)"] do
+      "data-verso-hover=\"0\"", "sample warning in sample.cpp:10 (line 10)"] do
     check ((rendered.splitOn expected).length > 1) s!"snapshot panel lost {expected}: {rendered}"
-  check (state.dedup.get? 0 |>.any fun hover => (hover.render.splitOn "type &lt;info&gt;").length > 1)
-    "snapshot hover did not use Verso's escaped hover table"
+  check (!rendered.contains "/home/alice/") s!"snapshotHtml leaked host path: {rendered}"
+  let hoverRendered := (state.dedup.get? 0).map Html.render |>.getD ""
+  check (hoverRendered.contains "type &lt;info&gt; at sample.cpp:10" && !hoverRendered.contains "/home/alice/")
+    s!"snapshot hover did not escape and sanitize host path: {hoverRendered}"
+  let failedSnapshot : SourceSnapshot := {
+    snapshot with
+    tokens := .failed "token error in /home/alice/proj/sample.cpp:2"
+    queries := #[{
+      range := extent
+      hover := .failed "hover error in file:///home/alice/proj/sample.cpp"
+      definitions := .failed "def error in C:\\Users\\alice\\sample.cpp:4" }] }
+  let (failedHtml, failedState) := ((snapshotHtml (g := Genre.Manual) failedSnapshot).run {
+    linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+  let failedRendered := failedHtml.render
+  let failedHover := (failedState.dedup.get? 0).map Html.render |>.getD ""
+  check (failedRendered.contains "Highlighting failed: token error in sample.cpp:2" &&
+      !failedRendered.contains "/home/alice/")
+    s!"snapshotHtml did not sanitize token failure: {failedRendered}"
+  check (failedHover.contains "Hover unavailable: hover error in sample.cpp" &&
+      failedHover.contains "Definition lookup failed: def error in sample.cpp:4" &&
+      !failedHover.contains "/home/alice/" && !failedHover.contains "Users\\alice")
+    s!"snapshotHtml did not sanitize hover/definition failures: {failedHover}"
 
 private def hoverRenderingChecks : IO Unit := do
   let extent : Lsp.Range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩
@@ -487,6 +615,86 @@ private def hoverRenderingChecks : IO Unit := do
       "<pre><code>a\uFFFDb</code></pre>",
       "inline <code>c\uFFFDd</code> and e\uFFFDf"] do
     check (nulTooltip.contains expected) s!"NUL hover did not replace U+0000 with U+FFFD ({expected}): {nulTooltip}"
+  -- Markdown hovers sanitize host paths across inline boundaries, links, entities, and code.
+  let pathMarkdown :=
+    "bold **/home/ana/project/F.lean**, strike ~~/home/ana/G.lean~~, under __/home/ana/H.lean__\n\n" ++
+    "link [See https://docs.example/api](/home/ana/Secret.lean), entity &#x2f;home&#x2f;ana&#x2f;Ent.lean\n\n" ++
+    "split /home[/alice](https://docs.example)/Book.lean:12, emph /home**/alice**/Emph.lean:3, " ++
+    "code /home`/alice`/Span.lean:4, tight foo**file:///home/ana/Tight.lean** bar`/home/ana/Tight2.lean`, " ++
+    "punct See `/home/ana/Punct.lean`.\n\n" ++
+    "inline `in /home/ana/.cache/pkg~v2/src/Book.lean:7` and packages/__tests__/fixtures/example.rs\n\n" ++
+    "```text\nat /home/ana/proj/Code.rs:9:2\n```"
+  let pathTooltip := (code { query with hover := .ok (some ⟨"markdown", pathMarkdown⟩) }).2
+  for expected in #[
+      "<strong>F.lean</strong>",
+      "<del>G.lean</del>",
+      "<strong>H.lean</strong>",
+      "link See https://docs.example/api, entity Ent.lean",
+      "split Book.lean:12, emph Emph.lean:3, code Span.lean:4, tight foo<strong>Tight.lean</strong> bar<code>Tight2.lean</code>, punct See <code>Punct.lean</code>.",
+      "<code>in Book.lean:7</code>",
+      "packages/<strong>tests</strong>/fixtures/example.rs",
+      "<pre><code>at Code.rs:9:2</code></pre>"] do
+    check (pathTooltip.contains expected) s!"Markdown hover sanitization lost {expected}: {pathTooltip}"
+  check (!pathTooltip.contains "/home/ana/" && !pathTooltip.contains "/home/alice/" &&
+      !pathTooltip.contains "Secret.lean")
+    s!"Markdown hover leaked host path: {pathTooltip}"
+  let splitSnap := source { query with hover := .ok (some ⟨"markdown", "/home[/alice](https://docs.example)/Book.lean:12"⟩) }
+  let (_, splitTooltip) := render (snapshotHtml splitSnap)
+  check (splitTooltip.contains "Book.lean:12" && !splitTooltip.contains "/home")
+    s!"snapshotHtml leaked cross-link host path: {splitTooltip}"
+  -- In-place prefix deletion preserves formatting on the retained basename.
+  let emphBase := (code { query with hover := .ok (some ⟨"markdown", "/home/alice/**Book.lean**:12"⟩) }).2
+  check (emphBase.contains "<strong>Book.lean</strong>:12" && !emphBase.contains "/home")
+    s!"Markdown hover lost emphasis on retained basename: {emphBase}"
+  -- Export via sanitizeSourceSnapshot must round-trip identically when rendered.
+  let deepOpen := String.join (List.replicate 30 "*")
+  let deepMd := deepOpen ++ "/home/alice/Deep.lean" ++ deepOpen
+  for hoverMd in #[
+      "Use \\[guide\\](https://docs.example) literally",
+      "spaces ` ` and padded `  a  ` and tick `` ` ``",
+      "entities &amp;lt; and literal \\*star\\* and \\~tilde\\~",
+      "\\- not a list\n\n3\\. not ordered\n\n\\# not header\n\npara\n\\===",
+      "_one_*two* and _a_**b** and **c**_d_ and `a`[](/x)`b`",
+      "_open_*/home/alice/Book.lean* and `open`[](/x)`/home/alice/Code.lean`",
+      "[open](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
+      "[https://docs.example](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
+      "[https://docs.example](https://docs.example)/home/alice/Book.lean",
+      "Use **&#32;Book** and **&nbsp;Book** and **&#12;Book** and **End&#32;** and soft&#32;&#32;\nbreak and hard&#32;&#32;  \nbreak and end&#32;&#32;",
+      "- one\n\n+ two\n\n1. alpha\n\n2) beta",
+      "&#32;&#32;&#32;&#32;indented\n\npara\n&#32;&#32;&#32;&#32;line2",
+      "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)",
+      "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
+      "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
+      deepMd,
+      deepOpen ++ "plain text without paths" ++ deepOpen] do
+    let snap := source { query with hover := .ok (some ⟨"markdown", hoverMd⟩) }
+    let direct := (render (snapshotHtml snap)).2
+    let exported := sanitizeSourceSnapshot snap
+    let replayed := (render (snapshotHtml exported)).2
+    check (direct == replayed)
+      s!"sanitizeSourceSnapshot changed rendered Markdown on replay:\n  input:    {repr hoverMd}\n  direct:   {repr direct}\n  replayed: {repr replayed}"
+    check (!direct.contains "/home/alice/" && !replayed.contains "/home/alice/")
+      s!"Markdown round-trip leaked host path for {repr hoverMd}"
+  let spaceSnap := sanitizeSourceSnapshot (source { query with hover := .ok (some ⟨"markdown", "` `"⟩) })
+  check ((render (snapshotHtml spaceSnap)).2.contains "<code> </code>")
+    "single-space code span changed width on replay"
+  let literalLinkSnap := sanitizeSourceSnapshot
+    (source { query with hover := .ok (some ⟨"markdown", "Use \\[guide\\](https://docs.example) literally"⟩) })
+  check ((render (snapshotHtml literalLinkSnap)).2.contains "Use [guide](https://docs.example) literally")
+    "escaped link punctuation changed meaning on replay"
+  let formattedUrl := (code { query with hover := .ok (some ⟨"markdown", "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)"⟩) }).2
+  check (formattedUrl.contains "https://docs.example/<strong>v1</strong>/api?next=/a/b")
+    s!"formatting inside non-file URL corrupted query: {formattedUrl}"
+  let leadingSpaces := sanitizeSourceSnapshot
+    (source { query with hover := .ok (some ⟨"markdown", "&#32;&#32;&#32;&#32;indented"⟩) })
+  let leadingSpacesHtml := (render (snapshotHtml leadingSpaces)).2
+  check (leadingSpacesHtml.contains "<p>    indented</p>" && !leadingSpacesHtml.contains "<pre>")
+    s!"leading space entities turned into a code block on replay: {leadingSpacesHtml}"
+  let adjacentEm := sanitizeSourceSnapshot
+    (source { query with hover := .ok (some ⟨"markdown", "_one_*two*"⟩) })
+  let adjacentEmHtml := (render (snapshotHtml adjacentEm)).2
+  check (!adjacentEmHtml.contains "*" && adjacentEmHtml.contains "<em>onetwo</em>")
+    s!"adjacent emphasis leaked literal asterisks on replay: {adjacentEmHtml}"
   for definitions in #[.ok #[target], .ok #[], .unsupported] do
     let query := { query with definitions }
     let (html, tooltip) := code query
@@ -515,9 +723,108 @@ private def hoverRenderingChecks : IO Unit := do
     check (html.contains "href=\"#body\"" && !html.contains "/external")
       "external definition link replaced the resolved local link"
 
+private def sanitizationChecks : IO Unit := do
+  for (input, expected) in #[
+      ("at file:///home/alice/proj/Foo.thy:1149:3.", "at Foo.thy:1149:3."),
+      ("see FILE:///C:/Users/alice/my%20file.rs#L10", "see my%20file.rs"),
+      ("dir file:///tmp/dir/", "dir <path>"),
+      ("in /home/alice/proj/Foo.thy:12:4 and /Users/bob/src/lib.rs", "in Foo.thy:12:4 and lib.rs"),
+      ("error in \"/home/alice/my project/Foo.thy\":42.", "error in \"Foo.thy\":42."),
+      ("from `/Users/bob/my dir/bar.rs:7`", "from `bar.rs:7`"),
+      ("curly “/home/ana/my dir/F.lean” and ‘/home/ana/G.lean’ and «/home/ana/H.lean»",
+       "curly “F.lean” and ‘G.lean’ and «H.lean»"),
+      ("tilde-dir /home/ana/.cache/pkg~v2/src/Book.lean",
+       "tilde-dir Book.lean"),
+      ("relative packages/__tests__/fixtures/example.rs",
+       "relative packages/__tests__/fixtures/example.rs"),
+      ("hash \"/tmp/α#β.lean:12:4\" and url https://docs.example/~alice/api?next=/a/b#ref",
+       "hash \"α#β.lean:12:4\" and url https://docs.example/~alice/api?next=/a/b#ref"),
+      ("semi https://docs.example/api;version=1?next=/a/b#ref; /home/ana/F.lean",
+       "semi https://docs.example/api;version=1?next=/a/b#ref; F.lean"),
+      ("ipv6 https://[::1]/docs?next=/a/b#ref and comma https://docs.example/api?fields=x,y&next=/a/b#ref, /home/ana/G.lean",
+       "ipv6 https://[::1]/docs?next=/a/b#ref and comma https://docs.example/api?fields=x,y&next=/a/b#ref, G.lean"),
+      ("link [See https://docs.example/api](/home/ana/F.lean) and (see https://docs.example/api(1))",
+       "link [See https://docs.example/api](F.lean) and (see https://docs.example/api(1))"),
+      ("win C:\\Users\\alice\\proj\\foo.rs:10 and D:/work/bar.c", "win foo.rs:10 and bar.c"),
+      ("unc \\\\fileserver\\share\\dir\\foo.rs, //buildserver/teamshare/private/Project.thy:8, and //buildserver/teamshare",
+       "unc foo.rs, Project.thy:8, and teamshare"),
+      ("keep \\<forall> \\\\<open> https://example.com/a/b/c src/lib.rs a / b // note //nospace /* x */ </p> 😀😀",
+       "keep \\<forall> \\\\<open> https://example.com/a/b/c src/lib.rs a / b // note //nospace /* x */ </p> 😀😀")] do
+    let actual := sanitizeDiagnosticText input
+    check (actual == expected) s!"sanitizeDiagnosticText mismatch:\n  input:    {repr input}\n  expected: {repr expected}\n  actual:   {repr actual}"
+  -- Repeated unclosed curly quotes on one line must run in linear time.
+  let manyUnclosed := String.join (List.replicate 4000 "“/home/a/b.rs ")
+  let cleanedUnclosed := sanitizeDiagnosticText manyUnclosed
+  check (cleanedUnclosed == String.join (List.replicate 4000 "“b.rs "))
+    "sanitizeDiagnosticText failed on repeated unclosed curly-quoted paths"
+  let extent : Lsp.Range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩
+  let source : SourceSnapshot := {
+    uri := "file:///home/alice/proj/sample.rs", range := extent, text := "foo", languageId := "rust"
+    tokens := .failed "failed at /home/alice/proj/sample.rs:1"
+    diagnostics := #[{ range := extent, message := "error in /home/alice/proj/sample.rs:1:2" }]
+    queries := #[{
+      range := extent
+      hover := .ok (some ⟨"markdown", "defined in `/home/alice/proj/sample.rs:1`"⟩)
+      definitions := .failed "lookup failed in file:///home/alice/proj/sample.rs" }] }
+  let cleaned := sanitizeSourceSnapshot source
+  check (cleaned.uri == source.uri) "sanitizeSourceSnapshot should preserve structured URI"
+  check (cleaned.tokens matches .failed "failed at sample.rs:1") "sanitizeSourceSnapshot missed token failure"
+  check (cleaned.diagnostics[0]?.any (·.message == "error in sample.rs:1:2")) "sanitizeSourceSnapshot missed diagnostic"
+  check (cleaned.queries[0]?.any fun q => match q.hover, q.definitions with
+    | .ok (some h), .failed defErr => h.text == "defined in `sample.rs:1`" && defErr == "lookup failed in sample.rs"
+    | _, _ => false) "sanitizeSourceSnapshot missed query hover or definition error"
+  let req : Request := {
+    key := "k", context := "demo", kind := .code, text := "foo"
+    origins := #[⟨"file:///home/alice/proj/Book.lean", 0, 0⟩] }
+  let defTarget : DefinitionTarget := {
+    uri := "file:///home/alice/proj/def.rs", range := extent, selectionRange := extent }
+  let relatedLoc : Lsp.Location := { uri := "file:///home/alice/B.lean", range := extent }
+  let rawBundle : Bundle := {
+    contexts := #[{
+      key := "demo", languageId := "rust", diagnosticCoverage := "full from /home/alice/proj/Cargo.toml", completion := .null
+      generatedDiagnostics := #[{
+        range := extent, message := "ctx at /home/alice/proj/env.rs:5"
+        relatedInformation? := some #[{ location := relatedLoc, message := "related ctx /home/alice/C.lean:2" }] }] }]
+    requests := #[{
+      request := req, languageId := "rust"
+      tokens := .failed "tok at /home/alice/proj/sample.rs:1"
+      diagnostics := #[{
+        range := extent, message := "diag at /home/alice/proj/sample.rs:2"
+        relatedInformation? := some #[{ location := relatedLoc, message := "see /home/alice/B.lean:7" }] }]
+      queries := #[{
+        range := extent
+        hover := .ok (some ⟨"markdown",
+          "Opened **/home/alice/Book.lean** and [See docs](/home/alice/Secret.lean) and /home[/alice](https://docs.example)/Split.lean:9"⟩)
+        definitions := .ok #[defTarget] }] }] }
+  let cleanBundle := sanitizeBundle rawBundle
+  let serialized ← IO.ofExcept cleanBundle.toJsonString
+  check (cleanBundle.requests[0]?.any fun s =>
+      s.request == req &&
+      (s.tokens matches .failed "tok at sample.rs:1") &&
+      s.diagnostics[0]?.any (fun d =>
+        d.message == "diag at sample.rs:2" &&
+        d.relatedInformation?.any fun infos =>
+          infos.size == 1 && infos[0]!.location == relatedLoc && infos[0]!.message == "see B.lean:7") &&
+      s.queries[0]?.any fun q =>
+        (q.hover matches .ok (some ⟨"markdown", "Opened **Book.lean** and See docs and Split.lean:9"⟩)) &&
+        match q.definitions with | .ok defs => defs == #[defTarget] | _ => false)
+    "sanitizeBundle did not sanitize Markdown hover or relatedInformation while preserving request and structured locations"
+  check (cleanBundle.contexts[0]?.any fun c =>
+      c.diagnosticCoverage == "full from Cargo.toml" &&
+      c.generatedDiagnostics[0]?.any fun d =>
+        d.message == "ctx at env.rs:5" &&
+        d.relatedInformation?.any fun infos =>
+          infos.size == 1 && infos[0]!.location == relatedLoc && infos[0]!.message == "related ctx C.lean:2")
+    "sanitizeBundle did not sanitize context diagnosticCoverage, generatedDiagnostics, or relatedInformation"
+  check (!serialized.contains "Secret.lean" && !serialized.contains "see /home/alice/" &&
+      !serialized.contains "Opened **/home/alice/" && serialized.contains "Opened **Book.lean**" &&
+      serialized.contains "see B.lean:7")
+    s!"serialized sanitizeBundle leaked host path or lost sanitized text: {serialized}"
+
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."
   validationChecks
+  sanitizationChecks
   referenceOriginChecks sourceRoot
   snapshotHtmlChecks
   hoverRenderingChecks
@@ -629,25 +936,29 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let html ← IO.FS.readFile (shiftedOutput / "html-single/index.html")
   check ((html.splitOn s!"sample warning (source line {origin.line + 1})").length > 1)
     "rendered diagnostic kept the previous authored line number"
-  -- Verify externalLink wired through Manual.enrich (with local links taking precedence).
+  -- Verify externalLink and host-path sanitization wired through Manual.enrich.
   let externalTarget : DefinitionTarget := {
-    uri := "file:///external/Lib.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
+    uri := "file:///home/alice/external/Lib.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
   let localTarget : DefinitionTarget := {
-    uri := "file:///workspace/Local.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
+    uri := "file:///home/alice/workspace/Local.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
   let docRequests ← IO.ofExcept (collect resolveUnicode document.toPart)
   let #[docCode, docRef] := docRequests | throw (IO.userError "expected code and reference in document")
   let externalBundle : Bundle := {
     contexts := #[{
-      key := "demo", languageId := "mock", diagnosticCoverage := "fixture"
-      completion := .null, generatedDiagnostics := #[] }]
+      key := "demo", languageId := "mock", diagnosticCoverage := "fixture at /home/alice/env/Profile.thy"
+      completion := .null
+      generatedDiagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, message := "generated in /home/alice/env/Setup.thy:4" }] }]
     requests := #[
-      { request := docCode, languageId := "mock", tokens := .ok #[], diagnostics := #[]
+      { request := docCode, languageId := "mock", tokens := .ok #[]
+        diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, message := "code error at /home/alice/proj/Book.thy:9:2" }]
         queries := #[{
-          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩, hover := .ok none
+          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩
+          hover := .ok (some ⟨"markdown", "from **/home/alice/external/Lib.thy** and “/home/alice/external/Lib.thy:12”"⟩)
           definitions := .ok #[externalTarget], localTargets := #[] }] },
       { request := docRef, languageId := "mock", tokens := .ok #[], diagnostics := #[]
         queries := #[{
-          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩, hover := .ok none
+          range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩
+          hover := .failed "hover failed in file:///home/alice/workspace/Local.thy"
           definitions := .ok #[localTarget], localTargets := #[docCode.key] }] }] }
   let resolveExternal (target : DefinitionTarget) : Option String :=
     if target.uri == externalTarget.uri then some "https://docs.example/Lib#def"
@@ -657,13 +968,28 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
     enrich resolveUnicode externalBundle document.toPart (externalLink := resolveExternal)
   let externalOut := output / "external"
   let code ← manualMain externalPart (options := []) (config := {
-    destination := externalOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
-  check (code == 0) "external-link Manual HTML generation failed"
+    destination := externalOut, emitTeX := true, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (code == 0) "external-link Manual HTML and TeX generation failed"
   let externalHtml ← IO.FS.readFile (externalOut / "html-single/index.html")
+  let externalDocs ← IO.FS.readFile (externalOut / "html-single/-verso-docs.json")
+  let externalTex ← IO.FS.readFile (externalOut / "tex/main.tex")
   check (externalHtml.contains "href=\"https://docs.example/Lib#def\"")
     "Manual.enrich did not render resolved externalLink URL"
   check (!externalHtml.contains "https://docs.example/Local#shadowed")
     "Manual.enrich let externalLink override a resolved local target"
+  check (externalHtml.contains "code error at Book.thy:9:2" &&
+      externalHtml.contains "generated in Setup.thy:4" &&
+      externalHtml.contains "fixture at Profile.thy")
+    "Manual rendering did not sanitize diagnostic or context coverage basenames"
+  check (externalDocs.contains "<strong>Lib.thy</strong>" && externalDocs.contains "“Lib.thy:12”" &&
+      externalDocs.contains "hover failed in Local.thy")
+    "Manual rendering did not sanitize bold, curly-quoted, or feature-failure hover text"
+  check (!externalHtml.contains "/home/alice/" && !externalDocs.contains "/home/alice/" &&
+      !externalTex.contains "/home/alice/")
+    "Manual rendering leaked host filesystem path into HTML, hover table, or TeX"
+  check (externalTex.contains "code error at Book.thy:9:2" &&
+      externalTex.contains "fixture at Profile.thy")
+    "Manual TeX rendering did not emit sanitized diagnostic or coverage basenames"
   let strippedPart ← IO.ofExcept <| enrich resolveUnicode externalBundle externalPart
   let strippedOut := output / "external-stripped"
   let code ← manualMain strippedPart (options := []) (config := {

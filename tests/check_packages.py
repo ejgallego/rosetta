@@ -32,6 +32,14 @@ import LeanChapter
 open VersoRosetta
 
 #check VersoRosetta.snapshotHtml
+#check VersoRosetta.pendingCodeRequest
+#check VersoRosetta.AuthoredSource
+#check VersoRosetta.sourceContentHash
+#check VersoRosetta.sanitizeDiagnosticText
+#check VersoRosetta.sanitizeSnapshot
+#check VersoRosetta.sanitizeSourceSnapshot
+#check VersoRosetta.sanitizeContextObservation
+#check VersoRosetta.sanitizeBundle
 
 def main : IO Unit := do
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
