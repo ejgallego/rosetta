@@ -4,10 +4,10 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 import Rosetta.Document
+import VersoRosetta.Sanitize
 import MD4Lean
 import Verso.Doc.Html
 import Verso.Doc.TeX
-import Verso.Output.Html.Entities
 
 namespace VersoRosetta
 open Lean Verso Rosetta
@@ -68,21 +68,17 @@ private def tokenClass (kind : String) : String :=
   | "comment" => "lsp-comment"
   | _ => "lsp-token"
 
--- Keep raw HTML disabled; also omit MD_FLAG_TABLES because pinned MD4Lean aborts on header-only tables.
-private def hoverMarkdownFlags : UInt32 :=
-  MD4Lean.MD_FLAG_NOHTML ||| MD4Lean.MD_FLAG_STRIKETHROUGH
-
 private def stripTrailingNewline (text : String) : String :=
   if text.endsWith "\n" then (text.dropEnd 1).copy else text
 
 mutual
-  -- Untrusted hover Markdown renders links and images as plain text rather than live URLs.
+  -- Input AST is already normalized, URL-stripped, and host-path-sanitized by `parseSanitizedMarkdown?`.
   private partial def renderMarkdownText : MD4Lean.Text → Html
     | .normal s => .text s
     | .nullchar => .text "\uFFFD"
     | .br _ => Html.element "br" #[] .empty
     | .softbr _ => .text "\n"
-    | .entity e => .text (Verso.Output.Html.decodeEntity? e |>.getD e)
+    | .entity e => .text e
     | .em xs => Html.element "em" #[] (renderMarkdownTexts xs)
     | .strong xs => Html.element "strong" #[] (renderMarkdownTexts xs)
     | .del xs => Html.element "del" #[] (renderMarkdownTexts xs)
@@ -119,24 +115,24 @@ private def hoverBox (body : Html) : Html :=
   Html.element "div" #[("class", "lsp-hover")] body
 
 private def markdownHover (text : String) : Option Html :=
-  -- Replace U+0000 before calling MD4Lean: CommonMark maps NUL to U+FFFD,
-  -- and pinned MD4Lean mishandles NUL inside code blocks and code spans.
-  let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n" |>.replace "\x00" "\uFFFD"
-  if normalized.trimAscii.isEmpty then none
-  else match MD4Lean.parse normalized hoverMarkdownFlags with
+  if text.trimAscii.isEmpty then none
+  else match parseSanitizedMarkdown? text with
     | some doc =>
       if doc.blocks.isEmpty then none
       else some (hoverBox (.seq (doc.blocks.map renderMarkdownBlock)))
-    | none => some (hoverBox (Html.element "pre" #[] (.text text)))
+    | none =>
+      let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n" |>.replace "\x00" "\uFFFD"
+      some (hoverBox (Html.element "pre" #[] (.text (sanitizeDiagnosticText normalized))))
 
 private def hoverContent (query : QuerySnapshot) (isReference : Bool) : Option Html := do
   let content := match query.hover with
     | .ok (some hover) =>
       if hover.format == "markdown" then markdownHover hover.text
       else if hover.text.isEmpty then none
-      else some (hoverBox (Html.element "pre" #[] (.text hover.text)))
+      else some (hoverBox (Html.element "pre" #[] (.text (sanitizeDiagnosticText hover.text))))
     | .ok none | .unsupported => none
-    | .failed message => some (Html.element "p" #[] (.text s!"Hover unavailable: {message}"))
+    | .failed message =>
+      some (Html.element "p" #[] (.text s!"Hover unavailable: {sanitizeDiagnosticText message}"))
   let footer := match query.definitions with
     | .ok targets =>
       if targets.size > 1 then some s!"Multiple definition targets: {targets.size}"
@@ -144,7 +140,7 @@ private def hoverContent (query : QuerySnapshot) (isReference : Bool) : Option H
       else if isReference && content.isNone then some "Definition found"
       else none
     | .unsupported => if isReference then some "Definition lookup unsupported" else none
-    | .failed message => some s!"Definition lookup failed: {message}"
+    | .failed message => some s!"Definition lookup failed: {sanitizeDiagnosticText message}"
   if let some footer := footer then
     return content.getD .empty ++ Html.element "p" #[] (.text footer)
   content
@@ -206,7 +202,7 @@ def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapsh
 private def diagnosticList (diagnostics : Array Lsp.Diagnostic) (whereText : Lsp.Diagnostic → String) : Html :=
   if diagnostics.isEmpty then .empty else
     Html.element "ul" #[("class", "lsp-diagnostics")] <| .seq <| diagnostics.map fun diagnostic =>
-      Html.element "li" #[] (.text (diagnostic.message ++ whereText diagnostic))
+      Html.element "li" #[] (.text (sanitizeDiagnosticText diagnostic.message ++ whereText diagnostic))
 
 def diagnosticsHtml (snapshot : RequestSnapshot) : Html :=
   diagnosticList snapshot.diagnostics fun diagnostic =>
@@ -220,7 +216,7 @@ private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
     | none => "Not analyzed"
     | some (.ok _) => ""
     | some .unsupported => "Highlighting unsupported"
-    | some (.failed message) => s!"Highlighting failed: {message}"
+    | some (.failed message) => s!"Highlighting failed: {sanitizeDiagnosticText message}"
   return Html.element "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
     if status.isEmpty then .empty else Html.element "p" #[("class", "lsp-status")] (.text status),
     Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← source),

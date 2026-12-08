@@ -346,3 +346,28 @@ Automatic keys hash the module, context, kind and exact text into a compact
 digest plus occurrence index. Generated HTML tag hints for `lspCode` and
 `lspRef` now hash the logical key (`rosetta-<hash>`), so previously published
 `#rosetta-...` fragment URLs change after regeneration.
+
+## Host-path sanitization, stale-source verification, and custom code blocks
+
+- Downstream Verso code-block extensions can call
+  `VersoRosetta.pendingCodeRequest config contents` instead of duplicating
+  deindentation line-map and authored-source logic.
+- `PendingRequest.sourceModule? : Option Name` is replaced by
+  `PendingRequest.source? : Option AuthoredSource`, pairing the module name with
+  a 64-bit `sourceContentHash` (CRLF-normalized to match Lean's `FileMap`).
+  `VersoRosetta.resolveModuleSources` reads each referenced Lean file once and
+  rejects stale or modified sources whose content hash differs from the compiled
+  module, as well as conflicting hashes for the same module. Rebuild Manuals
+  compiled with the previous `PendingRequest` format; test fixtures that
+  previously created placeholder `.lean` files must match the compiled content
+  hash.
+- Host filesystem paths are stripped automatically at the rendering boundary in
+  `Render.lean` and `Manual.lean` (`codeHtml`, `referenceHtml`, `snapshotHtml`,
+  `diagnosticsHtml`, and Manual HTML/TeX output), with Markdown hovers parsed
+  via `MD4Lean` (dropping untrusted link/image targets) and sanitized across
+  inline formatting, entity, and code boundaries. Stored snapshots in
+  `Payload.analyzed` remain unmodified. Callers that want sanitized data before
+  saving bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
+  `sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`
+  (which also sanitize `diagnostic.relatedInformation` messages and re-serialize
+  Markdown hovers as sanitized CommonMark).
