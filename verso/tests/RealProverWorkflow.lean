@@ -3,7 +3,7 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import RosettaWorkflow.Support
+import WorkflowSupport
 import RosettaProverProfiles
 
 open Lean Rosetta Rosetta.ProverProfiles Verso Verso.Doc Verso.Genre.Manual VersoRosetta
@@ -17,7 +17,7 @@ pub fn step(n: u64) -> u64 { n + 1 }
 pub fn example() -> u64 { /* 😀 */ step(2) }
 ```
 
-The function {lspRef "reference" "step" (context := "rust")}[] is defined in the block above.
+The function {lspRef "reference" (context := "rust")}[`step`] is defined in the block above.
 :::::::
 
 #docs (Genre.Manual) rocqChapter "Rocq" :=
@@ -28,7 +28,7 @@ Example step_two : step 2 = 3.
 Proof. reflexivity. Qed.
 ```
 
-The definition {lspRef "reference" "step" (context := "rocq")}[] is checked by Rocq.
+The definition {lspRef "reference" (context := "rocq")}[`step`] is checked by Rocq.
 :::::::
 
 private def page (title file : String) : Part Genre.Manual := {

@@ -320,3 +320,29 @@ individual project files.
 Remove raw `--offset-encoding` settings from clangd client arguments. The
 clangd client builder selects UTF-16, and incompatible encodings reported
 during initialization produce `ClientError.protocol`.
+
+
+## Verso authoring and rendering
+
+Move the written reference from the role arguments into its body, for example
+`` {lspRef "ref" (context := "rust")}[`step`] ``. Existing explicit keys keep
+their logical identity. For a new keyless request, omit the string argument on
+either `lspCode` or `lspRef` in a named Lean module (unnamed virtual buffers
+such as `_stdin` still require an explicit key). Omitting a previously explicit
+key requires a new bundle. Automatic keys survive checkout moves and prose shifts. Editing the
+snippet or changing its index among identical keyless snippets changes its key.
+
+The Rust, Rocq and Isabelle workflow harnesses live under `verso/tests/`.
+Their Lake executable names are unchanged. `verso/examples/WorkflowMain.lean`
+calls `VersoRosetta.resolveModuleSources`, `Rosetta.Bundle.toJsonString`, and
+`Rosetta.Bundle.parseJson` directly.
+
+`VersoRosetta.enrich` and the HTML renderers accept `externalLink` after their
+existing arguments. It provides a URL for a unique definition when no local URL
+resolves, while keeping saved bundles renderer-neutral. Markdown hovers use
+`MD4Lean` CommonMark rendering (with raw HTML disabled and links/images rendered
+as plain text), while plain-text hovers retain their original whitespace.
+Automatic keys hash the module, context, kind and exact text into a compact
+digest plus occurrence index. Generated HTML tag hints for `lspCode` and
+`lspRef` now hash the logical key (`rosetta-<hash>`), so previously published
+`#rosetta-...` fragment URLs change after regeneration.

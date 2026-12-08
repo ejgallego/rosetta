@@ -60,12 +60,12 @@ def check_reference(page, item, screenshots, index):
     page.mouse.move(0, 0)
     hover.hover()
     tooltip = page.locator("[id=" + json.dumps(popper_id) + "]").locator(
-        '.tippy-box[data-theme~="verso-rosetta"] .lsp-hover-content:visible'
+        '.tippy-box[data-theme~="verso-rosetta"]'
     )
     tooltip.wait_for(state="visible")
-    text = tooltip.text_content()
-    # The browser strips a single leading newline when parsing text in <pre>.
-    assert text == item["hover"].removeprefix("\n"), (item, text)
+    sections = tooltip.locator(".lsp-hover > :not(hr)")
+    text = "\n".join(sections.all_text_contents())
+    assert text == item["hover"], (item, text)
     # Move off the interactive tooltip before clicking the actual anchor.
     page.mouse.move(0, 0)
     tooltip.wait_for(state="hidden")

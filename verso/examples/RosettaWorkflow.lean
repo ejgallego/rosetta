@@ -3,7 +3,8 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import RosettaWorkflow.Support
+import VersoRosetta
+import Rosetta
 
 open Lean Rosetta Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -12,11 +13,11 @@ namespace RosettaWorkflow
 -- Compilation records requests; it performs no prover IO.
 #docs (Genre.Manual) chapter "Foreign code" :=
 :::::::
-```lspCode "body" (context := "demo")
+```lspCode (context := "demo")
 def sample := 1
 ```
 
-The reference {lspRef "reference" "sample" (context := "demo")}[] resolves in the same context.
+The reference {lspRef (context := "demo")}[`sample`] resolves in the same context.
 :::::::
 
 /-- Repeated inclusions share analysis, but each occurrence gets its own HTML ID. -/
@@ -58,7 +59,9 @@ def analyzeDocument (resolveSource : SourceResolver) (server : System.FilePath) 
     analyze #[profile] requests
 
 /-- Attach saved analysis to the compiled document and run Verso's Manual renderer. -/
-def render (resolveSource : SourceResolver) (bundle : Bundle) (output : System.FilePath) : IO UInt32 :=
-  renderDocument resolveSource bundle document output
+def render (resolveSource : SourceResolver) (bundle : Bundle) (output : System.FilePath) : IO UInt32 := do
+  let enriched ← IO.ofExcept <| enrich resolveSource bundle document
+  manualMain enriched (options := []) (config := {
+    destination := output, emitHtmlSingle := .immediately, emitHtmlMulti := .immediately, features := {} })
 
 end RosettaWorkflow

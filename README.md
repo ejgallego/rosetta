@@ -112,12 +112,14 @@ With the defaults it loads the built `HOL` session and imports `Main`. Write
 theory commands in `lspCode` using LF or CRLF and omit the outer
 `theory … begin … end`. For Pure theories, set `logic := "Pure"` and
 `imports := #["Pure"]`.
-In `lspRef`, write a fact name such as `HOL.if_True` for a `thm` query, or set
+Write a fact as an `lspRef` role body, for example
+`` {lspRef (context := "isabelle")}[`HOL.if_True`] ``, for a `thm` query. Set
 `termReferences := true` for term expressions such as `Suc`. The profile
 generates a fresh theory overlay and uses Isabelle's semantic decorations,
 hover, definitions and diagnostics to produce a replayable `Bundle`.
 
-The opt-in Linux acceptance runs the live profile and replays its saved bundle
+The opt-in [Linux acceptance harness](verso/tests/IsabelleWorkflow.lean)
+runs the live profile and replays its saved bundle
 through `VersoRosetta.enrich` and Manual HTML rendering with an empty `PATH`.
 
 ```sh

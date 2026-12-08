@@ -29,15 +29,19 @@ srcDir = "examples"
 root = "WorkflowMain"
 
 [[lean_lib]]
+name = "WorkflowSupport"
+srcDir = "tests"
+
+[[lean_lib]]
 name = "RealProverWorkflow"
-srcDir = "examples"
+srcDir = "tests"
 
 [[lean_exe]]
 name = "real-verso-workflow"
-srcDir = "examples"
+srcDir = "tests"
 root = "RealWorkflowMain"
 
 [[lean_exe]]
 name = "isabelle-verso-workflow"
-srcDir = "examples"
+srcDir = "tests"
 root = "IsabelleWorkflow"

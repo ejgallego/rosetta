@@ -65,7 +65,7 @@ command](../README.md#c-and-c-with-clangd).
 
 ## Real Rust and Rocq acceptance
 
-[RealProverWorkflow.lean](examples/RealProverWorkflow.lean) uses the optional
+[RealProverWorkflow.lean](tests/RealProverWorkflow.lean) uses the optional
 `RosettaProverProfiles` library for rust-analyzer and coq-lsp. A code block and
 an explicit reference for each prover occur on two pages. Acceptance requires
 hover and definition results for the references, Rust semantic tokens, and no
@@ -107,9 +107,9 @@ lake exe real-verso-workflow analyze /path/to/rust-analyzer /path/to/coq-lsp \
 lake exe real-verso-workflow replay _out/live/analysis.json _out/replayed
 ```
 
-The example expects `src/lib.rs` and `Probe.v` to be project members. The mock
-and real examples share bundle IO and rendering in
-[RosettaWorkflow/Support.lean](examples/RosettaWorkflow/Support.lean).
+The harness expects `src/lib.rs` and `Probe.v` to be project members. The
+test harnesses share bundle IO and rendering in
+[WorkflowSupport.lean](tests/WorkflowSupport.lean).
 
 To pin the bridge from a Lean Lake configuration:
 
@@ -123,7 +123,25 @@ parent directory within the Git checkout. For local development use
 `require «verso-rosetta» from "/path/to/rosetta/verso"`.
 
 `import VersoRosetta` registers the experimental `lspCode` block and `lspRef`
-role for Manual documents. Resolve the authored Lean modules using the current
+role for Manual documents. Pass a context and optionally an explicit key:
+
+~~~text
+```lspCode (context := "rust")
+fn step(x: i32) -> i32 { x + 1 }
+```
+
+See {lspRef (context := "rust")}[`step`].
+See {lspRef "step-reference" (context := "rust")}[step].
+~~~
+
+A reference body takes one nonempty, single-line code or plain-text inline.
+Inline code keeps literal quotes and prover escapes such as `\<forall>`.
+Automatic keys hash the Lean module, context, kind and exact text and append the
+occurrence index among matching keyless snippets. Moving a checkout or editing
+surrounding prose preserves them. Use explicit keys for identities that should
+survive edits to their snippets.
+
+Resolve the authored Lean modules using the current
 absolute Lake source directories, then use the same resolver for collection and
 enrichment.
 
@@ -141,18 +159,18 @@ these modules across checkouts and `srcDir` changes with
 directories. Each referenced module must have a unique source within those
 directories. Synthetic buffers use a non-file URI.
 
-Logical `(context, key)` identities cannot collide through punctuation. Repeated
-inclusions share snapshots and receive distinct Verso IDs. Definition links use
-Verso's page registry and select the first rendered occurrence, including in
-multi-page output. The renderer remains usable by other genres through explicit
-ID attributes and a local-link resolver.
+Repeated inclusions share snapshots and receive distinct Verso IDs. Definition
+links use Verso's page registry and select the first rendered occurrence,
+including in multi-page output. Pass `externalLink` to `VersoRosetta.enrich` or
+the generic renderers to map a unique definition target to an application URL
+when no local target resolves. Markdown hovers parse CommonMark (with strikethrough) via `MD4Lean`, keeping raw
+HTML disabled and rendering links and images as plain text.
 
 The workflow examples validate bundle JSON with `Rosetta.Bundle.toJsonString`
 and `Rosetta.Bundle.parseJson`. Saved bundles use revision 2. Regenerate older
-bundles. Replay matches exact
-requests, including resolved authored file URIs. Regenerate the bundle when
-moving to a different authored URI. Replay does not verify external project
-freshness. Profiles may record caller-owned provenance for review.
+bundles. Replay matches the request key, context, kind and exact text and
+uses the current authored URI and lines. Profiles may record caller-owned
+provenance for review. Callers remain responsible for external project freshness.
 
 Run the checkout and `srcDir` artifact-cache regressions from a clean commit with
 `python3 verso/tests/check_artifact_relocation.py`.

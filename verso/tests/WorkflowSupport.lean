@@ -8,7 +8,7 @@ import Rosetta
 
 open Lean Rosetta Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
-namespace RosettaWorkflow
+namespace WorkflowSupport
 
 def saveBundle (file : System.FilePath) (bundle : Bundle) : IO Unit := do
   IO.FS.writeFile file (← IO.ofExcept bundle.toJsonString)
@@ -17,10 +17,10 @@ def loadBundle (file : System.FilePath) : IO Bundle := do
   let text ← IO.FS.readFile file
   IO.ofExcept <| (Bundle.parseJson text).mapError fun error => s!"{file}: {error}"
 
-/-- Resolve the example modules using the examples' Lake source directory. -/
-def exampleSourceResolver (document : Part Genre.Manual) : IO SourceResolver := do
-  let dir ← IO.FS.realPath "examples"
-  IO.ofExcept (← (resolveModuleSources #[dir] document).run)
+/-- Resolve a document using the caller's Lake source directories. -/
+def sourceResolver (dirs : Array System.FilePath) (document : Part Genre.Manual) : IO SourceResolver := do
+  let dirs ← dirs.mapM IO.FS.realPath
+  IO.ofExcept (← (resolveModuleSources dirs document).run)
 
 /-- Offline rendering consults only saved evidence and compiled requests. -/
 def renderDocument (resolveSource : SourceResolver) (bundle : Bundle) (document : Part Genre.Manual)
@@ -30,4 +30,4 @@ def renderDocument (resolveSource : SourceResolver) (bundle : Bundle) (document 
     destination := output, emitHtmlSingle := .immediately, emitHtmlMulti := .immediately
     features })
 
-end RosettaWorkflow
+end WorkflowSupport
