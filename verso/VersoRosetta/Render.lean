@@ -75,16 +75,11 @@ private def hoverContent (query : QuerySnapshot) : Html :=
     | .failed message => Html.element "p" #[] (.text s!"Definition lookup failed: {message}")
   content ++ definitions
 
-/-- Render source from ranged overlays without encoding foreign identifiers as
-Lean constants. Hover HTML is escaped before entering Verso's shared table. -/
-def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
-    (localLink : String → Option String := fun _ => none) :
-    Code.HighlightHtmlM g Html := do
+private def rangedSourceHtml {g : Doc.Genre} (text : String) (tokens? : Option (Outcome (Array SemanticSpan)))
+    (queries : Array QuerySnapshot) (diagnostics : Array Lsp.Diagnostic)
+    (localLink : String → Option String := fun _ => none) : Code.HighlightHtmlM g Html := do
   let mut boundaries := #[0, text.utf8ByteSize]
-  let tokens := snapshot?.map (fun snapshot => match snapshot.tokens with
-    | .ok tokens => tokens | _ => #[]) |>.getD #[]
-  let queries := snapshot?.map (·.queries) |>.getD #[]
-  let diagnostics := snapshot?.map (·.diagnostics) |>.getD #[]
+  let tokens := match tokens? with | some (.ok spans) => spans | _ => #[]
   let sourceIndex := SourceIndex.ofString text
   -- Convert each overlay exactly once; the sweep below uses only byte ranges.
   let withBytes := fun (range : Lsp.Range) => sourceIndex.byteRange? range
@@ -121,32 +116,54 @@ def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapsh
     out := out ++ span
   return out
 
+/-- Render source from ranged overlays without encoding foreign identifiers as
+Lean constants. Hover HTML is escaped before entering Verso's shared table. -/
+def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
+    (localLink : String → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
+  rangedSourceHtml text (snapshot?.map (·.tokens)) (snapshot?.map (·.queries) |>.getD #[])
+    (snapshot?.map (·.diagnostics) |>.getD #[]) localLink
+
+private def diagnosticList (diagnostics : Array Lsp.Diagnostic) (whereText : Lsp.Diagnostic → String) : Html :=
+  if diagnostics.isEmpty then .empty else
+    Html.element "ul" #[("class", "lsp-diagnostics")] <| .seq <| diagnostics.map fun diagnostic =>
+      Html.element "li" #[] (.text (diagnostic.message ++ whereText diagnostic))
+
 def diagnosticsHtml (snapshot : RequestSnapshot) : Html :=
-  if snapshot.diagnostics.isEmpty then .empty else
-    Html.element "ul" #[("class", "lsp-diagnostics")] <| .seq <| snapshot.diagnostics.map fun diagnostic =>
-      let origin := (snapshot.request.authoredLocations diagnostic.range).toOption.bind (·[0]?)
-      let whereText := origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
-      Html.element "li" #[] (.text (diagnostic.message ++ whereText))
+  diagnosticList snapshot.diagnostics fun diagnostic =>
+    let origin := (snapshot.request.authoredLocations diagnostic.range).toOption.bind (·[0]?)
+    origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
+
+private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
+    (tokens? : Option (Outcome (Array SemanticSpan))) (diagnostics : Html)
+    (attrs : Array (String × String)) : Code.HighlightHtmlM g Html := do
+  let status := match tokens? with
+    | none => "Not analyzed"
+    | some (.ok _) => ""
+    | some .unsupported => "Highlighting unsupported"
+    | some (.failed message) => s!"Highlighting failed: {message}"
+  return Html.element "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
+    if status.isEmpty then .empty else Html.element "p" #[("class", "lsp-status")] (.text status),
+    Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← source),
+    diagnostics]
 
 def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
-    Code.HighlightHtmlM g Html := do
-  let status := match snapshot? with
-    | none => "Not analyzed"
-    | some snapshot =>
-      match snapshot.tokens with
-      | .ok _ => ""
-      | .unsupported => "Highlighting unsupported"
-      | .failed message => s!"Highlighting failed: {message}"
-  return Html.element "section" (attrs ++ #[("class", "lsp-panel")]) <| .seq #[
-    if status.isEmpty then .empty else Html.element "p" #[("class", "lsp-status")] (.text status),
-    Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← sourceHtml text snapshot? localLink),
-    snapshot?.map diagnosticsHtml |>.getD .empty]
+    Code.HighlightHtmlM g Html :=
+  panelHtml (sourceHtml text snapshot? localLink) (snapshot?.map (·.tokens))
+    (snapshot?.map diagnosticsHtml |>.getD .empty) attrs
 
 def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none) :
     Code.HighlightHtmlM g Html := do
   return Html.element "code" (attrs ++ #[("class", "hl lsp lsp-reference")])
     (← sourceHtml text snapshot? localLink)
+
+/-- Render a standalone workspace slice with diagnostics numbered in the original file. -/
+def snapshotHtml {g : Doc.Genre} (snapshot : SourceSnapshot) (attrs : Array (String × String) := #[]) :
+    Code.HighlightHtmlM g Html :=
+  let tokens? := some snapshot.tokens
+  panelHtml (rangedSourceHtml snapshot.text tokens? snapshot.queries snapshot.diagnostics) tokens?
+    (diagnosticList snapshot.diagnostics fun diagnostic =>
+      s!" (line {snapshot.range.start.line + diagnostic.range.start.line + 1})") attrs
 
 end VersoRosetta

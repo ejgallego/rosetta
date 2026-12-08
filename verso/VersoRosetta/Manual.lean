@@ -123,7 +123,7 @@ private def Payload.intent : Payload → PendingRequest
 private def Payload.toRequest (payload : Payload) (resolveSource : SourceResolver) : Except String Request := do
   let request ← payload.intent.toRequest resolveSource
   if let .analyzed _ snapshot := payload then
-    unless snapshot.request == request do throw s!"analysis request changed: {request.key}"
+    unless snapshot.request.sameContent request do throw s!"analysis request changed: {request.key}"
   return request
 
 def Payload.snapshot? : Payload → Option RequestSnapshot
@@ -426,12 +426,21 @@ def collect (resolveSource : SourceResolver) (part : Part Manual) : Except Strin
 def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual) :
     Except String (Part Manual) := do
   bundle.validate
-  let action := mapPartM (m := StateT (Std.HashSet String) (Except String)) (fun payload => do
+  let byKey := bundle.requests.foldl (init := ({} : Std.HashMap String RequestSnapshot))
+    fun map snapshot => map.insert snapshot.request.key snapshot
+  let action := mapPartM (m := StateT (Std.HashMap String Request) (Except String)) (fun payload => do
     let request ← payload.toRequest resolveSource
-    let snapshot ← bundle.find request
-    modify (·.insert request.context)
+    if let some previous := (← get)[request.key]? then
+      unless previous == request do throw s!"conflicting request identity: {request.key}"
+    else
+      modify (·.insert request.key request)
+    let some snapshot := byKey[request.key]?
+      | throw s!"missing analysis for {request.key}"
+    let snapshot ← snapshot.bind request
     return Payload.analyzed payload.intent snapshot) part
-  let (part, usedContexts) ← action.run {}
+  let (part, seen) ← action.run {}
+  let usedContexts := seen.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
+    contexts.insert request.context
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun
     | .other container _ => container.name != ``Block.lspContexts

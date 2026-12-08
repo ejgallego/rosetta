@@ -182,6 +182,25 @@ def compose (pieces : Array Piece) : Except String Projection := do
     text := text ++ content
   return { segments, index := SourceIndex.ofString text }
 
+/-- Project a single validated range of an existing `SourceIndex` without
+copying or re-indexing the surrounding document text. -/
+def Projection.slice (docIndex : SourceIndex) (uri : String) (range : Lsp.Range) :
+    Except String (Projection × SourceIndex) := do
+  let some (start, stop) := docIndex.byteRange? range
+    | throw "snapshot range is outside the document or has an invalid UTF-16 boundary"
+  let sliceText := String.Pos.Raw.extract docIndex.text ⟨start⟩ ⟨stop⟩
+  let sliceIndex := SourceIndex.ofString sliceText
+  let mut segments := #[]
+  if start > 0 then
+    segments := segments.push { start := 0, stop := start, origin? := none }
+  segments := segments.push {
+    start, stop
+    origin? := some ({ uri, source := sliceIndex, range := sliceIndex.fullRange }, 0) }
+  let total := docIndex.text.utf8ByteSize
+  if stop < total then
+    segments := segments.push { start := stop, stop := total, origin? := none }
+  return ({ segments, index := docIndex }, sliceIndex)
+
 structure MappedRange where
   locations : Array SourceRange := #[]
   containsGenerated : Bool := false

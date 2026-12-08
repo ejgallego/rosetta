@@ -31,6 +31,8 @@ import DepChapter
 import LeanChapter
 open VersoRosetta
 
+#check VersoRosetta.snapshotHtml
+
 def main : IO Unit := do
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
   let leanDir ← IO.FS.realPath "../lean-dep/nested/modules/chapters"
@@ -96,6 +98,8 @@ def main():
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
+             "#check Rosetta.Request.sameContent\n#check Rosetta.SourceSnapshot.parseJson\n"
+             "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n#check Rosetta.snapshotSymbol\n"
              "#check Rosetta.AnalysisOverlay.static\n"
              "#check Rosetta.AnalysisOptions.queryTokenTypes\n", None),
             ("bridge", "verso-rosetta", CHECK_SIBLING_ORIGINS, "verso"),
