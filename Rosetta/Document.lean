@@ -153,6 +153,9 @@ private def validateEvidence (sourceIndex : SourceIndex) (tokens : Outcome (Arra
   for diagnostic in diagnostics do
     unless (sourceIndex.byteRange? diagnostic.range).isSome do
       throw "invalid snapshot-relative diagnostic range"
+    if let some fullRange := diagnostic.fullRange? then
+      unless (sourceIndex.byteRange? fullRange).isSome do
+        throw "invalid snapshot-relative diagnostic fullRange"
 
 /-- Validate the workspace range and the evidence relative to the captured text.
 A standalone slice has no request keys for local targets. -/

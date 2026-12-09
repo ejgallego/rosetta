@@ -456,3 +456,24 @@ Lean's `IO.Process.Child` (`tryWait` and `kill`):
 sanitized `RequestSnapshot` diagnostics (including `relatedInformation`) onto
 `Lean.MessageLog` and hovers onto `Verso.Hover.CustomHover` at exact authored
 spans for live editor integrations and custom Verso extensions.
+
+## Lean 4 prover profile
+
+- `Rosetta.Client.request` now also rejects `textDocument/*` methods (in
+  addition to `"textDocument"` params) without a versioned `Document` handle.
+- `Rosetta.Document.request` now validates top-level `params.{uri,version?}`
+  when `"textDocument"` is absent (while rejecting conflicting `"textDocument"`
+  plus top-level `"uri"`/`"version"`, explicit `"textDocument": null`, or
+  mismatched URI/version), allowing version-bound document RPCs such as Lean's
+  `textDocument/waitForDiagnostics`.
+- Diagnostic projection and bundle/snapshot validation now also project and
+  validate Lean's optional `Lsp.Diagnostic.fullRange?` in request/slice
+  coordinates (clearing `fullRange?` when it spans generated text or multiple
+  requests) so saved Lean diagnostics never retain combined-overlay line
+  numbers.
+- `Rosetta.ProverProfiles` adds `LeanConfig`, `leanClientConfig`,
+  `leanDiagnostics`, and `leanProfile` for analyzing Lean 4 blocks and `#check`
+  references via `lean --server` or `lake serve` (with optional `document?`
+  for fixed project members or virtual scratch overlays, optional `preamble`,
+  bare-CR rejection, `Lean.isIdFirst`/`Lean.isIdRest` dot-qualified reference
+  targeting, and `textDocument/waitForDiagnostics` completion).

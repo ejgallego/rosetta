@@ -131,23 +131,34 @@ private def Client.requestCore (client : Client) (method : String) (params? : Op
     if cancelOnWire then client.cancel id
     throw error
 
-/-- Workspace/session operation. Document operations require a versioned handle.
+/-- Workspace/session operation. Document operations (`"textDocument"` params or
+`textDocument/*` methods) require a versioned document handle.
 Return its result, or a structured server error retaining the code and data. -/
 def Client.request (client : Client) (method : String) (params : Json)
     (timeoutMs : Nat := client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) : EIO ClientError Json := do
   checkLifecycleMethod method
-  if (params.getObjVal? "textDocument").isOk then
+  if method.startsWith "textDocument/" || (params.getObjVal? "textDocument").isOk then
     throw <| ClientError.invalidInput "document requests require a document handle"
   client.requestCore method (some params) timeoutMs cancel?
 
-/-- Reject mismatched URIs and stale handles at both admission and delivery.
-The handle itself selects the owning client; it cannot be reused in another one. -/
+/-- Reject mismatched URIs, conflicting selectors, and stale handles at both
+admission and delivery. Checks `params.textDocument.{uri,version?}` when
+`"textDocument"` is present (rejecting top-level `"uri"` or `"version"`
+alongside it), or top-level `params.{uri,version?}` when absent (such as Lean's
+`textDocument/waitForDiagnostics`). The handle itself selects the owning client;
+it cannot be reused in another one. -/
 def Document.request (document : Document) (method : String) (params : Json)
     (timeoutMs : Nat := document.client.config.timeoutMs) (cancel? : Option Std.CancellationToken := none) : EIO ClientError Json := do
   checkLifecycleMethod method
-  unless (params.getObjVal? "textDocument" >>= (·.getObjValAs? String "uri")).toOption == some document.uri do
+  let target ← match params.getObjVal? "textDocument" with
+    | .ok td =>
+      if (params.getObjVal? "uri").isOk || (params.getObjVal? "version").isOk then
+        throw <| ClientError.invalidInput "document request cannot specify both textDocument and top-level uri/version"
+      pure td
+    | .error _ => pure params
+  unless (target.getObjValAs? String "uri").toOption == some document.uri do
     throw <| ClientError.invalidInput "request URI does not match document handle"
-  if let .ok raw := params.getObjVal? "textDocument" >>= (·.getObjVal? "version") then
+  if let .ok raw := target.getObjVal? "version" then
     let version ← EIO.ofExcept <| (fromJson? (α := Int) raw).mapError ClientError.invalidInput
     unless version == document.version do throw <| ClientError.invalidInput "request version does not match document handle"
   document.client.requestCore method (some params) timeoutMs cancel? (some (document.uri, document.version))
