@@ -159,7 +159,10 @@ private def parseLineStarts (key text lineStarts : String) : Except String (Arra
     positions := positions.push ⟨line, character⟩
   return positions
 
-private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceResolver) :
+/-- Convert a compiled `PendingRequest` into a concrete `Request` using the
+given `SourceResolver`. Validates authored source metadata, URI well-formedness,
+and line-start monotonicity. -/
+def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceResolver) :
     Except String Request := do
   let uri ← match pending.source? with
     | none => pure "authored:///<input>"

@@ -440,7 +440,37 @@ source-directory moves.
 
 Custom Verso code-block extensions can call `VersoRosetta.pendingCodeRequest`
 to build a `PendingRequest` using the same deindentation line map, authored
-source hash, and automatic key rules as `lspCode`.
+source hash, and automatic key rules as `lspCode`, and convert it into a
+`Request` via `PendingRequest.toRequest`.
+
+### Editor projection primitive
+
+`VersoRosetta.projectSnapshotToEditor request snapshot fallbackRef (sourceIndex? := none)`
+projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
+`Verso.Hover.CustomHover` `InfoTree` at exact authored source spans:
+
+- Checks `snapshot.matchesRequest request` first and silently returns if the
+  snapshot does not match the current request (guarding against live-edit
+  races).
+- Sanitizes diagnostics (including `relatedInformation`) and hovers via
+  `sanitizeSnapshot` before emitting them.
+- Maps diagnostic start and end positions directly through `request.origins` so
+  single-line, multiline, and newline-only spans resolve to exact authored
+  offsets (falling back to `fallbackRef` only if a range cannot be mapped).
+- Projects Markdown hovers directly and wraps plaintext hovers in a dynamic
+  backtick fence; Verso's Lean LSP `textDocument/hover` handler serves them
+  natively.
+- When projecting multiple snapshots in the same buffer, construct
+  `EditorSourceIndex.ofString (← getFileMap).source` once and pass it as
+  `sourceIndex?` to avoid rescanning the file for line offsets or bare CR
+  bytes.
+- Because Lean's `FileMap` splits lines only on LF, any bare CR (`\r`)
+  surviving in `FileMap.source` misaligns Lean's diagnostic and hover
+  coordinates against LSP clients; `projectSnapshotToEditor` suppresses spans
+  at or after the first surviving `\r`. Note an upstream Lean server limitation:
+  in live `lean --server`, `Watchdog` and `FileWorker` each apply `crlfToLf`,
+  reducing raw `\r\r\n` to `\n` before Rosetta receives `FileMap.source`. Use
+  standard LF or CRLF line endings.
 
 `VersoRosetta` strips host filesystem paths (`file:` URIs, multi-segment Unix
 absolute paths, Windows drive paths, and Windows UNC paths) at the rendering

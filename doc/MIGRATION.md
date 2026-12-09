@@ -448,3 +448,11 @@ Lean's `IO.Process.Child` (`tryWait` and `kill`):
   `resolveExecutable`, `toProverConfig`, `toProfiles`) and
   `analyzeIsabelleRequests`, sharing a single `isabelle vscode_server` session
   across fact and optional term contexts via `Rosetta.analyzeSharedSession`.
+
+## Editor projection primitive
+
+`VersoRosetta` adds `EditorSourceIndex` (`EditorSourceIndex.ofString`) and
+`projectSnapshotToEditor` (and exports `PendingRequest.toRequest`) to project
+sanitized `RequestSnapshot` diagnostics (including `relatedInformation`) onto
+`Lean.MessageLog` and hovers onto `Verso.Hover.CustomHover` at exact authored
+spans for live editor integrations and custom Verso extensions.
