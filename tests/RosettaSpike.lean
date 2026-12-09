@@ -508,10 +508,37 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
       "mismatched document URI was accepted"
     check (← failsWith (client.request "test/barrier" (heldParams document "unbound")) (fun error => error matches .invalidInput _))
       "unbound document query was admitted"
+    check (← failsWith (client.request "textDocument/waitForDiagnostics" (Json.mkObj [
+      ("uri", toJson uri), ("version", toJson document.version)])) (fun error => error matches .invalidInput _))
+      "unbound top-level textDocument/* query was admitted"
     for version in #[toJson (document.version - 1), toJson "invalid"] do
       check (← failsWith (document.request "test/die" (Json.mkObj [
         ("textDocument", Json.mkObj [("uri", toJson uri), ("version", version)])])) (fun error => error matches .invalidInput _))
         "mismatched or malformed document version was admitted"
+    -- Top-level uri/version document requests (e.g. Lean's textDocument/waitForDiagnostics).
+    check ((← document.request "test/barrier" (Json.mkObj [
+      ("uri", toJson uri), ("version", toJson document.version)])) == toJson true)
+      "top-level uri/version document request was rejected"
+    check (← failsWith (document.request "test/barrier" (Json.mkObj [
+      ("uri", "file:///another"), ("version", toJson document.version)])) (fun error => error matches .invalidInput _))
+      "mismatched top-level document URI was accepted"
+    check (← failsWith (document.request "test/barrier" (Json.mkObj [
+      ("textDocument", Json.null), ("uri", toJson uri), ("version", toJson document.version)]))
+      (fun error => error matches .invalidInput _))
+      "explicit null textDocument fell back to top-level URI"
+    for dual in #[
+        Json.mkObj [("textDocument", Json.mkObj [("uri", toJson uri)]), ("uri", "file:///other")],
+        Json.mkObj [("textDocument", Json.mkObj [("uri", toJson uri)]), ("uri", toJson uri)],
+        Json.mkObj [("textDocument", Json.mkObj [("uri", toJson uri)]), ("version", toJson document.version)]] do
+      check (← failsWith (document.request "test/barrier" dual) (fun error => error matches .invalidInput _))
+        "conflicting textDocument and top-level uri/version selectors were admitted"
+    for version in #[toJson (document.version - 1), toJson "invalid"] do
+      check (← failsWith (document.request "test/barrier" (Json.mkObj [
+        ("uri", toJson uri), ("version", version)])) (fun error => error matches .invalidInput _))
+        "mismatched or malformed top-level document version was admitted"
+    check (← failsWith (old.request "test/barrier" (Json.mkObj [
+      ("uri", toJson uri), ("version", toJson old.version)])) (fun error => error matches .staleDocument _ _ _))
+      "stale handle was accepted for top-level uri/version request"
     let first ← EIO.asTask (client.request "test/first" .null) .dedicated
     let heldDeadline := (← IO.monoMsNow) + 2000
     repeat
@@ -2554,6 +2581,164 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
     check (launchCount == 1) s!"expected 1 Isabelle server launch for both contexts, got {launchCount}"
   IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"
 
+private def leanProfileChecks : EIO ClientError Unit :=
+  open Rosetta.ProverProfiles in do
+  IO.FS.withTempDir fun temporary => do
+    let dir ← IO.FS.realPath temporary
+    let req (key : String) (kind : RequestKind) (text : String) : Request := {
+      key, context := "lean", kind, text
+      origins := (text.splitOn "\n").toArray.mapIdx fun line _ => ⟨"authored:///lean-test", line, 0⟩ }
+    -- 1. Client config & profile validation without launching any server.
+    let baseClient : ClientConfig := {
+      command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
+    let configured ← leanClientConfig { baseClient with
+      initializationOptions := Json.mkObj [("hasWidgets", toJson true), ("custom", toJson 7)]
+      retainedNotificationMethods := #["$/lean/fileProgress"] }
+    check (configured.initializationOptions.getObjValD "hasWidgets" == toJson false &&
+        configured.initializationOptions.getObjValD "custom" == toJson 7)
+      "leanClientConfig did not force hasWidgets=false while preserving other options"
+    check (configured.retainedNotificationMethods == #["$/lean/fileProgress"])
+      "leanClientConfig duplicated $/lean/fileProgress in retainedNotificationMethods"
+    check (← failsWith (leanClientConfig { baseClient with initializationOptions := toJson "bad" })
+      (fun error => error matches .invalidInput _))
+      "leanClientConfig accepted non-object initializationOptions"
+    for badPreamble in #["open Nat\r", "open Nat\r\r\n"] do
+      check (← failsWith (leanProfile "lean" { client := baseClient, preamble := badPreamble })
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "bare CR"
+          | _ => false))
+        "leanProfile accepted bare CR in preamble"
+    for badDoc in #[System.FilePath.mk "", System.FilePath.mk "bad\x00.lean"] do
+      check (← failsWith (leanProfile "lean" { client := baseClient, document? := some badDoc })
+        (fun error => error matches .invalidInput _))
+        "leanProfile accepted empty or NUL document path"
+    let unlaunched ← leanProfile "lean" {
+      client := { baseClient with command := (dir / "missing-lean-exe").toString } }
+    for badSrc in #["def x := 1\r", "def x := 1\r\r\n"] do
+      check (← failsWith (analyze #[unlaunched] #[req "cr" .code badSrc])
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "bare CR"
+          | _ => false))
+        "leanProfile did not reject bare CR source before server startup"
+
+    -- 2. Live end-to-end tests against the toolchain's `lean --server`.
+    let profile ← leanProfile "lean" {
+      client := baseClient, readinessTimeoutMs := 60000, preamble := "open Nat" }
+    check (profile.referenceQueryOffset "Nat.add" == 4 &&
+        profile.referenceQueryOffset "myBox.val" == 6 &&
+        profile.referenceQueryOffset "True∨My.name" == 0)
+      "leanReferenceOffset did not restrict final-segment targeting to Lean identifiers"
+    Client.withSession profile.client fun client => do
+      let defs := req "defs" .code <|
+        "structure Box where\n  val : Nat\n-- 😀 Ω\ndef step (n : Nat) : Nat := succ n\ndef myBox : Box := ⟨step 1⟩\n"
+      let proof := req "proof" .code "theorem example_step : myBox.val = 2 := rfl\n"
+      let refStep := req "ref-step" .reference "step"
+      let refAdd := req "ref-add" .reference "Nat.add"
+      let refField := req "ref-field" .reference "myBox.val"
+      let bundle ← analyzeWithClient client profile #[defs, proof, refStep, refAdd, refField]
+      let allDiags := (bundle.requests.flatMap (·.diagnostics)) ++ (bundle.contexts.flatMap (·.generatedDiagnostics))
+      check (!allDiags.any (·.severity? == some .error))
+        s!"valid Lean overlay emitted error diagnostics: {(toJson allDiags).compress}"
+      let some ctxObs := bundle.contexts[0]?
+        | throw (.protocol "missing Lean context observation")
+      check (ctxObs.completion.getObjValD "admittedDocumentVersion" == toJson (1 : Int) &&
+          ctxObs.completion.getObjValD "diagnosticsObserved" == toJson true &&
+          ctxObs.completion.getObjValD "fatalError" == toJson false)
+        s!"unexpected Lean completion metadata: {ctxObs.completion.compress}"
+      let defsSnap ← EIO.ofExcept <| (bundle.find defs).mapError ClientError.invalidInput
+      check (match defsSnap.tokens with | .ok spans => !spans.isEmpty | _ => false)
+        "Lean semantic tokens were empty on valid code block"
+      let stepSnap ← EIO.ofExcept <| (bundle.find refStep).mapError ClientError.invalidInput
+      check (stepSnap.queries[0]?.any fun q =>
+          (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
+          q.localTargets == #["defs"])
+        s!"Lean reference 'step' lost hover or local target: {(toJson stepSnap).compress}"
+      let addSnap ← EIO.ofExcept <| (bundle.find refAdd).mapError ClientError.invalidInput
+      check (addSnap.queries[0]?.any fun q =>
+          match q.hover with | .ok (some h) => h.text.contains "Nat.add" | _ => false)
+        s!"Lean qualified reference 'Nat.add' lost hover: {(toJson addSnap).compress}"
+      let fieldSnap ← EIO.ofExcept <| (bundle.find refField).mapError ClientError.invalidInput
+      check (fieldSnap.queries[0]?.any fun q =>
+          (match q.hover with | .ok (some h) => h.text.contains "Box.val" | _ => false) &&
+          q.localTargets == #["defs"])
+        s!"Lean dot-notation reference 'myBox.val' did not query final segment: {(toJson fieldSnap).compress}"
+      check ((← dir.readDir).isEmpty) "virtual Lean scratch overlay wrote files into root directory"
+
+      -- 3. Explicit document? path + mapped error diagnostics (including fullRange?) after preamble & prior block.
+      let explicitProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000
+        document? := some "VirtualMember.lean", preamble := "open Nat" }
+      let brokenCode := req "broken" .code "-- prior line inside broken block\ndef broken : Nat := \"oops\"\n"
+      let brokenRef := req "missing-ref" .reference "missing_ident_xyz"
+      let errBundle ← analyzeWithClient client explicitProfile #[defs, brokenCode, brokenRef]
+        { maxQueriesPerCodeBlock := 0 }
+      let errJson ← EIO.ofExcept <| errBundle.toJsonString.mapError ClientError.protocol
+      let reparsed ← EIO.ofExcept <| (Bundle.parseJson errJson).mapError ClientError.protocol
+      let defsErrSnap ← EIO.ofExcept <| (reparsed.find defs).mapError ClientError.invalidInput
+      let brokenSnap ← EIO.ofExcept <| (reparsed.find brokenCode).mapError ClientError.invalidInput
+      let missingSnap ← EIO.ofExcept <| (reparsed.find brokenRef).mapError ClientError.invalidInput
+      check (defsErrSnap.diagnostics.isEmpty &&
+          brokenSnap.diagnostics.any (fun d =>
+            d.severity? == some .error && d.message.contains "Type mismatch" &&
+            d.range.start.line == 1 && d.fullRange.start.line == 1 &&
+            d.fullRange?.any (fun fr => fr.start.line == 1 && fr.end.line == 1)) &&
+          missingSnap.diagnostics.any (fun d =>
+            d.severity? == some .error && d.message.contains "missing_ident_xyz" &&
+            d.range.start.line == 0 && d.fullRange.start.line == 0))
+        s!"Lean error diagnostics or fullRange were not projected to request coordinates: {errJson}"
+      let badFullRangeBundle : Bundle := {
+        reparsed with
+        requests := reparsed.requests.map fun s =>
+          if s.key == brokenCode.key then
+            { s with diagnostics := s.diagnostics.map fun d => { d with fullRange? := some ⟨⟨99, 0⟩, ⟨99, 1⟩⟩ } }
+          else s }
+      check (badFullRangeBundle.validate matches .error _) "Bundle.validate accepted an out-of-request diagnostic fullRange"
+      check (!(← (dir / "VirtualMember.lean").pathExists)) "explicit Lean overlay created file on disk"
+
+      -- 4. Fatal import error returns diagnostics + fatalError=true instead of hanging or crashing.
+      let plainProfile ← leanProfile "lean" { client := baseClient, readinessTimeoutMs := 60000 }
+      let fatalReq := req "fatal" .code "import NonExistentRosettaTestMod\ndef x := 1\n"
+      let fatalBundle ← analyzeWithClient client plainProfile #[fatalReq] { maxQueriesPerCodeBlock := 0 }
+      let fatalSnap ← EIO.ofExcept <| (fatalBundle.find fatalReq).mapError ClientError.invalidInput
+      let some fatalObs := fatalBundle.contexts[0]?
+        | throw (.protocol "missing fatal Lean observation")
+      check (fatalSnap.diagnostics.any (fun d => d.severity? == some .error && d.message.contains "NonExistentRosettaTestMod") &&
+          fatalObs.completion.getObjValD "fatalError" == toJson true)
+        s!"fatal Lean import did not report error diagnostic and fatalError=true: {(toJson fatalBundle).compress}"
+
+      -- 5. Empty overlay returns zero diagnostics with diagnosticsObserved=true.
+      let emptyBundle ← analyzeWithClient client plainProfile #[req "empty" .code ""] { maxQueriesPerCodeBlock := 0 }
+      let some emptyObs := emptyBundle.contexts[0]?
+        | throw (.protocol "missing empty Lean observation")
+      check ((emptyBundle.requests.flatMap (·.diagnostics)).isEmpty &&
+          emptyObs.completion.getObjValD "diagnosticsObserved" == toJson true)
+        "empty Lean overlay retained diagnostics or omitted observation"
+
+      -- 6. Cancellation of textDocument/waitForDiagnostics releases overlay and preserves session.
+      let slowText := "def ack : Nat → Nat → Nat\n  | 0, n => n + 1\n  | m + 1, 0 => ack m 1\n  | m + 1, n + 1 => ack m (ack (m + 1) n)\n#eval ack 3 12\n"
+      let slowProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000, document? := some "Slow.lean" }
+      let entered ← IO.Promise.new
+      let observedSlow := { slowProfile with collectDiagnostics := fun doc cancel? => do
+        entered.resolve ()
+        slowProfile.collectDiagnostics doc cancel? }
+      let cancel ← Std.CancellationToken.new
+      let slowTask ← EIO.asTask (analyzeWithClient client observedSlow #[req "slow" .code slowText]
+        { cancel? := some cancel, maxQueriesPerCodeBlock := 0 }) .dedicated
+      let _ ← IO.wait entered.result?
+      IO.sleep 100
+      cancel.cancel
+      let cancelOutcome ← IO.wait slowTask
+      check (cancelOutcome matches .error (.cancelled "textDocument/waitForDiagnostics"))
+        s!"expected cancelled textDocument/waitForDiagnostics, got: {repr (cancelOutcome.map fun _ => ())}"
+      let slowUri := System.Uri.pathToUri (dir / "Slow.lean")
+      check ((← client.document? slowUri).isNone) "cancelled Lean overlay leaked"
+      let recovered ← analyzeWithClient client plainProfile #[req "ok" .code "def ok : Nat := 1\n", req "ok-ref" .reference "ok"]
+      let okRefSnap ← EIO.ofExcept <| (recovered.find (req "ok-ref" .reference "ok")).mapError ClientError.invalidInput
+      check (okRefSnap.queries[0]?.any (fun q => q.localTargets == #["ok"]))
+        "Lean session did not recover cleanly after waitForDiagnostics cancellation"
+  IO.println "Lean 4 profile (validation, live lean --server, errors, fatal import, cancellation) passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
@@ -2562,6 +2747,6 @@ def main (args : List String) : IO Unit := do
     sourceSnapshotChecks
     (profileChecks *> directProfileChecks server *> clangdProfileChecks server *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
       analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
-      isabelleSessionRunnerChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      isabelleSessionRunnerChecks *> leanProfileChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

@@ -176,11 +176,21 @@ private structure ProjectedEvidence where
 private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projection : Projection)
     (diagnostic : Lsp.Diagnostic) : Except String ProjectedEvidence := do
   let (normalized, mapped) ← projection.mapServerRange diagnostic.range
+  let fullMapped? ← diagnostic.fullRange?.mapM projection.mapServerRange
   let mut diagnostics := result.diagnostics
   for location in mapped.locations do
-    diagnostics := prependFor diagnostics location.uri { diagnostic with range := location.range }
+    let fullRange? := match fullMapped? with
+      | some (_, fullMapped) =>
+        if !fullMapped.containsGenerated then
+          match fullMapped.locations with
+          | #[fullLoc] => if fullLoc.uri == location.uri then some fullLoc.range else none
+          | _ => none
+        else none
+      | none => none
+    diagnostics := prependFor diagnostics location.uri { diagnostic with range := location.range, fullRange? }
   let generatedDiagnostics := if mapped.containsGenerated || mapped.locations.isEmpty then
-    { diagnostic with range := normalized } :: result.generatedDiagnostics else result.generatedDiagnostics
+    { diagnostic with range := normalized, fullRange? := fullMapped?.map (·.1) } :: result.generatedDiagnostics
+  else result.generatedDiagnostics
   return { result with diagnostics, generatedDiagnostics }
 
 private def ProjectedEvidence.addSpan (result : ProjectedEvidence) (projection : Projection)

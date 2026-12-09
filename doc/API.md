@@ -104,7 +104,7 @@ no filesystem resolution or dot-segment normalization.
 | --- | --- |
 | `Client.withSession config action cancel?` | Start a client, run the action, and close the session on success or failure |
 | `Client.start config cancel?` | Acquire a manually owned client in `EIO ClientError` |
-| `client.request method params timeoutMs cancel?` | Workspace/session RPC; return the JSON result or throw `ClientError` |
+| `client.request method params timeoutMs cancel?` | Workspace/session RPC (`"textDocument"` params and `textDocument/*` methods are rejected and require a versioned `Document` handle); return the JSON result or throw `ClientError` |
 | `client.notify method params` | Admit a workspace/session notification to the bounded queue |
 | `client.latestNotification method` | Observe retained params for a configured general notification method (`BaseIO`) |
 | `client.openDocument uri languageId text` | Return an editable `OwnedDocument` for the supplied URI. A second open of the same local file returns `invalidInput`, including through a path alias. |
@@ -112,7 +112,7 @@ no filesystem resolution or dot-segment normalization.
 | `client.document? uri` | Return a query-only `Document` with its original wire URI, including when looking up a local file alias. |
 | `document.withBorrowed languageId action text?` | Run a callback on this exact admitted version and keep its overlay open. Optionally require matching text |
 | `document.text` | Read the exact text through a current versioned handle |
-| `document.request method params timeoutMs cancel?` | RPC with matching URI/version, checked at admission and delivery |
+| `document.request method params timeoutMs cancel?` | RPC with matching URI/version (`params.textDocument` when present, rejecting top-level `uri`/`version` alongside it, or top-level `params.{uri,version?}` when absent such as Lean's `textDocument/waitForDiagnostics`), checked at admission and delivery |
 | `document.hover position timeoutMs cancel?` | Decode hover contents from this version, including a successful empty result |
 | `document.languageId` | Read the language ID supplied when this version was admitted |
 | `owner.change text` | Admit an edit and return the owner for the new version |
@@ -347,7 +347,9 @@ composed document.
 
 Bundle revision 3 stores portable `RequestSnapshot` records (`key`, `context`,
 `kind`, `text`, `languageId`, `tokens`, `diagnostics`, `queries`) with no
-authored file `origins` and diagnostics in request coordinates.
+authored file `origins` and diagnostics (including Lean's optional `fullRange?`,
+cleared when it cannot be represented inside a single request) in request
+coordinates.
 Use `request.authoredLocations diagnostic.range` with the live `Request` to
 recover locations in the authored file.
 `Bundle.parseJson` and `Bundle.toJsonString` validate bundles when decoding and
@@ -538,27 +540,40 @@ See the [uniform process teardown notes](MIGRATION.md#uniform-process-teardown).
 
 Import `RosettaProverProfiles` and open `Rosetta.ProverProfiles`. For direct
 requests on real project files, use `rustClientConfig`, `coqClientConfig`,
-`clangdClientConfig`, or `isabelleClientConfig` to configure a session. The
-`rustDiagnostics`, `coqDiagnostics`, and `clangdDiagnostics` functions take
-an admitted document plus an optional timeout and cancellation token.
-Rocq and clangd wait for a push matching the admitted document version,
-including an empty diagnostic set. Rocq then requests its completion result.
-Rust and Rocq each share one diagnostic deadline across readiness and the
-subsequent request.
+`clangdClientConfig`, `leanClientConfig`, or `isabelleClientConfig` to configure
+a session. The `rustDiagnostics`, `coqDiagnostics`, `clangdDiagnostics`, and
+`leanDiagnostics` functions take an admitted document plus an optional timeout
+and cancellation token. Rocq and clangd wait for a push matching the admitted
+document version, including an empty diagnostic set. Rocq then requests its
+completion result. Lean calls `textDocument/waitForDiagnostics` for the admitted
+document version so all `textDocument/publishDiagnostics` pushes and command
+snapshots have finished, and records `$/lean/fileProgress` fatal-error status
+when observed. Rust and Rocq each share one diagnostic deadline across readiness
+and the subsequent request.
 
 For composed analysis, use `rustProfile key config`, `coqProfile key config`,
-`clangdProfile key config`, or `isabelleProfile key config`. The Rust, Rocq and
-clangd configs extend `Config` with the path to a project member. Configure
-clangd's compilation database with `compileCommandsDir?` and control its
-index with `backgroundIndex`. The client builder owns those CLI flags and
-sets `--offset-encoding=utf-16`. Rosetta rejects non-UTF-16 encodings reported
-during initialization, including the clangd extension.
-Use `preamble` to add generated text before the authored blocks.
-Supported clangd language IDs are `c`, `cpp`, `objective-c`, and
-`objective-cpp`. The profile wraps each reference in an indexed static
-function, so it can contain ordinary expressions and multiple references
-can share an authored `#line`. For simple C++ qualified names, Rosetta
-queries the final identifier.
+`clangdProfile key config`, `leanProfile key config`, or `isabelleProfile key
+config`. The Rust, Rocq and clangd configs extend `Config` with the path to a
+project member. `LeanConfig` extends `Config` with optional `document?` (leave
+`none` to open a virtual scratch `.lean` overlay under `client.root` without
+writing to disk, or pass `some path` for a fixed overlay path) and optional
+`preamble` (for example shared `import`/`open` lines; leaving `preamble` empty
+allows `import` statements in the first authored block). `leanClientConfig`
+forces `initializationOptions.hasWidgets := false` so standard LSP diagnostics
+and hovers are preserved, and retains `$/lean/fileProgress`. `leanProfile`
+rejects bare CR line endings (including `\r\r\n`) in both `preamble` and
+authored sources, wraps references in `#check …`, and queries the final
+identifier segment for simple dot-qualified names (including dot-notation field
+projections). Configure clangd's compilation database with
+`compileCommandsDir?` and control its index with `backgroundIndex`. The client
+builder owns those CLI flags and sets `--offset-encoding=utf-16`. Rosetta
+rejects non-UTF-16 encodings reported during initialization, including the
+clangd extension. Use `preamble` to add generated text before the authored
+blocks. Supported clangd language IDs are `c`, `cpp`, `objective-c`, and
+`objective-cpp`. The profile wraps each reference in an indexed static function,
+so it can contain ordinary expressions and multiple references can share an
+authored `#line`. For simple C++ qualified names, Rosetta queries the final
+identifier.
 
 ## Isabelle profile
 

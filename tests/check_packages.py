@@ -174,10 +174,11 @@ def main():
                 profile_api.write_text(
                     "import RosettaProverProfiles\nopen Rosetta.ProverProfiles\n" +
                     "".join(f"#check {name}\n" for name in (
-                        "RustConfig", "CoqConfig", "ClangdConfig", "IsabelleConfig",
+                        "RustConfig", "CoqConfig", "ClangdConfig", "LeanConfig", "IsabelleConfig",
                         "rustClientConfig", "rustDiagnostics", "rustProfile",
                         "coqClientConfig", "coqDiagnostics", "coqProfile",
                         "clangdClientConfig", "clangdDiagnostics", "clangdProfile",
+                        "leanClientConfig", "leanDiagnostics", "leanProfile",
                         "isabelleClientConfig", "isabelleProfile",
                         "IsabelleSessionConfig", "analyzeIsabelleRequests",
                     )), encoding="utf-8")
