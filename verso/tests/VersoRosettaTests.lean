@@ -82,7 +82,8 @@ A named reference {lspRef "after" (context := "demo")}[`alpha`].
     for message in messages.toList do
       if message.severity == .error then Lean.logError message.data
   for (env, expected) in #[(env, "does not match Lean module"),
-      (env.setMainModule .anonymous, "requires a named Lean module")] do
+      (env.setMainModule .anonymous, "requires a named Lean module"),
+      ((env.setMainModule `RosettaWorkflow).setModulePackage (some "   "), "invalid authored package id")] do
     let (_, messages) ← Lean.Elab.process source env options (some "examples/RosettaWorkflow.lean")
     unless ← messages.toList.anyM (fun message => do return (← message.data.toString).contains expected) do
       Lean.logError m!"missing authored file error: {expected}"
@@ -1025,6 +1026,115 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let strippedHtml ← IO.FS.readFile (strippedOut / "html-single/index.html")
   check (!strippedHtml.contains "https://docs.example/Lib#def")
     "re-enriching without externalLink kept stale external URLs"
+  -- Per-context ordered request validation in Manual.enrich.
+  let reorderedBundle : Bundle := { externalBundle with requests := externalBundle.requests.reverse }
+  check (rejects "analysis request order or membership changed for context 'demo'"
+      (enrich resolveUnicode reorderedBundle document.toPart))
+    "enrich accepted reordered requests within the same context"
+  let extraSnap : RequestSnapshot := {
+    key := "extra-in-demo", context := "demo", kind := .code, text := "unused"
+    languageId := "mock", tokens := .ok #[], diagnostics := #[], queries := #[] }
+  let truncatedDocBundle : Bundle := { externalBundle with requests := #[extraSnap] ++ externalBundle.requests }
+  check (rejects "analysis request order or membership changed for context 'demo'"
+      (enrich resolveUnicode truncatedDocBundle document.toPart))
+    "enrich accepted a bundle containing a dropped preceding request in the same context"
+  let repeatedDoc : Part Verso.Genre.Manual := { document.toPart with subParts := #[document.toPart] }
+  discard <| IO.ofExcept <| enrich resolveUnicode externalBundle repeatedDoc
+  -- Error precedence: missing / changed request errors still fire before order mismatch.
+  let [snap0, snap1] := externalBundle.requests.toList
+    | throw (IO.userError "expected two snapshots in externalBundle")
+  let missingBundle : Bundle := { externalBundle with requests := #[snap0] }
+  check (rejects s!"missing analysis for {docRef.key}" (enrich resolveUnicode missingBundle document.toPart))
+    "missing analysis did not fire before order check"
+  let changedBundle : Bundle := {
+    externalBundle with
+    requests := #[snap1, { snap0 with text := "mutated" }] }
+  check (rejects s!"analysis request changed: {docCode.key}" (enrich resolveUnicode changedBundle document.toPart))
+    "changed request did not fire before order check"
+  -- Package-aware AuthoredSource JSON validation, resolveModuleSourcesWith, and resolveModuleSources.
+  let validPkgSrc : AuthoredSource := {
+    module := `Book, contentHash := sourceContentHash "book body\n"
+    packageId? := some "my-pkg" }
+  check ((fromJson? (α := AuthoredSource) (toJson validPkgSrc)).toOption == some validPkgSrc)
+    "AuthoredSource package metadata did not round-trip through JSON"
+  for badJson in #[
+      Json.mkObj [("module", toJson #["Book"]), ("contentHash", toJson validPkgSrc.contentHash),
+        ("packageId", toJson "   ")],
+      Json.mkObj [("module", toJson #["Book"]), ("contentHash", toJson validPkgSrc.contentHash),
+        ("packageId", toJson "bad\x00pkg")]] do
+    check (!(fromJson? (α := AuthoredSource) badJson).isOk)
+      s!"AuthoredSource FromJson accepted invalid package metadata: {badJson.compress}"
+  IO.FS.withTempDir fun pkgTmp => do
+    let pkgADir := pkgTmp / "pkg-a/manual"
+    let pkgBDir := pkgTmp / "pkg-b/manual"
+    let outsideDir := pkgTmp / "outside"
+    IO.FS.createDirAll pkgADir
+    IO.FS.createDirAll pkgBDir
+    IO.FS.createDirAll outsideDir
+    let realContent := "-- real manual\n"
+    let realFile := pkgADir / "Book.lean"
+    let decoyFile := pkgBDir / "Book.lean"
+    let outsideFile := outsideDir / "Book.lean"
+    IO.FS.writeFile realFile realContent
+    IO.FS.writeFile decoyFile realContent
+    IO.FS.writeFile outsideFile realContent
+    let mkPkgPart (src : AuthoredSource) : Part Verso.Genre.Manual :=
+      let req : PendingRequest := {
+        key := "pkg-k", context := "demo", kind := .code, text := "x"
+        source? := some src, lineStarts := "0:0" }
+      { title := #[], titleString := "pkg", metadata := none
+        content := #[.other (Block.lspCode req) #[]], subParts := #[] }
+    let pkgSrc : AuthoredSource := {
+      module := `Book, contentHash := sourceContentHash realContent
+      packageId? := some "pkg-a" }
+    let pkgPart := mkPkgPart pkgSrc
+    -- Without packageSrcDirs?, both pkg-a and pkg-b have Book.lean -> ambiguous.
+    check (rejects "ambiguous authored source"
+        (← (resolveModuleSources #[pkgADir, pkgBDir] pkgPart).run))
+      "srcDirs-only resolution did not detect ambiguous decoy Book.lean"
+    -- Relative packageSrcDirs? entry is rejected consistently with srcDirs.
+    check (rejects "authored source directory must be absolute:"
+        (← (resolveModuleSources #[] pkgPart (packageSrcDirs? := some #[("pkg-a", System.FilePath.mk "relative-root")])).run))
+      "relative package source directory was not rejected"
+    -- With packageSrcDirs?, resolves strictly to pkgADir/Book.lean despite pkgBDir/Book.lean decoy.
+    let pkgResolver ← IO.ofExcept <|
+      ← (resolveModuleSources #[pkgADir, pkgBDir] pkgPart
+          (packageSrcDirs? := some #[("pkg-a", pkgADir), ("pkg-b", pkgBDir)])).run
+    let realUri := System.Uri.pathToUri (← IO.FS.realPath realFile)
+    check ((pkgResolver `Book).toOption == some realUri)
+      "package-aware resolveModuleSources did not select the owning package source"
+    -- Missing package source directory for declared packageId fails explicitly.
+    check (rejects "missing source directory for compiler package 'pkg-a'"
+        (← (resolveModuleSources #[pkgADir] pkgPart
+            (packageSrcDirs? := some #[("other-pkg", pkgADir)])).run))
+      "missing package source directory was not rejected"
+    -- Symlink escape outside package source directory is rejected.
+    let linkPath := pkgADir / "Escape.lean"
+    let ln ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, linkPath.toString] }
+    check (ln.exitCode == 0) "could not create test symlink"
+    let escapePart := mkPkgPart {
+      module := `Escape, contentHash := sourceContentHash realContent
+      packageId? := some "pkg-a" }
+    check (rejects "authored source for Escape escapes source directory"
+        (← (resolveModuleSources #[] escapePart (packageSrcDirs? := some #[("pkg-a", pkgADir)])).run))
+      "symlink escape outside package source directory was not rejected"
+    -- Fallback to srcDirs when packageId? is none.
+    let legacyPart := mkPkgPart { module := `Book, contentHash := sourceContentHash realContent }
+    let fallbackResolver ← IO.ofExcept <|
+      ← (resolveModuleSources #[pkgADir] legacyPart
+          (packageSrcDirs? := some #[("pkg-a", pkgADir)])).run
+    check ((fallbackResolver `Book).toOption == some realUri)
+      "resolveModuleSources did not fall back to srcDirs for modules without package metadata"
+    -- Custom locator via resolveModuleSourcesWith verifies hash, regular file, and absolute path.
+    let customResolver ← IO.ofExcept <|
+      ← (resolveModuleSourcesWith (fun src => do
+        unless src.packageId? == some "pkg-a" do throw "unexpected package"
+        return realFile) pkgPart).run
+    check ((customResolver `Book).toOption == some realUri)
+      "resolveModuleSourcesWith did not resolve via custom locator"
+    check (rejects "authored source path for Book is not a regular file:"
+        (← (resolveModuleSourcesWith (fun _ => pure pkgADir) pkgPart).run))
+      "resolveModuleSourcesWith accepted a directory as an authored source file"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

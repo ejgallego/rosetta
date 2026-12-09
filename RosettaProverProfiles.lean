@@ -389,4 +389,142 @@ def isabelleProfile (key : String) (config : IsabelleConfig) : EIO ClientError C
     provenance := config.provenance
     collectDiagnostics := fun doc cancel? => isabelleEvidence doc config.readinessTimeoutMs cancel? }
 
+/-- High-level Isabelle session settings for running fact (`thm`) and optional
+term (`term \<open>...\<close>`) contexts inside a single `isabelle vscode_server`
+session. -/
+structure IsabelleSessionConfig where
+  /-- Path to the `isabelle` executable. When `none`, reads `ISABELLE` from the
+  environment and falls back to `"isabelle"` on `PATH`. -/
+  executable? : Option System.FilePath := none
+  /-- Existing directory used as the Isabelle server root for virtual scratch
+  theories. When `none`, uses `workspaceRoot?` (or the current directory). -/
+  root? : Option System.FilePath := none
+  /-- Isabelle logic session (default `"HOL"`). -/
+  logic : String := "HOL"
+  /-- Additional Isabelle session directories passed via `-d`. -/
+  sessionDirectories : Array System.FilePath := #[]
+  /-- Base theories imported by the generated scratch theory. -/
+  imports : Array String := #["Main"]
+  /-- Rosetta context name for Isabelle code blocks and fact (`thm`) references. -/
+  context : String := "isabelle"
+  /-- Optional Rosetta context name for Isabelle term references, analyzed in
+  the same server session when present. -/
+  termContext? : Option String := some "isabelle-terms"
+  /-- Use prebuilt session heaps by default (`-n`). -/
+  noBuild : Bool := true
+  /-- Environment variable overrides passed to `isabelle vscode_server`. -/
+  env : Array (String × Option String) := #[]
+  /-- Per-request LSP timeout in milliseconds. -/
+  timeoutMs : Nat := 60000
+  /-- Timeout waiting for Isabelle PIDE to process the generated trailer. -/
+  readinessTimeoutMs : Nat := 30000
+  /-- Optional caller-owned provenance JSON stored in the saved bundle. -/
+  provenance : Json := .null
+
+/-- Validate and normalize the configured Isabelle fact and optional term context names. -/
+def IsabelleSessionConfig.validateContexts (cfg : IsabelleSessionConfig) :
+    Except String (String × Option String) := do
+  let factCtx := cfg.context.trimAscii.toString
+  if factCtx.isEmpty then
+    throw "Isabelle fact context name must be non-empty"
+  let termCtx? ← match cfg.termContext? with
+    | none => pure none
+    | some raw =>
+      let trimmed := raw.trimAscii.toString
+      if trimmed.isEmpty then
+        throw "Isabelle term context name must be non-empty"
+      if trimmed == factCtx then
+        throw s!"Isabelle fact context and term context must be distinct (both are '{factCtx}')"
+      pure (some trimmed)
+  return (factCtx, termCtx?)
+
+/-- Resolve the `isabelle` executable path from `cfg.executable?`, the `ISABELLE`
+environment variable, or `"isabelle"` on `PATH`. -/
+def IsabelleSessionConfig.resolveExecutable (cfg : IsabelleSessionConfig) :
+    EIO ClientError System.FilePath := do
+  match cfg.executable? with
+  | some exe =>
+    if exe.toString.trimAscii.isEmpty then
+      throw (.invalidInput "Isabelle executable path must be non-empty")
+    return exe
+  | none =>
+    match ← IO.getEnv "ISABELLE" with
+    | some envExe =>
+      if envExe.trimAscii.isEmpty then return "isabelle"
+      else return System.FilePath.mk envExe
+    | none => return "isabelle"
+
+/-- Lower `IsabelleSessionConfig` into a validated `IsabelleConfig`. -/
+def IsabelleSessionConfig.toProverConfig (cfg : IsabelleSessionConfig)
+    (termReferences : Bool := false)
+    (workspaceRoot? : Option System.FilePath := none) :
+    EIO ClientError IsabelleConfig := do
+  let logic := cfg.logic.trimAscii.toString
+  if logic.isEmpty then
+    throw (.invalidInput "Isabelle logic session must be non-empty")
+  let executable ← cfg.resolveExecutable
+  let rootDir ← match cfg.root?, workspaceRoot? with
+    | some dir, _ => pure dir
+    | none, some dir => pure dir
+    | none, none => IO.currentDir
+  let rootMeta ← match ← rootDir.metadata.toBaseIO with
+    | .ok m => pure m
+    | .error (.noFileOrDirectory ..) =>
+      throw (.invalidInput s!"Isabelle root directory '{rootDir}' does not exist")
+    | .error err => throw (.io err)
+  unless rootMeta.type == .dir do
+    throw (.invalidInput s!"Isabelle root path '{rootDir}' is not a directory")
+  let root ← IO.FS.realPath rootDir
+  return {
+    executable, root, logic
+    sessionDirectories := cfg.sessionDirectories
+    imports := cfg.imports
+    termReferences
+    noBuild := cfg.noBuild
+    env := cfg.env
+    timeoutMs := cfg.timeoutMs
+    readinessTimeoutMs := cfg.readinessTimeoutMs
+    provenance := cfg.provenance
+  }
+
+/-- Build composable Rosetta `ContextProfile`s for `cfg.context` (and
+`cfg.termContext?` when configured), suitable for `Rosetta.analyze` alongside
+other prover profiles. -/
+def IsabelleSessionConfig.toProfiles (cfg : IsabelleSessionConfig)
+    (workspaceRoot? : Option System.FilePath := none) :
+    EIO ClientError (Array ContextProfile) := do
+  let (factCtx, termCtx?) ← EIO.ofExcept <| cfg.validateContexts.mapError ClientError.invalidInput
+  let factProverCfg ← cfg.toProverConfig (termReferences := false) workspaceRoot?
+  let factProfile ← isabelleProfile factCtx factProverCfg
+  let mut profiles := #[factProfile]
+  if let some termCtx := termCtx? then
+    let termProfile ← isabelleProfile termCtx { factProverCfg with termReferences := true }
+    profiles := profiles.push termProfile
+  return profiles
+
+/-- Analyze Isabelle requests in a single `isabelle vscode_server` session,
+sharing that session across `cfg.context` (code blocks + fact references) and
+`cfg.termContext?` (term references) whenever both appear. Validates cancellation,
+context membership, request identity uniqueness, source line endings, line maps,
+and reference query offsets before starting any server via `Rosetta.analyzeSharedSession`. -/
+def analyzeIsabelleRequests (requests : Array Request)
+    (cfg : IsabelleSessionConfig := {})
+    (options : AnalysisOptions := {})
+    (workspaceRoot? : Option System.FilePath := none) :
+    EIO ClientError Bundle := do
+  if let some token := options.cancel? then
+    if ← token.isCancelled then
+      throw (.cancelled "analysis")
+  let (factCtx, termCtx?) ← EIO.ofExcept <| cfg.validateContexts.mapError ClientError.invalidInput
+  for req in requests do
+    unless req.context == factCtx || termCtx? == some req.context do
+      let expectedDesc := match termCtx? with
+        | some termCtx => s!"'{factCtx}' or '{termCtx}'"
+        | none => s!"'{factCtx}'"
+      throw (.invalidInput s!"unexpected Rosetta context '{req.context}' (expected {expectedDesc})")
+  if requests.isEmpty then
+    return { requests := #[], contexts := #[] }
+  let profiles ← cfg.toProfiles workspaceRoot?
+  Rosetta.analyzeSharedSession profiles requests options
+
 end Rosetta.ProverProfiles

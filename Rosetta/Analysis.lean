@@ -380,6 +380,20 @@ private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO Cl
   options.checkCancelled
   return bundle
 
+private def sameClientConfig (expected actual : ClientConfig) (expectedCanonical := false) :
+    EIO ClientError Bool := do
+  if !expectedCanonical && expected == actual then return true
+  unless expected == { actual with root := expected.root } do return false
+  let canonicalRoot := fun (path : System.FilePath) => do
+    match ← (IO.FS.realPath path).toBaseIO with
+    | .ok root => pure (some root)
+    | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => pure none
+    | .error error => throw <| ClientError.io error
+  let expectedRoot? ← if expectedCanonical then pure (some expected.root) else canonicalRoot expected.root
+  match expectedRoot?, ← canonicalRoot actual.root with
+  | some leftRoot, some rightRoot => return leftRoot == rightRoot
+  | _, _ => return false
+
 /-- Analyze one context in a caller-owned initialized session. The profile
 configuration must match the client's, after canonicalizing the root, and all
 requests must name this profile's context. A temporary document is scoped to
@@ -389,14 +403,8 @@ The diagnostic callback receives the analysis token and owns its waits. -/
 def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
   options.checkCancelled
-  unless client.config == profile.client do
-    let mismatch := ClientError.invalidInput "analysis profile does not match the initialized client configuration"
-    unless client.config == { profile.client with root := client.config.root } do throw mismatch
-    let root ← match ← (IO.FS.realPath profile.client.root).toBaseIO with
-      | .ok root => pure root
-      | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => throw mismatch
-      | .error error => throw <| ClientError.io error
-    unless root == client.config.root do throw mismatch
+  unless ← sameClientConfig client.config profile.client (expectedCanonical := true) do
+    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
   let unique ← uniqueRequests requests options
   unless unique.all (·.context == profile.key) do
     throw <| ClientError.invalidInput "analysis requests must match the session profile context"
@@ -409,7 +417,8 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
 requests are shared; conflicting identities and unregistered contexts fail.
 Prepare all used contexts before creating sessions. Initialization uses the
 client configuration and observes the analysis token. Diagnostic callbacks own their waits.
-Use `analyzeWithClient` to reuse an initialized session. -/
+Use `analyzeWithClient` to reuse an initialized session or `analyzeSharedSession`
+to run multiple compatible contexts in one session. -/
 def analyze (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
   options.checkCancelled
@@ -421,6 +430,32 @@ def analyze (profiles : Array ContextProfile) (requests : Array Request)
     let (snapshots, observation) ← Client.withSession prepared.profile.client (cancel? := options.cancel?) fun client =>
       analyzeContext client prepared options
     bundle := { requests := bundle.requests ++ snapshots, contexts := bundle.contexts.push observation }
+  checkedBundle bundle options
+
+/-- Analyze multiple contexts sharing a single LSP session. All used contexts
+are prepared and verified to share one client configuration (after canonicalizing
+roots) before starting the server. Preserves first-seen context order and
+deduplicates identical requests like `analyze`. -/
+def analyzeSharedSession (profiles : Array ContextProfile) (requests : Array Request)
+    (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
+  options.checkCancelled
+  let unique ← uniqueRequests requests options
+  let plan ← preparePlan profiles unique options
+  let some first := plan[0]?
+    | return ← checkedBundle { requests := #[], contexts := #[] } options
+  for prepared in plan.extract 1 plan.size do
+    options.checkCancelled
+    unless ← sameClientConfig first.profile.client prepared.profile.client do
+      throw <| ClientError.invalidInput
+        s!"shared-session profiles '{first.profile.key}' and '{prepared.profile.key}' have incompatible client configurations"
+  options.checkCancelled
+  let bundle ← Client.withSession first.profile.client (cancel? := options.cancel?) fun client => do
+    let mut bundle : Bundle := { requests := #[], contexts := #[] }
+    for prepared in plan do
+      options.checkCancelled
+      let (snapshots, observation) ← analyzeContext client prepared options
+      bundle := { requests := bundle.requests ++ snapshots, contexts := bundle.contexts.push observation }
+    return bundle
   checkedBundle bundle options
 
 end Rosetta
