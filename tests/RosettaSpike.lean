@@ -2271,6 +2271,24 @@ private def analysisChecks (server : String) : EIO ClientError Unit := do
       let missingRoot := { profile with client := { profile.client with root := root / "missing" } }
       check (← failsWith (analyzeWithClient client missingRoot #[code])
         (fun error => error matches .invalidInput _)) "missing profile root did not produce invalid input"
+      -- Replacing the original workspace path with a symlink to another directory must not match.
+      IO.FS.withTempDir fun swapTmp => do
+        let wsA := swapTmp / "ws-a"
+        let wsMoved := swapTmp / "ws-a-moved"
+        let wsB := swapTmp / "ws-b"
+        IO.FS.createDirAll wsA
+        IO.FS.createDirAll wsB
+        let cfgA : ClientConfig := { profile.client with root := wsA }
+        Client.withSession cfgA fun clientA => do
+          IO.FS.rename wsA wsMoved
+          let ln ← IO.Process.output { cmd := "ln", args := #["-s", wsB.toString, wsA.toString] }
+          check (ln.exitCode == 0) "could not replace workspace A with symlink to B"
+          let profileA := { profile with client := cfgA }
+          let profileB := { profile with client := { cfgA with root := wsB } }
+          for swapped in #[profileA, profileB] do
+            check (← failsWith (analyzeWithClient clientA swapped #[code])
+              (fun error => error matches .invalidInput "analysis profile does not match the initialized client configuration"))
+              "analyzeWithClient accepted a different workspace after the original root path was re-symlinked"
       check (← failsWith (analyzeWithClient client profile #[{ code with context := "other" }])
         (fun error => error matches .invalidInput _)) "session analysis accepted a different context"
       check ((← client.request "test/analysis-state" .null) == beforeMismatch)
@@ -2377,6 +2395,165 @@ private def isabelleDecorationChecks (server : String) : EIO ClientError Unit :=
         "bare CR sent an Isabelle didOpen notification"
   IO.println "Isabelle decoration readiness, plus URI diagnostics and bare CR rejection passed"
 
+private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
+  open Rosetta.ProverProfiles in do
+  IO.FS.withTempDir fun dir => do
+    let fakeExe := dir / "never-launched-isabelle"
+    -- 1. Context validation
+    check (({ context := "  " } : IsabelleSessionConfig).validateContexts matches .error _)
+      "empty fact context accepted"
+    check (({ context := "isabelle", termContext? := some " " } : IsabelleSessionConfig).validateContexts matches .error _)
+      "empty term context accepted"
+    check (({ context := "isabelle", termContext? := some "isabelle" } : IsabelleSessionConfig).validateContexts matches .error _)
+      "duplicate fact/term context accepted"
+    check (({ context := " isabelle ", termContext? := some " isabelle-terms " } : IsabelleSessionConfig).validateContexts matches
+        .ok ("isabelle", some "isabelle-terms"))
+      "valid trimmed contexts rejected"
+    check (({ context := "isabelle", termContext? := none } : IsabelleSessionConfig).validateContexts matches
+        .ok ("isabelle", none))
+      "fact-only context rejected"
+    -- 2. Executable and root validation
+    check (← failsWith (({ executable? := some "  ", root? := some dir } : IsabelleSessionConfig).resolveExecutable)
+      (fun error => error matches .invalidInput _))
+      "empty executable accepted"
+    let spacedExe := System.FilePath.mk "/tmp/isabelle "
+    check ((← ({ executable? := some spacedExe, root? := some dir } : IsabelleSessionConfig).resolveExecutable) == spacedExe)
+      "resolveExecutable trimmed a non-blank executable path"
+    check (← failsWith (({ executable? := some fakeExe, root? := some dir, logic := "  " } : IsabelleSessionConfig).toProverConfig)
+      (fun error => error matches .invalidInput _))
+      "empty logic accepted"
+    check (← failsWith (({ executable? := some fakeExe, root? := some (dir / "missing") } : IsabelleSessionConfig).toProverConfig)
+      (fun error => error matches .invalidInput _))
+      "missing root accepted"
+    let notDir := dir / "plain.txt"
+    IO.FS.writeFile notDir "file"
+    check (← failsWith (({ executable? := some fakeExe, root? := some notDir } : IsabelleSessionConfig).toProverConfig)
+      (fun error => error matches .invalidInput _))
+      "file-as-root accepted"
+    let profiles ← ({ executable? := some fakeExe, root? := some dir } : IsabelleSessionConfig).toProfiles
+    check (match profiles.toList with
+        | [p0, p1] => p0.key == "isabelle" && p1.key == "isabelle-terms" && p0.client == p1.client
+        | _ => false)
+      "toProfiles did not produce two profiles sharing one ClientConfig"
+    let singleProfile ← ({ executable? := some fakeExe, root? := some dir, termContext? := none } : IsabelleSessionConfig).toProfiles
+    check (match singleProfile.toList with
+        | [p0] => p0.key == "isabelle"
+        | _ => false)
+      "fact-only toProfiles did not produce one profile"
+    -- 3. Pre-flight checks before launching any server
+    let cfg : IsabelleSessionConfig := { executable? := some fakeExe, root? := some dir }
+    let cancelled ← Std.CancellationToken.new
+    cancelled.cancel
+    check (← failsWith (analyzeIsabelleRequests #[] cfg { cancel? := some cancelled })
+      (fun error => error matches .cancelled "analysis"))
+      "pre-cancelled analyzeIsabelleRequests took empty fast path"
+    let emptyBundle ← analyzeIsabelleRequests #[] cfg
+    check (emptyBundle.requests.isEmpty && emptyBundle.contexts.isEmpty)
+      "empty analyzeIsabelleRequests did not return empty bundle"
+    let req (ctx key : String) (kind : RequestKind) (text : String) : Request := {
+      context := ctx, key, kind, text, origins := #[⟨"authored-isabelle", 0, 0⟩] }
+    check (← failsWith (analyzeIsabelleRequests #[req "rust" "r1" .code "fn f() {}"] cfg)
+      (fun error => match error with
+        | .invalidInput msg => msg.contains "unexpected Rosetta context 'rust'"
+        | _ => false))
+      "unexpected context was not rejected before startup"
+    check (← failsWith (analyzeIsabelleRequests #[
+        req "isabelle" "dup" .code "typedecl a",
+        req "isabelle-terms" "dup" .reference "True"] cfg)
+      (fun error => match error with
+        | .invalidInput msg => msg.contains "conflicting request identity: dup"
+        | _ => false))
+      "cross-context key collision was not rejected before startup"
+    check (← failsWith (analyzeIsabelleRequests #[req "isabelle" "empty-ref" .reference ""] cfg)
+      (fun error => match error with
+        | .invalidInput msg => msg.contains "reference query offset is outside its text"
+        | _ => false))
+      "empty reference query offset was not rejected before startup"
+    check (← failsWith (analyzeIsabelleRequests #[req "isabelle" "cr" .code "typedecl a\r"] cfg)
+      (fun error => match error with
+        | .invalidInput msg => msg.contains "bare CR"
+        | _ => false))
+      "bare CR Isabelle source was not rejected before startup"
+    -- 4. Single-session execution across both fact and term contexts (1 process launch)
+    let launchesFile := dir / "launches.txt"
+    let stubExe := dir / "stub-isabelle"
+    IO.FS.writeFile stubExe <|
+      "#!/usr/bin/env python3\n" ++
+      "import json, os, re, sys\n" ++
+      "assert sys.argv[1:2] == ['vscode_server'], f'unexpected argv: {sys.argv}'\n" ++
+      "with open(os.environ['ROSETTA_LAUNCHES'], 'a') as f: f.write('1\\n')\n" ++
+      "DECORATION_CLASSES = [\n" ++
+      "    'text_main', 'text_keyword1', 'text_keyword2', 'text_keyword3', 'text_quasi_keyword',\n" ++
+      "    'text_improper', 'text_operator', 'text_tfree', 'text_tvar', 'text_free', 'text_skolem',\n" ++
+      "    'text_bound', 'text_var', 'text_inner_numeral', 'text_inner_quoted', 'text_inner_cartouche',\n" ++
+      "    'text_comment1', 'text_comment2', 'text_comment3', 'text_dynamic', 'text_class_parameter',\n" ++
+      "    'text_antiquote', 'text_raw_text', 'text_plain_text']\n" ++
+      "IDLE_CLASSES = [\n" ++
+      "    'background_unprocessed1', 'background_running1', 'background_canceled',\n" ++
+      "    'text_overview_unprocessed', 'text_overview_running']\n" ++
+      "def read_msg():\n" ++
+      "    headers = {}\n" ++
+      "    while True:\n" ++
+      "        line = sys.stdin.buffer.readline()\n" ++
+      "        if not line: return None\n" ++
+      "        if line in (b'\\r\\n', b'\\n'): break\n" ++
+      "        k, v = line.decode().split(':', 1)\n" ++
+      "        headers[k.strip().lower()] = v.strip()\n" ++
+      "    return json.loads(sys.stdin.buffer.read(int(headers['content-length'])).decode())\n" ++
+      "def send(msg):\n" ++
+      "    data = json.dumps({'jsonrpc': '2.0', **msg}).encode()\n" ++
+      "    sys.stdout.buffer.write(f'Content-Length: {len(data)}\\r\\n\\r\\n'.encode() + data)\n" ++
+      "    sys.stdout.buffer.flush()\n" ++
+      "while True:\n" ++
+      "    msg = read_msg()\n" ++
+      "    if msg is None: break\n" ++
+      "    m = msg.get('method')\n" ++
+      "    if m == 'initialize':\n" ++
+      "        send({'id': msg['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
+      "    elif m == 'textDocument/didOpen':\n" ++
+      "        doc = msg['params']['textDocument']\n" ++
+      "        lines = doc['text'].splitlines()\n" ++
+      "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2])\n" ++
+      "        span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
+      "        entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else [])} for c in DECORATION_CLASSES]\n" ++
+      "        entries += [{'type': c, 'content': []} for c in IDLE_CLASSES]\n" ++
+      "        send({'method': 'PIDE/decoration', 'params': {'uri': doc['uri'], 'entries': entries}})\n" ++
+      "    elif m == 'textDocument/hover':\n" ++
+      "        send({'id': msg['id'], 'result': {'contents': {'kind': 'plaintext', 'value': 'ok'}}})\n" ++
+      "    elif m == 'shutdown':\n" ++
+      "        send({'id': msg['id'], 'result': None})\n" ++
+      "    elif m == 'exit':\n" ++
+      "        break\n"
+    let chmod ← IO.Process.output { cmd := "chmod", args := #["+x", stubExe.toString] }
+    check (chmod.exitCode == 0) "could not mark stub Isabelle executable"
+    let stubCfg : IsabelleSessionConfig := {
+      executable? := some stubExe, root? := some dir, readinessTimeoutMs := 2000
+      env := #[("ROSETTA_LAUNCHES", some launchesFile.toString)] }
+    -- Mismatched ClientConfigs in analyzeSharedSession fail before starting any server.
+    let incompatibleProfiles ← ({ executable? := some fakeExe, root? := some dir } : IsabelleSessionConfig).toProfiles
+    let [pA, pB] := incompatibleProfiles.toList
+      | throw (.invalidInput "expected two profiles")
+    let pB' := { pB with client := { pB.client with timeoutMs := pB.client.timeoutMs + 1 } }
+    check (← failsWith (analyzeSharedSession #[pA, pB'] #[
+        req "isabelle" "fact-code" .code "typedecl ready",
+        req "isabelle-terms" "term-ref" .reference "True"])
+      (fun error => match error with
+        | .invalidInput msg => msg.contains "incompatible client configurations"
+        | _ => false))
+      "analyzeSharedSession did not reject incompatible client configurations before launch"
+    let factCode := req "isabelle" "fact-code" .code "typedecl ready"
+    let bundle ← analyzeIsabelleRequests #[
+      factCode,
+      factCode,
+      req "isabelle" "fact-ref" .reference "HOL.refl",
+      req "isabelle-terms" "term-ref" .reference "True"] stubCfg { maxQueriesPerCodeBlock := 0 }
+    check (bundle.contexts.map (·.key) == #["isabelle", "isabelle-terms"] &&
+        bundle.requests.map (·.key) == #["fact-code", "fact-ref", "term-ref"])
+      "single-session Isabelle runner did not deduplicate and merge both contexts in order"
+    let launchCount := (← IO.FS.readFile launchesFile).splitOn "\n" |>.filter (!·.isEmpty) |>.length
+    check (launchCount == 1) s!"expected 1 Isabelle server launch for both contexts, got {launchCount}"
+  IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
@@ -2385,6 +2562,6 @@ def main (args : List String) : IO Unit := do
     sourceSnapshotChecks
     (profileChecks *> directProfileChecks server *> clangdProfileChecks server *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
       analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
-      snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      isabelleSessionRunnerChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

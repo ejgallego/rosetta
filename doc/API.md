@@ -7,8 +7,10 @@ See the [package overview](../README.md) for installation, toolchain, and runtim
 
 `import Rosetta` exposes the Lean/Std core. Call `analyze profiles requests`
 to start and close one language server for each context used in the request
-list. If you already own an initialized client, pass it to `analyzeWithClient`
-to run one profile's requests on that server.
+list, or `analyzeSharedSession profiles requests` to run multiple contexts
+sharing a single compatible `ClientConfig` inside one session. If you already
+own an initialized client, pass it to `analyzeWithClient` to run one profile's
+requests on that server.
 
 ```lean
 import Rosetta
@@ -395,28 +397,46 @@ Live analysis and Manual enrichment both reject distinct authored requests
 with a shared key. Repeated inclusions of the same request are allowed.
 
 Compiled Manuals store an `AuthoredSource` (the exact string components of the
-Lean module name plus a compact 64-bit `sourceContentHash`) and compact maps of
-UTF-16 line starts. During elaboration, a physical source path must match the
-suffix for its named Lean module. The supplied path or its resolved symlink
-target can provide that match. This works for sibling Lake dependencies and
-non-Lake source layouts.
+Lean module name, a compact 64-bit `sourceContentHash`, and optional Lake
+package identity `packageId?` captured from `Environment.getModulePackage?`
+without embedding filesystem paths) and compact maps of UTF-16 line starts.
+During elaboration, a physical source path must match the suffix for its named
+Lean module. The supplied path or its resolved symlink target can provide that
+match. This works for sibling Lake dependencies and non-Lake source layouts.
 Angle-bracket placeholders, `untitled:` names, and non-file URIs beginning
 with `scheme:/` use `authored:///<input>`. Single-letter prefixes such as
 `C:/` and `z://` are reserved for drive paths.
 
-`resolveModuleSources srcDirs part` builds a pure resolver in
-`ExceptT String IO`. Supply the current absolute source directories,
-including the directories of contributing modules. This helper enforces
-filesystem containment and source freshness. It canonicalizes the directories,
-finds one regular source file per referenced module, checks that canonical
-files remain within their source directories, rejects conflicting compiled
-hashes for a single module, and verifies each module's `sourceContentHash`
-against the file on disk (normalizing CRLF to LF to match Lean's `FileMap`).
-Repeated matches to the same canonical file count once. Missing, ambiguous, or
-stale modules and symlink escapes are rejected. A custom `file:` URI must
-decode to an absolute local path. Encode whitespace and control characters with
-percent escapes. Lake's artifact cache can reuse the compiled Manual across
-checkouts and source-directory moves.
+`resolveModuleSourcesWith locate part` builds a pure `SourceResolver` in
+`ExceptT String IO` using a caller-supplied `AuthoredSource → ExceptT String IO
+System.FilePath` locator (for example backed by a Lake workspace or target
+graph). It validates authored metadata, rejects conflicting compiled hashes or
+metadata for a single module, requires each located path to be an absolute
+regular file, canonicalizes it, and verifies each module's `sourceContentHash`
+against the file on disk (normalizing CRLF to LF to match Lean's `FileMap`). A
+custom locator remains responsible for any workspace or directory containment
+policy beyond regular-file and content-hash verification.
+
+`resolveModuleSources srcDirs part (packageSrcDirs? := none)` builds on
+`resolveModuleSourcesWith` to enforce filesystem directory containment and
+uniqueness. Supply the current absolute source directories, including the
+directories of contributing modules. When `packageSrcDirs?` is supplied
+(`Array (String × System.FilePath)`), modules recording `packageId?` resolve
+strictly within the source directories registered for that package, while
+modules without a package identity fall back to `srcDirs`. `resolveModuleSources`
+canonicalizes the configured directories, finds one regular source file per
+referenced module, checks that canonical files remain within their source
+directories, and rejects missing, ambiguous, or stale modules and symlink
+escapes. Repeated matches to the same canonical file count once.
+
+`VersoRosetta.enrich` is pure and trusts its `SourceResolver`: it resolves
+compiled authored modules through the supplied resolver, validates request
+content and per-context distinct request order/membership (preserving
+first-occurrence order across repeated placements), and attaches matching
+snapshots for offline replay. A custom `file:` URI must decode to an absolute
+local path. Encode whitespace and control characters with percent escapes. Lake's
+artifact cache can reuse the compiled Manual across checkouts and
+source-directory moves.
 
 Custom Verso code-block extensions can call `VersoRosetta.pendingCodeRequest`
 to build a `PendingRequest` using the same deindentation line map, authored
@@ -518,7 +538,12 @@ Import `RosettaProverProfiles` and register the result of
 and defaults to `logic := "HOL"`, `imports := #["Main"]` and `noBuild := true`.
 Set `sessionDirectories` for Isabelle's repeatable `-d` flag. Build the target
 session before running with `noBuild := true`, or set `noBuild := false` to allow
-Isabelle to build it at startup.
+Isabelle to build it at startup. For multi-context Isabelle documents (facts
+and optional term references), use `IsabelleSessionConfig` (`validateContexts`,
+`resolveExecutable`, `toProverConfig`, `toProfiles`) and
+`analyzeIsabelleRequests requests cfg options workspaceRoot?` to validate all
+inputs up front and run both contexts inside a single shared
+`isabelle vscode_server` session.
 
 Each context analysis sends its code and reference commands in a synthetic
 `theory … imports … begin … end` overlay at a fresh URI below `root`. The

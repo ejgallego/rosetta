@@ -39,31 +39,61 @@ private def validateSourceModule (mod : Name) : Except String Unit := do
       !part.any (fun c => #['/', '\\', '\x00', ':'].contains c)) do
     throw invalid
 
-/-- Authored Lean module and content digest recorded when compiling a Manual. -/
+private def validatePackageId (mod : Name) (packageId? : Option String) : Except String Unit := do
+  if let some pkgId := packageId? then
+    if pkgId.trimAscii.isEmpty || pkgId.contains '\x00' then
+      throw s!"invalid authored package id for {mod}: {repr pkgId}"
+
+/-- Authored Lean module, content digest, and optional Lake package identity
+recorded when compiling a Manual. Contains no filesystem paths so Lake artifacts
+remain relocatable across checkouts and `srcDir` moves. -/
 structure AuthoredSource where
   module : Name
   contentHash : String
+  /-- Owning compiler package identity (`Environment.getModulePackage?`), when built inside a Lake package. -/
+  packageId? : Option String := none
 deriving BEq
+
+private def validateAuthoredSource (src : AuthoredSource) : Except String Unit := do
+  validateSourceModule src.module
+  validateContentHash src.contentHash
+  validatePackageId src.module src.packageId?
+
+private def quoteOptionString : Option String → TSyntax `term
+  | none => mkCIdent ``Option.none
+  | some value => Syntax.mkCApp ``Option.some #[quote value]
 
 instance : Quote AuthoredSource where
   quote source :=
-    ⟨Syntax.mkCApp ``AuthoredSource.mk #[quoteNameMk source.module, quote source.contentHash]⟩
+    ⟨Syntax.mkCApp ``AuthoredSource.mk #[
+      quoteNameMk source.module, quote source.contentHash,
+      quoteOptionString source.packageId?]⟩
 
 instance : ToJson AuthoredSource where
   toJson source :=
     -- ToJson is total. Use a present, invalid component list for names with
     -- numeric components or no components, so they cannot decode as synthetic.
     let parts := (sourceModuleComponents? source.module).getD #[]
-    Json.mkObj [("module", toJson parts), ("contentHash", toJson source.contentHash)]
+    let fields := [("module", toJson parts), ("contentHash", toJson source.contentHash)]
+    let fields := match source.packageId? with
+      | some pkgId => fields ++ [("packageId", toJson pkgId)]
+      | none => fields
+    Json.mkObj fields
+
+private def optionalStringField (json : Json) (field : String) : Except String (Option String) := do
+  match json.getObjVal? field with
+  | .error _ | .ok .null => return none
+  | .ok value => return some (← fromJson? value)
 
 instance : FromJson AuthoredSource where
   fromJson? json := do
     let parts ← json.getObjValAs? (Array String) "module"
     let mod := parts.foldl Name.str Name.anonymous
-    validateSourceModule mod
     let contentHash ← json.getObjValAs? String "contentHash"
-    validateContentHash contentHash
-    return { module := mod, contentHash }
+    let packageId? ← optionalStringField json "packageId"
+    let src : AuthoredSource := { module := mod, contentHash, packageId? }
+    validateAuthoredSource src
+    return src
 
 /-- Compiled intent stores an authored source (module and content hash) and a compact line map. -/
 structure PendingRequest where
@@ -134,8 +164,7 @@ private def PendingRequest.toRequest (pending : PendingRequest) (resolveSource :
   let uri ← match pending.source? with
     | none => pure "authored:///<input>"
     | some src => do
-      validateSourceModule src.module
-      validateContentHash src.contentHash
+      validateAuthoredSource src
       let uri ← resolveSource src.module
       let invalid := s!"invalid authored source URI for {src.module}"
       if uri.isEmpty || uri.contains '\x00' then throw invalid
@@ -343,7 +372,9 @@ private def authoredSource : DocElabM (Option AuthoredSource) := do
       throwError "authored source file {path} does not match Lean module {mod}"
   let fileMap ← getFileMap
   let (_, contentHash) ← getAuthoredSourceCache fileMap.source
-  return some { module := mod, contentHash }
+  let packageId? := (← getEnv).getModulePackage?
+  if let .error message := validatePackageId mod packageId? then throwError message
+  return some { module := mod, contentHash, packageId? }
 
 private def encodeLineStart (position : Lsp.Position) : String :=
   s!"{position.line}:{position.character}"
@@ -482,40 +513,82 @@ private def findModuleSource (dirs : Array System.FilePath) (mod : Name) :
   let some path := match? | throw s!"missing authored source for {mod}"
   return path
 
+/-- Resolve only the authored modules referenced by this Manual using a caller-supplied
+locator (for example backed by Lake's workspace/target graph). Validates authored
+metadata consistency, requires each located path to be an absolute regular file,
+canonicalizes it, and verifies that its on-disk content matches the compiled hash.
+The returned resolver performs no filesystem IO. -/
+def resolveModuleSourcesWith (locate : AuthoredSource → ExceptT String IO System.FilePath)
+    (part : Part Manual) : ExceptT String IO SourceResolver := do
+  let action := mapPartM (m := StateT (Std.HashMap Name AuthoredSource) (Except String)) (fun payload => do
+    if let some src := payload.intent.source? then
+      validateAuthoredSource src
+      let recorded ← get
+      if let some expected := recorded[src.module]? then
+        if expected.contentHash != src.contentHash then
+          throw s!"conflicting authored source hash for {src.module}"
+        unless expected == src do
+          throw s!"conflicting authored source metadata for {src.module}"
+      else
+        set (recorded.insert src.module src)
+    return payload) part
+  let (_, expectedSources) ← action.run {}
+  let mut sources : Std.HashMap Name String := {}
+  for (mod, src) in expectedSources.toArray do
+    let located ← locate src
+    validateSourceDir located
+    let fileMeta ← match ← located.metadata.toBaseIO with
+      | .ok m => pure m
+      | .error error => throw s!"cannot inspect authored source {located}: {error}"
+    unless fileMeta.type == .file do
+      throw s!"authored source path for {mod} is not a regular file: {located}"
+    let path ← canonicalSourcePath located
+    let diskText ← match ← (IO.FS.readFile path).toBaseIO with
+      | .ok text => pure text
+      | .error error => throw s!"cannot read authored source {path}: {error}"
+    unless sourceContentHash diskText == src.contentHash do
+      throw s!"authored source file '{path}' does not match compiled module '{mod}' (stale or modified source)"
+    sources := sources.insert mod (System.Uri.pathToUri path)
+  return fun mod => match sources[mod]? with
+    | some uri => .ok uri
+    | none => .error s!"missing authored source for {mod}"
+
 /-- Resolve only the authored modules referenced by this Manual, using absolute
-Lean source directories, and verify that each compiled module's content hash
-matches its authored source on disk. The returned resolver performs no filesystem IO. -/
-def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual) :
+Lean source directories (and optional package-scoped source directories), and
+verify that each compiled module's content hash matches its authored source on
+disk. When `packageSrcDirs?` is supplied, modules carrying a compiled `packageId?`
+are resolved strictly within the source directories registered for that package;
+modules without a package identity fall back to `srcDirs`. The returned resolver
+performs no filesystem IO. -/
+def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual)
+    (packageSrcDirs? : Option (Array (String × System.FilePath)) := none) :
     ExceptT String IO SourceResolver := do
   let dirs ← srcDirs.mapM fun dir => do
     validateSourceDir dir
     let canonical ← canonicalSourcePath dir
     unless ← canonical.isDir do throw s!"authored source path is not a directory: {dir}"
     pure canonical
-  let action := mapPartM (m := StateT (Std.HashMap Name String) (Except String)) (fun payload => do
-    if let some src := payload.intent.source? then
-      validateSourceModule src.module
-      validateContentHash src.contentHash
-      let hashes ← get
-      if let some expected := hashes[src.module]? then
-        unless expected == src.contentHash do
-          throw s!"conflicting authored source hash for {src.module}"
-      else
-        set (hashes.insert src.module src.contentHash)
-    return payload) part
-  let (_, expectedHashes) ← action.run {}
-  let mut sources : Std.HashMap Name String := {}
-  for (mod, expectedHash) in expectedHashes.toArray do
-    let path ← findModuleSource dirs mod
-    let diskText ← match ← (IO.FS.readFile path).toBaseIO with
-      | .ok text => pure text
-      | .error error => throw s!"cannot read authored source {path}: {error}"
-    unless sourceContentHash diskText == expectedHash do
-      throw s!"authored source file '{path}' does not match compiled module '{mod}' (stale or modified source)"
-    sources := sources.insert mod (System.Uri.pathToUri path)
-  return fun mod => match sources[mod]? with
-    | some uri => .ok uri
-    | none => .error s!"missing authored source for {mod}"
+  let canonicalPkgDirs? ← packageSrcDirs?.mapM fun rawDirs => do
+    let mut out : Array (String × System.FilePath) := #[]
+    for (pkgId, dir) in rawDirs do
+      if pkgId.trimAscii.isEmpty || pkgId.contains '\x00' then
+        throw s!"invalid package source directory id: {repr pkgId}"
+      validateSourceDir dir
+      let canonical ← canonicalSourcePath dir
+      unless ← canonical.isDir do
+        throw s!"package source path for '{pkgId}' is not a directory: {dir}"
+      unless out.contains (pkgId, canonical) do
+        out := out.push (pkgId, canonical)
+    return out
+  resolveModuleSourcesWith (fun src => do
+    match canonicalPkgDirs?, src.packageId? with
+    | some pkgDirs, some pkgId =>
+      let scopedDirs := (pkgDirs.filter (·.1 == pkgId)).map (·.2)
+      if scopedDirs.isEmpty then
+        throw s!"missing source directory for compiler package '{pkgId}' (module '{src.module}')"
+      findModuleSource scopedDirs src.module
+    | _, _ =>
+      findModuleSource dirs src.module) part
 
 /-- Resolve compiled authored modules using the current source lookup. -/
 def collect (resolveSource : SourceResolver) (part : Part Manual) : Except String (Array Request) := do
@@ -535,25 +608,39 @@ private def resolveExternalLinks (snapshot : RequestSnapshot)
           links := links.push (target, href)
   return links
 
-/-- Resolve compiled authored modules and attach matching snapshots for offline replay. -/
+/-- Resolve compiled authored modules and attach matching snapshots for offline replay.
+Also validates per-context request order and membership (preserving first-occurrence
+order across repeated placements) so sequential provers cannot silently replay a
+reordered or truncated bundle. -/
 def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual)
     (externalLink : DefinitionTarget → Option String := fun _ => none) :
     Except String (Part Manual) := do
   bundle.validate
   let byKey := bundle.requests.foldl (init := ({} : Std.HashMap String RequestSnapshot))
     fun map snapshot => map.insert snapshot.key snapshot
-  let action := mapPartM (m := StateT (Std.HashMap String Request) (Except String)) (fun payload => do
-    let request ← payload.toRequest resolveSource
-    if let some previous := (← get)[request.key]? then
-      unless previous == request do throw s!"conflicting request identity: {request.key}"
-    else
-      modify (·.insert request.key request)
-    let some snapshot := byKey[request.key]?
-      | throw s!"missing analysis for {request.key}"
-    unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
-    let links := resolveExternalLinks snapshot externalLink
-    return Payload.analyzed payload.intent snapshot links) part
-  let (part, seen) ← action.run {}
+  let action := mapPartM (m := StateT (Std.HashMap String Request × Std.HashMap String (List String)) (Except String))
+    (fun payload => do
+      let request ← payload.toRequest resolveSource
+      let (seen, docKeysByCtx) ← get
+      if let some previous := seen[request.key]? then
+        unless previous == request do throw s!"conflicting request identity: {request.key}"
+      else
+        let ctxKeys := request.key :: docKeysByCtx[request.context]?.getD []
+        set (seen.insert request.key request, docKeysByCtx.insert request.context ctxKeys)
+      let some snapshot := byKey[request.key]?
+        | throw s!"missing analysis for {request.key}"
+      unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
+      let links := resolveExternalLinks snapshot externalLink
+      return Payload.analyzed payload.intent snapshot links) part
+  let (part, (seen, docKeysByCtx)) ← action.run ({}, {})
+  let mut bundleKeysByCtx : Std.HashMap String (List String) := {}
+  for snapshot in bundle.requests do
+    let existing := bundleKeysByCtx[snapshot.context]?.getD []
+    bundleKeysByCtx := bundleKeysByCtx.insert snapshot.context (snapshot.key :: existing)
+  for (ctx, docKeysRev) in docKeysByCtx.toArray do
+    let bundleKeysRev := bundleKeysByCtx[ctx]?.getD []
+    unless docKeysRev == bundleKeysRev do
+      throw s!"analysis request order or membership changed for context '{ctx}'"
   let usedContexts := seen.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
     contexts.insert request.context
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key

@@ -34,6 +34,7 @@ open VersoRosetta
 #check VersoRosetta.snapshotHtml
 #check VersoRosetta.pendingCodeRequest
 #check VersoRosetta.AuthoredSource
+#check VersoRosetta.resolveModuleSourcesWith
 #check VersoRosetta.sourceContentHash
 #check VersoRosetta.sanitizeDiagnosticText
 #check VersoRosetta.sanitizeSnapshot
@@ -47,8 +48,13 @@ def main : IO Unit := do
   for (part, file) in #[(DepChapter.book.toPart, tomlDir / "DepChapter.lean"),
       (LeanChapter.book.toPart, leanDir / "LeanChapter.lean")] do
     let resolve ← IO.ofExcept (← (resolveModuleSources #[tomlDir, leanDir] part).run)
+    let resolvePkg ← IO.ofExcept (← (resolveModuleSources #[] part
+      (packageSrcDirs? := some #[("SiblingDep", tomlDir), ("LeanSibling", leanDir)])).run)
     let #[body, ref] ← IO.ofExcept (collect resolve part)
       | throw (IO.userError "expected the code block and reference")
+    let pkgReqs ← IO.ofExcept (collect resolvePkg part)
+    unless pkgReqs == #[body, ref] do
+      throw (IO.userError s!"package-aware resolution differed from srcDirs resolution: {Lean.toJson pkgReqs}")
     let uri := System.Uri.pathToUri file
     unless body.kind == .code && body.text == "alpha\n  βeta\n" &&
         body.origins == #[⟨uri, 8, 0⟩, ⟨uri, 9, 0⟩, ⟨uri, 10, 0⟩] &&
@@ -104,6 +110,7 @@ def main():
         output = args.output.resolve() if args.output else Path(temporary)
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
+             "#check Rosetta.analyzeSharedSession\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
@@ -168,6 +175,7 @@ def main():
                         "coqClientConfig", "coqDiagnostics", "coqProfile",
                         "clangdClientConfig", "clangdDiagnostics", "clangdProfile",
                         "isabelleClientConfig", "isabelleProfile",
+                        "IsabelleSessionConfig", "analyzeIsabelleRequests",
                     )), encoding="utf-8")
                 subprocess.run(["lake", "build", "rosetta/RosettaProverProfiles"], cwd=consumer, check=True)
                 subprocess.run(["lake", "env", "lean", profile_api.name], cwd=consumer, check=True)

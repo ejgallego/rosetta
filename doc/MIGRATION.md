@@ -424,3 +424,27 @@ Lean's `IO.Process.Child` (`tryWait` and `kill`):
     `true` while that descendant is still alive. Callers that need strict
     descendant containment after voluntary exit must run under an OS supervisor
     (such as a Linux subreaper).
+
+## Enrich ordering, package-aware source resolution, and Isabelle session runner
+
+- `VersoRosetta.enrich` now validates per-context distinct request order and
+  membership (preserving first-occurrence order across repeated placements),
+  rejecting bundles whose requests within a used context were reordered or had
+  entries dropped. `missing analysis for ...` and `analysis request changed: ...`
+  still fire first.
+- `VersoRosetta.AuthoredSource` adds optional `packageId?` metadata (defaulting
+  to `none` for JSON/source compatibility), captured automatically from
+  `Environment.getModulePackage?` without embedding filesystem paths so Lake
+  artifacts remain relocatable across `srcDir` moves.
+  `VersoRosetta.resolveModuleSourcesWith` provides the core metadata/hash
+  verification engine for custom locators (such as Lake's workspace graph), and
+  `VersoRosetta.resolveModuleSources` accepts an optional
+  `packageSrcDirs? : Option (Array (String × System.FilePath)) := none` argument
+  to scope package-owned modules to their package's source directories.
+- `Rosetta` adds `analyzeSharedSession`, running multiple contexts that share
+  one compatible `ClientConfig` inside a single LSP session with full
+  pre-flight validation before startup.
+- `Rosetta.ProverProfiles` adds `IsabelleSessionConfig` (`validateContexts`,
+  `resolveExecutable`, `toProverConfig`, `toProfiles`) and
+  `analyzeIsabelleRequests`, sharing a single `isabelle vscode_server` session
+  across fact and optional term contexts via `Rosetta.analyzeSharedSession`.
