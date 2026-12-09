@@ -138,10 +138,10 @@ Consumers can share `verify_tools`, `copy_fixtures`, and the
 context manager open through all sessions so they can resolve the verified
 executables and use the explicit `RUSTC` path.
 
-The client uses stdio transport and UTF-16 LSP positions. On Linux it uses
-Lean's `IO.Process.Child.kill` for forced process-group termination. Server
-commands and project configuration are caller-owned. See the [Linux teardown
-contract](doc/MIGRATION.md#lean-and-verso-v4370-rc1).
+The client uses stdio transport and UTF-16 LSP positions, and relies uniformly on
+Lean's `IO.Process.Child` (`tryWait` and `kill`) for bounded teardown without
+OS-specific `/proc` scanning. Server commands and project configuration are
+caller-owned. See the [process teardown contract](doc/MIGRATION.md#uniform-process-teardown).
 
 ## Use Rosetta
 

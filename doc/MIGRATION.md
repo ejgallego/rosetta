@@ -23,16 +23,11 @@ also require Verso directly, update its pin to `v4.37.0-rc1` to match the
 bridge. Run `lake update`, then rebuild and run your tests. If your project
 needs an earlier Lean toolchain, keep a Rosetta revision built for it.
 
-Lean 4.37 reaps the prover in the background. On Linux, Rosetta observes its
-exit with `Child.tryWait`, then checks procfs for live members of its process
-group, including descendants that redirected their stdio. When the group is
-empty, Rosetta sends no signal. If the leader or a group member is still
-running when Rosetta forces shutdown, `Child.kill` signals the group.
-
-Group termination after the leader exits is best-effort. If the last member
-exits and Linux reuses the process-group ID, a signal addressed to that ID can
-reach an unrelated group. Race-free signaling after reap requires upstream
-support in `IO.Process`. [Lean runtime change #16418](https://github.com/leanprover/lean4/pull/16418)
+Lean 4.37 reaps the prover in the background ([Lean runtime PR #16418](https://github.com/leanprover/lean4/pull/16418)).
+Earlier revisions on Lean 4.37 scanned Linux procfs after leader exit to detect
+surviving group members; that Linux-only scanner has since been removed in
+favor of uniform `IO.Process.Child` teardown across OSes (see
+[Uniform process teardown](#uniform-process-teardown)).
 
 ## Earlier VBP snapshots
 
@@ -400,3 +395,32 @@ caller-supplied `provenance`.) Revisions 1 and 2 are rejected.
     `snapshotLocation client languageId location`.
   - Replace `client.symbolSource languageId name container?` with
     `snapshotSymbol client languageId name container?`.
+
+## Uniform process teardown
+
+Rosetta no longer scans Linux `/proc/<pid>/stat` during session close or
+write-watchdog termination. Teardown now relies uniformly across OSes on
+Lean's `IO.Process.Child` (`tryWait` and `kill`):
+
+- Termination ownership is coordinated under the transport state mutex so at
+  most one of the write watchdog or `Client.close` attempts `child.kill`, and
+  a delayed watchdog join cannot leave a stubborn leader unclaimed.
+- When the server leader is still observed running past the close grace period
+  (or during a stuck write / cancelled startup), Rosetta calls `child.kill`
+  (on POSIX this signals the `setsid` process group; on Windows Lean ignores
+  `setsid` and terminates the child directly).
+- Once Rosetta observes leader exit (`tryWait` returns `some _`), it sends no
+  signal and does not scan `/proc`. Because `tryWait` and `child.kill` are
+  separate operations on top of Lean 4.37's background-reaping runtime
+  ([Lean PR #16418](https://github.com/leanprover/lean4/pull/16418)), a narrow
+  window remains if the leader exits between those two calls; eliminating that
+  race entirely requires further upstream `IO.Process` support.
+- `CloseReport.complete` covers reaping the leader, stopping Rosetta's own IO
+  workers, and reporting zero teardown errors:
+  - A descendant that outlives the leader while holding stdout/stderr open
+    produces `reaped := true`, `forced := false`, and `workersStopped := false`.
+  - A descendant that outlives a voluntarily exited leader with redirected
+    stdio does not hold Rosetta's pipes open, so `CloseReport.complete` can be
+    `true` while that descendant is still alive. Callers that need strict
+    descendant containment after voluntary exit must run under an OS supervisor
+    (such as a Linux subreaper).

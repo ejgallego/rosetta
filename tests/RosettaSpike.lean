@@ -237,34 +237,31 @@ private def heldParams (document : Document) (tag : String) : Json := Json.mkObj
   ("textDocument", Json.mkObj [("uri", toJson document.uri)]), ("tag", toJson tag)]
 
 /-- Deliberately create an escaped descendant, outside Rosetta's ownership, so
-cleanup fails honestly. The test owns and kills that descendant in all cases. -/
+cleanup fails honestly. The test owns and releases that descendant in all cases. -/
 private def cleanupFailureChecks (server : String) : EIO ClientError Unit := do
   for failAction in #[false, true] do
-    let escaped ← IO.mkRef (none : Option Nat)
-    try
-      let result ← (Client.withSession
-        { command := "python3", args := #[server], root := "." } fun client => do
-          let value ← client.request "test/escaped-descendant" .null
-          let pid ← EIO.ofExcept <| (fromJson? (α := Nat) value).mapError ClientError.protocol
-          escaped.set (some pid)
-          if failAction then discard <| client.request "test/error" .null
-        ).toBaseIO
-      match result with
-      | .error (.cleanup report original?) =>
-        check (report.reaped && !report.workersStopped && !report.complete)
-          "incomplete cleanup falsely claimed successful resource ownership"
-        if System.Platform.isLinux then
+    IO.FS.withTempDir fun dir => do
+      let release := dir / "release-escaped"
+      try
+        let result ← (Client.withSession
+          { command := "python3", args := #[server], root := "." } fun client => do
+            discard <| client.request "test/escaped-descendant" (toJson release.toString)
+            if failAction then discard <| client.request "test/error" .null
+          ).toBaseIO
+        match result with
+        | .error (.cleanup report original?) =>
+          check (report.reaped && !report.workersStopped && !report.complete)
+            "incomplete cleanup falsely claimed successful resource ownership"
           check (!report.forced && report.errors.isEmpty && report.workers.watchdog)
-            s!"unexpected cleanup report for an exited group with escaped pipes: {repr report}"
-        if failAction then
-          check (original? matches some (.server (-32097) "server-specific" none))
-            "cleanup erased the original typed server error"
-        else check original?.isNone "cleanup invented an original action error"
-      | _ => check false "incomplete scoped cleanup did not return a structured failure"
-    finally
-      if let some pid ← escaped.get then
-        let result ← IO.Process.output { cmd := "kill", args := #["-KILL", "--", toString pid] }
-        check (result.exitCode == 0) "test-owned escaped descendant was not killed"
+            s!"unexpected cleanup report for an exited leader with escaped pipes: {repr report}"
+          if failAction then
+            check (original? matches some (.server (-32097) "server-specific" none))
+              "cleanup erased the original typed server error"
+          else check original?.isNone "cleanup invented an original action error"
+        | _ => check false "incomplete scoped cleanup did not return a structured failure"
+      finally
+        IO.FS.writeFile release ""
+        IO.sleep 50
 
 private def checkDescendantStopped (server : String) (value : Json) (operation : String)
     (timeoutMs : Nat := 0) : EIO ClientError Unit := do
@@ -330,8 +327,8 @@ private def startupCancellationChecks (server : String) : EIO ClientError Unit :
            | .error error => s!"{operation} reported {error} after cancellation"
            | .ok _ => s!"{operation} succeeded after cancellation")
         let identities ← IO.ofExcept <| Json.parse (← IO.FS.readFile ready)
-        checkDescendantStopped server (identities.getObjValD "prover") "mock prover after cancellation"
-        checkDescendantStopped server (identities.getObjValD "descendant") "detached-stdio descendant after cancellation"
+        checkDescendantStopped server (identities.getObjValD "prover") "mock prover after cancellation" 2000
+        checkDescendantStopped server (identities.getObjValD "descendant") "detached-stdio descendant after cancellation" 2000
         let traffic ← IO.FS.readFile (root / "initialize-traffic")
         check traffic.isEmpty s!"{operation} sent traffic before initialize completed: {repr traffic}"
       catch error =>
@@ -339,23 +336,6 @@ private def startupCancellationChecks (server : String) : EIO ClientError Unit :
         IO.FS.writeFile (root / "release-initialize") ""
         discard <| IO.wait startup
         throw error
-
-/-- Even when all three stdio handles are redirected, the owned descendant
-must be dead before close completes. -/
-private def detachedDescendantChecks (server : String) : EIO ClientError Unit := do
-  unless System.Platform.isLinux do return
-  let client ← Client.start { command := "python3", args := #[server], root := "." }
-  let value ← try
-    client.request "test/detached-descendant" .null
-  catch error =>
-    discard <| client.close
-    throw error
-  let before ← IO.monoMsNow
-  let report ← client.close
-  check (report.complete && report.forced)
-    s!"leader exit left a descendant with detached stdio: {repr report}"
-  check ((← IO.monoMsNow) - before < 3000) "detached descendant cleanup exceeded its deadline"
-  checkDescendantStopped server value "close after leader exit"
 
 private def stuckWriteDescendantChecks (server large : String) : EIO ClientError Unit := do
   unless System.Platform.isLinux do return
@@ -377,7 +357,7 @@ private def stuckWriteDescendantChecks (server large : String) : EIO ClientError
         s!"stuck write did not force and complete cleanup: {repr report}"
       check ((← IO.monoMsNow) - before < 3000) "stuck-write cleanup exceeded its deadline"
       if closeDuringWrite then
-        checkDescendantStopped server descendant "close during a stuck write"
+        checkDescendantStopped server descendant "close during a stuck write" 2000
         check ((← IO.wait pending) matches .error .closed) "close did not interrupt the stuck write"
     finally
       discard <| client.close
@@ -606,12 +586,52 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
     s!"concurrent cleanup did not share a successful report: {repr reportA}; {repr reportB}"
   check (reprStr (← stubborn.close) == reprStr reportA) "repeated cleanup changed its report"
   check (forcedElapsed < 3000) "SIGKILL cleanup exceeded its deadline"
-  let inherited ← Client.start { command := "python3", args := #[server], root := "." }
-  discard <| inherited.request "test/descendant" .null
-  let inheritedReport ← inherited.close
-  check (inheritedReport.complete && inheritedReport.forced)
-    s!"leader exit left a descendant holding stdio: {repr inheritedReport}"
-  detachedDescendantChecks server
+  -- When the leader exits on its own while a descendant still holds stdio open,
+  -- close skips signaling after observing exit and reports incomplete worker cleanup.
+  IO.FS.withTempDir fun dir => do
+    let release := dir / "release-inherited"
+    try
+      let inherited ← Client.start { command := "python3", args := #[server], root := "." }
+      try
+        discard <| inherited.request "test/descendant" (toJson release.toString)
+      catch error =>
+        discard <| inherited.close
+        throw error
+      let inheritedReport ← inherited.close
+      check (inheritedReport.reaped && !inheritedReport.workersStopped &&
+          !inheritedReport.complete && !inheritedReport.forced && inheritedReport.errors.isEmpty)
+        s!"unexpected cleanup report for an exited leader with surviving stdio descendant: {repr inheritedReport}"
+    finally
+      IO.FS.writeFile release ""
+      IO.sleep 50
+  -- When the leader exits cleanly after spawning a detached-stdio descendant,
+  -- close reports complete for the leader and Rosetta's own workers without signaling
+  -- the already-reaped leader or scanning /proc.
+  if System.Platform.isLinux then
+    IO.FS.withTempDir fun dir => do
+      let release := dir / "release-detached"
+      try
+        let detachedClient ← Client.start { command := "python3", args := #[server], root := "." }
+        let descendant ← try
+          detachedClient.request "test/detached-descendant" (toJson release.toString)
+        catch error =>
+          discard <| detachedClient.close
+          throw error
+        let report ← detachedClient.close
+        check (report.complete && !report.forced && report.errors.isEmpty)
+          s!"unexpected cleanup report for an exited leader with detached descendant: {repr report}"
+        let stillRunning ← IO.Process.output {
+          cmd := "python3"
+          args := #[server, "--check-descendant",
+            toString (← EIO.ofExcept <| (descendant.getObjValAs? Nat "pid").mapError ClientError.protocol),
+            ← EIO.ofExcept <| (descendant.getObjValAs? String "group").mapError ClientError.protocol,
+            ← EIO.ofExcept <| (descendant.getObjValAs? String "started").mapError ClientError.protocol, "0"] }
+        check (stillRunning.exitCode != 0) "detached descendant exited before the test released it"
+        IO.FS.writeFile release ""
+        checkDescendantStopped server descendant "released detached descendant after voluntary exit" 2000
+      finally
+        IO.FS.writeFile release ""
+        IO.sleep 50
   let large := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
   stuckWriteDescendantChecks server large
   let blocked ← Client.start {

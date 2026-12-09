@@ -67,6 +67,8 @@ private structure State where
   droppedNotifications : Nat := 0
   failure? : Option ClientError := none
   closing : Bool := false
+  terminationClaimed : Bool := false
+  terminationSignaled : Bool := false
 
 private def fail (s : State) (error : ClientError) : State :=
   { s with failure? := s.failure? <|> some error, queue := #[], queuedBytes := 0, stopWriter := true }
@@ -164,25 +166,22 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State) :
     modify fun s => { (fail s error) with active? := none }
 
 /-- A partially written frame cannot be cancelled and followed by another frame.
-The watchdog retires the transport and may signal an observed live group. Close
-waits for the watchdog to stop before deciding whether to send a signal itself. -/
+The watchdog retires the transport and may claim forced termination under the
+state mutex. Close claims termination if the watchdog has not already done so. -/
 private def watchWrites {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
     (state : Std.Mutex State) : BaseIO (Bool × Array String) := do
   repeat
     let now ← IO.monoMsNow
-    let (expired, stopped) ← state.atomically do
+    let (claimKill, stopped) ← state.atomically do
       let s ← get
-      if s.closing then return (false, true)
+      if s.closing || s.terminationClaimed then return (false, true)
       if s.active?.any (fun frame => s.failure?.isSome || now ≥ frame.deadline) then
-        set (fail s (.deadline "write"))
+        set { (fail s (.deadline "write")) with terminationClaimed := true }
         return (true, false)
       return (false, s.stopWriter && s.active?.isNone)
-    if expired then
-      return ← forceTerminate child do
-        if System.Platform.isLinux then
-          hasLiveGroupMember child.pid ((← IO.monoMsNow) + groupScanTimeoutMs)
-        else
-          pure (← child.tryWait).isNone
+    if claimKill then
+      return ← forceTerminate child (do pure (← child.tryWait).isNone)
+        (state.atomically do modify fun s => { s with terminationSignaled := true })
     if stopped then return (false, #[])
     IO.sleep 2
   return (false, #[])
