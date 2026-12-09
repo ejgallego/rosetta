@@ -23,8 +23,10 @@ structure WorkerStatus where
 def WorkerStatus.complete (status : WorkerStatus) : Bool :=
   status.reader && status.writer && status.stderr && status.watchdog
 
-/-- Cleanup succeeds only when the child is reaped and every IO worker stops.
-An incomplete report is retained for repeated/concurrent close callers. -/
+/-- Cleanup succeeds when the server leader is reaped, every Rosetta IO worker
+stops, and no teardown errors occur. Descendants with redirected stdio that
+outlive a voluntarily exited leader are not tracked here. An incomplete report
+is retained for repeated/concurrent close callers. -/
 structure CloseReport where
   reaped : Bool := false
   workers : WorkerStatus := {}

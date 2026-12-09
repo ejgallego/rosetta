@@ -73,12 +73,9 @@ def spawn_descendant(*, escaped=False, detached=False, release=None):
         os.close(ready_write)
         if release is not None:
             wait_for_test_cleanup(release)
-        elif detached:
-            # Bound the lifetime even when cleanup under test is broken.
-            time.sleep(30)
         else:
-            while True:
-                time.sleep(60)
+            # Bound the lifetime even when cleanup under test is broken or an RPC reply is lost.
+            time.sleep(30)
         os._exit(0)
     os.close(ready_write)
     try:
@@ -636,7 +633,10 @@ while True:
         reply(request_id, True)
     elif method in ("test/descendant", "test/escaped-descendant", "test/detached-descendant"):
         detached = method == "test/detached-descendant"
-        pid = spawn_descendant(escaped=method == "test/escaped-descendant", detached=detached)
+        release = Path(params) if isinstance(params, str) and params else None
+        pid = spawn_descendant(
+            escaped=method == "test/escaped-descendant", detached=detached, release=release
+        )
         reply(request_id, process_identity(pid) if detached else pid)
         if method == "test/descendant":
             sys.exit(0)

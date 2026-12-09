@@ -371,23 +371,21 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
   discard <| (client.requestCore "shutdown" none 500 none none true).toBaseIO
   discard <| (client.notifyCore "exit" none true).toBaseIO
   client.state.atomically do modify fun s => { s with stopWriter := true }
-  let watchdogWaitMs := groupScanTimeoutMs + groupStopTimeoutMs + 200
-  let watchdogJoined ← waitFor watchdogWaitMs (IO.hasFinished client.watchdog)
-  let (forced, errors) ← if watchdogJoined then do
-    let (forced, watchdogErrors) ← IO.wait client.watchdog
-    if forced then pure (true, watchdogErrors)
+  let watchdogJoined ← waitFor watchdogJoinTimeoutMs (IO.hasFinished client.watchdog)
+  let (watchdogForced, watchdogErrors) ← if watchdogJoined then IO.wait client.watchdog
+    else pure (false, #["termination watchdog exceeded its join deadline"])
+  let claimClose ← client.state.atomically do
+    let s ← get
+    if s.terminationClaimed then return false
+    set { s with terminationClaimed := true }
+    return true
+  let (forced, errors) ← if !claimClose then
+      pure (watchdogForced, watchdogErrors)
     else
-      let (forced, errors) ← forceTerminate client.child do
+      let (closeForced, closeErrors) ← forceTerminate client.child do
         let leaderExited ← waitForChildExit client.child 500
-        -- On Linux, require a live member even after a timeout because the
-        -- runtime's exit callback may be delayed. An escaped descendant can
-        -- keep pipes open after the entire group has exited.
-        if System.Platform.isLinux then
-          hasLiveGroupMember client.child.pid ((← IO.monoMsNow) + groupScanTimeoutMs)
-        else
-          pure !leaderExited
-      pure (forced, watchdogErrors ++ errors)
-  else pure (false, #["termination watchdog exceeded its join deadline"])
+        pure !leaderExited
+      pure (watchdogForced || closeForced, watchdogErrors ++ closeErrors)
   let mut errors := errors
   let reaped ← match ← (waitForChildExit client.child 500).toBaseIO with
     | .ok reaped => pure reaped
@@ -396,9 +394,11 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
       pure false
   discard <| waitFor 500 client.pipesStopped
   let workers ← client.workerStatus
+  let watchdogSignaled ← client.state.atomically do return (← get).terminationSignaled
+  let forced := forced || watchdogSignaled
   if !watchdogJoined && workers.watchdog then
-    let (forced, watchdogErrors) ← IO.wait client.watchdog
-    return { reaped, workers, forced, errors := errors ++ watchdogErrors }
+    let (lateForced, lateErrors) ← IO.wait client.watchdog
+    return { reaped, workers, forced := forced || lateForced, errors := errors ++ lateErrors }
   return { reaped, workers, forced, errors }
 
 /-- One caller owns cleanup; concurrent and repeated callers share its report.

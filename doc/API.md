@@ -123,11 +123,13 @@ Pass `(cancel? := some token)` to either startup call to cancel the LSP
 handshake. If the token is already cancelled, Rosetta returns
 `ClientError.cancelled "initialize"` before spawning the prover. If Rosetta
 observes cancellation while the prover is still handling `initialize`, it
-closes the transport and cleans up the process group before returning that
-error. The prover receives no further LSP requests or notifications during
-that wait. Incomplete teardown returns `ClientError.cleanup` with
-the close report and the original cancellation. Once startup succeeds, pass
-the token explicitly to any requests or waits you want to cancel.
+closes the transport and terminates the still-running prover (on POSIX, its
+`setsid` process group; on Windows, the child process directly) before
+returning that error. The prover receives no further LSP requests or
+notifications during that wait. Incomplete teardown returns
+`ClientError.cleanup` with the close report and the original cancellation.
+Once startup succeeds, pass the token explicitly to any requests or waits you
+want to cancel.
 
 Fallible operations above use `EIO ClientError`. Deadlines and caller-owned
 cancellation tokens remain optional request parameters. The client-wide
@@ -463,14 +465,24 @@ there is no hover content.
 Session close is bounded. The writer owns stdin exclusively and dropping it
 signals EOF. `CloseReport.workers` records reader, writer, stderr and watchdog
 completion sampled after cleanup; `workersStopped` is computed from those fields.
-On Linux, close observes the leader's exit and checks procfs for live members
-of its process group, including descendants with redirected stdio. If the
-group is empty, close sends no signal. Forced termination uses `SIGKILL` on
-the group and checks for surviving members. Inspection and termination errors
-appear in `CloseReport.errors`. A descendant that leaves the group can keep a
-pipe open, in which case the report shows incomplete worker cleanup.
-Group termination after leader exit is best-effort because Linux can reuse
-the numeric group ID. See the [Lean 4.37 migration notes](MIGRATION.md#lean-and-verso-v4370-rc1).
+`CloseReport.complete` means the server leader was reaped, Rosetta's own IO
+workers stopped, and no teardown errors occurred.
+Close waits for the server leader to exit via `IO.Process.Child.tryWait`. If
+the leader is still observed running when the grace period expires (or when the
+write watchdog claims termination), forced termination invokes
+`IO.Process.Child.kill` (signaling the `setsid` process group on POSIX; on
+Windows Lean ignores `setsid` and terminates the child directly). Once Rosetta
+observes leader exit via `tryWait`, it sends no signal and does not scan `/proc`
+(a narrow OS-level race remains if the leader exits between `tryWait` and
+`kill`). Termination errors appear in `CloseReport.errors`. A descendant that
+outlives the leader (or leaves its process group) and keeps stdio pipes open
+causes `CloseReport` to report incomplete worker cleanup (`reaped := true`,
+`workersStopped := false`). A descendant that outlives a voluntarily exited
+leader with redirected stdio does not hold Rosetta's pipes open, so
+`CloseReport.complete` can be `true` while that descendant is still alive;
+callers requiring strict descendant containment after voluntary leader exit
+should supervise Rosetta under an OS supervisor (such as a Linux subreaper).
+See the [uniform process teardown notes](MIGRATION.md#uniform-process-teardown).
 
 ## Prover profiles
 
