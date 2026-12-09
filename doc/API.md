@@ -456,9 +456,11 @@ projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
   races).
 - Sanitizes diagnostics (including `relatedInformation`) and hovers via
   `sanitizeSnapshot` before emitting them.
-- Maps diagnostic start and end positions directly through `request.origins` so
-  single-line, multiline, and newline-only spans resolve to exact authored
-  offsets (falling back to `fallbackRef` only if a range cannot be mapped).
+- Maps diagnostic start and end positions directly through `request.origins`
+  (preferring Lean's projected `fullRange?` when present and falling back to
+  `range`) so single-line, multiline, and newline-only spans resolve to exact
+  authored offsets (falling back to `fallbackRef` only if a range cannot be
+  mapped).
 - Projects Markdown hovers directly and wraps plaintext hovers in a dynamic
   backtick fence; Verso's Lean LSP `textDocument/hover` handler serves them
   natively.
@@ -476,38 +478,56 @@ projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
 
 ### Opt-in live editor mode
 
-`Rosetta.analyzeWithDocument client profile requests ownedRef options` analyzes
-one context in a persistent caller-owned document slot (`IO.Ref (Option
+`Rosetta.analyzeWithDocument client profile requests ownedRef options focusKey?`
+analyzes one context in a persistent caller-owned document slot (`IO.Ref (Option
 OwnedDocument)`), opening the overlay once and updating it via
 `OwnedDocument.change` across edits (falling back to close + reopen when a
 server does not support document synchronization, and updating `ownedRef`
-immediately so cancellations never leave a stale handle).
+immediately so cancellations never leave a stale handle). Pass
+`focusKey? := some key` to elaborate the full prefix while querying and
+returning only the focused snapshot, and `AnalysisOptions.includeDefinitions := false`
+to skip `textDocument/definition` RPCs when only diagnostics and hovers are needed.
+Use `Client.matchesConfig` to check whether a `ClientConfig` matches a running
+client after canonicalizing `root`.
 
 `VersoRosetta` layers opt-in live editing on top of `analyzeWithDocument` and
 `projectSnapshotToEditor`:
 
 - Set `set_option rosetta.live true` (default `false`) and register a provider
-  with `VersoRosetta.registerLiveContext context config` (stored in a
-  non-persistent `EnvExtension`, never written to `.olean` files). Use
-  `LiveContextConfig.ofProfile profile options` for a static provider, or
-  `{ resolve, options }` when dynamic inputs (such as `preamble` or `imports`)
-  can change without re-running `registerLiveContext` so the `ContextProfile`
-  and its optional cache partition key (`some key`, or `none` to disable
-  memoization) are derived atomically from one read.
+  with `VersoRosetta.registerLiveProfile context mkProfile options` for static
+  profiles (writing `context` once) or `VersoRosetta.registerLiveContext context config`
+  for dynamic providers (stored in a non-persistent `EnvExtension`, never
+  written to `.olean` files). Use `LiveContextConfig.ofProfile profile options`
+  for static configs, or `{ resolve, options }` when dynamic inputs (such as
+  `preamble` or `imports`) can change without re-running `registerLiveContext`
+  so the `ContextProfile` and its optional cache partition key (`some key`, or
+  `none` to disable memoization) are derived atomically from one read.
 - Live analysis runs **only** when both `rosetta.live = true` and
   `Elab.inServer = true`; batch `lake build` never spawns a prover.
-- A process-local session pool keeps one warm `Rosetta.Client` per registered
-  context, reuses persistent `OwnedDocument`s when `profile.overlay` returns
-  the same document path (while preserving fresh per-analysis overlay URIs for
-  profiles that need them, such as Isabelle), memoizes exact ordered request
-  prefixes (bounded to 64 entries per context), validates transport health
-  (`Client.isAlive`) and canonical `ClientConfig` before cache lookup,
-  invalidates cached prefixes when `registerLiveContext` is re-evaluated or
-  workspace configuration changes, makes slot acquisition and cache hits
-  cancellation-aware (`Core.Context.cancelTk?` and `AnalysisOptions.cancel?`),
-  evicts retired transports so subsequent requests restart cleanly, and
-  propagates incomplete `CloseReport`s via `ClientError.cleanup` during
-  automatic client replacement or recovery.
+- **Session pool & caching**: one warm `Rosetta.Client` per registered context
+  per Lean file-worker process. Persistent `OwnedDocument`s are reused via
+  `didChange` when `profile.overlay` returns a stable document path (e.g.
+  `LeanConfig.document? := some "_RosettaLive.lean"`), while preserving fresh
+  overlay URIs for profiles that need them (such as Isabelle). Each live request
+  queries only the focused placement with `includeDefinitions := false`, and
+  caches exact `(providerKey, profile, focusKey, ordered prefix)` entries
+  (bounded to 256 entries per context).
+- **Lifecycle, cancellation & failure handling**: validates transport health
+  (`Client.isAlive`) and canonical `ClientConfig` (`Client.matchesConfig`)
+  before cache lookup; invalidates cached prefixes on re-registration or config
+  changes; bridges `Core.Context.cancelTk?` via event-driven
+  `IO.CancelToken.onSet` (zero polling/sleep overhead on cache hits); latches
+  server startup failures once per context for the remainder of the document
+  elaboration pass (warning once with the failing executable on the first block
+  while continuing to record subsequent blocks in the prefix; re-registering,
+  editing the registration or first block, or restarting the file triggers a
+  fresh launch);
+  evicts retired transports so subsequent requests restart cleanly; and
+  propagates incomplete `CloseReport`s via `ClientError.cleanup` even under
+  concurrent cancellation.
+- **Prefix semantics**: each `lspCode`/`lspRef` block is analyzed against the
+  document prefix ending at that block, so authors should finish each foreign
+  command within one block.
 - `lspCode` and `lspRef` call `VersoRosetta.projectLivePendingRequest`
   automatically (reusing the cached `EditorSourceIndex` for the current
   `FileMap.source`); custom Verso extensions can call
@@ -515,7 +535,7 @@ immediately so cancellations never leave a stale handle).
 - Call `VersoRosetta.closeLiveSession context` (`BaseIO (Option CloseReport)`)
   or `VersoRosetta.closeLiveSessions` (`BaseIO (Array (String × CloseReport))`)
   to retire and shut down warm sessions explicitly with observable teardown
-  reports. See
+  reports. Sessions otherwise stay warm until the Lean file worker exits. See
   [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean)
   for a runnable example you can open directly in VS Code.
 
@@ -599,9 +619,10 @@ and the subsequent request.
 For composed analysis, use `rustProfile key config`, `coqProfile key config`,
 `clangdProfile key config`, `leanProfile key config`, or `isabelleProfile key
 config`. The Rust, Rocq and clangd configs extend `Config` with the path to a
-project member. `LeanConfig` extends `Config` with optional `document?` (leave
-`none` to open a virtual scratch `.lean` overlay under `client.root` without
-writing to disk, or pass `some path` for a fixed overlay path) and optional
+project member. `LeanConfig` extends `Config` with optional `document?` (leave `none` to open a
+fresh virtual scratch `.lean` overlay per analysis without writing to disk, or
+pass a fixed path such as `some "_RosettaLive.lean"` so live sessions reuse one
+warm Lean file worker via `didChange`) and optional
 `preamble` (for example shared `import`/`open` lines; leaving `preamble` empty
 allows `import` statements in the first authored block). `leanClientConfig`
 forces `initializationOptions.hasWidgets := false` so standard LSP diagnostics

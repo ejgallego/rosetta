@@ -20,6 +20,20 @@ during replay. They also check source origins, repeated IDs, definition links to
 the first code panel in both output modes, Unicode text and escaped hover content.
 The tests and mock example require Python 3.
 
+## Live editor mode (VS Code)
+
+To try live diagnostics and hovers inside a Verso manual right away, open the
+`verso/` package and [LiveLeanManual.lean](examples/LiveLeanManual.lean) in VS Code:
+
+```sh
+code verso verso/examples/LiveLeanManual.lean
+```
+
+Hover `n`, `step`, `Nat.add`, or `myBox.val`, or edit a definition to introduce
+a type error and undo it. Live mode requires both `set_option rosetta.live true`
+and `Elab.inServer = true` (batch `lake build` never spawns a prover). Complete
+each foreign command within a single `lspCode` block.
+
 ## A complete runnable workflow
 
 From this directory, run:

@@ -12,19 +12,20 @@ open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 -- Batch `lake build` never spawns a prover (live mode only runs when `Elab.inServer = true`).
 set_option rosetta.live true
 
-run_cmd VersoRosetta.registerLiveContext "lean" <| LiveContextConfig.ofProfile <|
-  Rosetta.ProverProfiles.leanProfile "lean" {
-    client := { command := "lean", args := #["--server"], root := ".", timeoutMs := 60000 }
-    document? := some "_RosettaLive.lean"
-    preamble := "open Nat"
-  }
+-- `document?` names a stable virtual overlay (never written to disk) so Rosetta
+-- keeps one warm Lean file worker across edits via `didChange`.
+run_cmd VersoRosetta.registerLiveProfile "lean" (Rosetta.ProverProfiles.leanProfile · {
+  client := { command := "lean", args := #["--server"], root := ".", timeoutMs := 60000 }
+  document? := some "_RosettaLive.lean"
+  preamble := "open Nat"
+})
 
 #docs (Genre.Manual) liveLeanDoc "Live Lean 4 via Rosetta" :=
 :::::::
-Open this file in VS Code (`code verso/`) to edit the Lean blocks below live
-through a persistent `lean --server` session managed by Rosetta. Hover `n`,
-`step`, `Nat.add`, or `myBox.val`, or introduce a type error to see live
-diagnostics.
+Open this file in VS Code (`code verso verso/examples/LiveLeanManual.lean`) to
+edit the Lean blocks below live through a persistent `lean --server` session
+managed by Rosetta. Hover `n`, `step`, `Nat.add`, or `myBox.val`, or introduce
+a type error to see live diagnostics (finish each Lean command within one block).
 
 ```lspCode "defs" (context := "lean")
 structure Box where
@@ -38,8 +39,8 @@ def myBox : Box := ⟨step 1⟩
 theorem example_step : myBox.val = 2 := rfl
 ```
 
-References in prose resolve against the composed overlay:
+References in prose resolve against the composed overlay (explicit keys are optional):
 {lspRef "ref-step" (context := "lean")}[`step`],
-{lspRef "ref-add" (context := "lean")}[`Nat.add`], and
+{lspRef (context := "lean")}[`Nat.add`], and
 {lspRef "ref-field" (context := "lean")}[`myBox.val`].
 :::::::

@@ -63,6 +63,9 @@ structure AnalysisOptions where
   maxQueriesPerCodeBlock : Nat := 32
   /-- Token types to query in code blocks. References are queried independently. -/
   queryTokenTypes : Array String := defaultQueryTokenTypes
+  /-- Query `textDocument/definition` alongside hovers. Set to `false` when only
+  diagnostics and hovers are needed (such as live editor projection). -/
+  includeDefinitions : Bool := true
   /-- Deadline for each feature request, defaulting to `ClientConfig.timeoutMs`. -/
   requestTimeoutMs? : Option Nat := none
   /-- Checked between analysis phases and passed to session startup, diagnostic collection,
@@ -139,7 +142,8 @@ private def supports (capabilities : Json) (key : String) : Bool :=
   | _ => true
 
 private def query (document : Document) (caps : Json) (projection? : Option Projection)
-    (position : Lsp.Position) (range : Lsp.Range) (options : AnalysisOptions) :
+    (position : Lsp.Position) (range : Lsp.Range) (options : AnalysisOptions)
+    (focusKey? : Option String := none) :
     EIO ClientError QuerySnapshot := do
   options.checkCancelled
   let uri := document.uri
@@ -148,7 +152,7 @@ private def query (document : Document) (caps : Json) (projection? : Option Proj
       attempt (document.hover position timeoutMs options.cancel?)
     else pure .unsupported
   options.checkCancelled
-  let definitions ← if supports caps "definitionProvider" then
+  let definitions ← if options.includeDefinitions && supports caps "definitionProvider" then
       attempt (document.definitions position timeoutMs options.cancel?)
     else pure .unsupported
   let mut localTargets := #[]
@@ -160,7 +164,8 @@ private def query (document : Document) (caps : Json) (projection? : Option Proj
           continue
       if let .ok (_, mapped) := projection.mapServerRange target.selectionRange then
         for location in mapped.locations do
-          unless localTargets.contains location.uri do localTargets := localTargets.push location.uri
+          if focusKey?.all (· == location.uri) then
+            unless localTargets.contains location.uri do localTargets := localTargets.push location.uri
   return { range, hover, definitions, localTargets }
 
 -- Prepending keeps insertion constant-time. Consumers reverse each group once.
@@ -251,17 +256,19 @@ private def projectedTokens (tokens : Outcome (Array SemanticSpan)) (spans : Lis
   | .failed message => .failed message
 
 private def queryTokens (document : Document) (caps : Json) (projection? : Option Projection)
-    (spans : List (SemanticSpan × Lsp.Position)) (options : AnalysisOptions) :
+    (spans : List (SemanticSpan × Lsp.Position)) (options : AnalysisOptions)
+    (focusKey? : Option String := none) :
     EIO ClientError (Array QuerySnapshot) := do
   let mut queries := #[]
   for (token, position) in spans do
     if queries.size ≥ options.maxQueriesPerCodeBlock then break
     unless options.queryTokenTypes.contains token.tokenType do continue
-    queries := queries.push (← query document caps projection? position token.range options)
+    queries := queries.push (← query document caps projection? position token.range options focusKey?)
   return queries
 
 private def analyzePreparedDocument (client : Client) (document : Document)
-    (prepared : PreparedContext) (options : AnalysisOptions) :
+    (prepared : PreparedContext) (options : AnalysisOptions)
+    (focusKey? : Option String := none) :
     EIO ClientError (Array RequestSnapshot × ContextObservation) := do
   let ⟨profile, _, projection, placements⟩ := prepared
   options.checkCancelled
@@ -273,10 +280,12 @@ private def analyzePreparedDocument (client : Client) (document : Document)
   for placement in placements do
     options.checkCancelled
     let request := placement.request
+    if let some focusKey := focusKey? then
+      unless request.key == focusKey do continue
     let spans := projected.spansFor request.key
     let queries ← if let some (position, range) := placement.reference? then
-        pure #[← query document caps (some projection) position range options]
-      else queryTokens document caps (some projection) spans options
+        pure #[← query document caps (some projection) position range options focusKey?]
+      else queryTokens document caps (some projection) spans options focusKey?
     snapshots := snapshots.push {
       key := request.key, context := request.context, kind := request.kind, text := request.text
       languageId := document.languageId, tokens := projectedTokens tokens spans, queries
@@ -399,19 +408,32 @@ private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO Cl
   options.checkCancelled
   return bundle
 
-private def sameClientConfig (expected actual : ClientConfig) (expectedCanonical := false) :
-    EIO ClientError Bool := do
-  if !expectedCanonical && expected == actual then return true
+private def sameClientConfig (expected actual : ClientConfig) : EIO ClientError Bool := do
+  if expected == actual then return true
   unless expected == { actual with root := expected.root } do return false
   let canonicalRoot := fun (path : System.FilePath) => do
     match ← (IO.FS.realPath path).toBaseIO with
     | .ok root => pure (some root)
     | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => pure none
     | .error error => throw <| ClientError.io error
-  let expectedRoot? ← if expectedCanonical then pure (some expected.root) else canonicalRoot expected.root
-  match expectedRoot?, ← canonicalRoot actual.root with
+  match ← canonicalRoot expected.root, ← canonicalRoot actual.root with
   | some leftRoot, some rightRoot => return leftRoot == rightRoot
   | _, _ => return false
+
+private def prepareSessionContext (client : Client) (profile : ContextProfile)
+    (requests : Array Request) (options : AnalysisOptions)
+    (focusKey? : Option String := none) : EIO ClientError (Option PreparedContext) := do
+  options.checkCancelled
+  unless ← client.matchesConfig profile.client do
+    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
+  let unique ← uniqueRequests requests options
+  unless unique.all (·.context == profile.key) do
+    throw <| ClientError.invalidInput "analysis requests must match the session profile context"
+  if let some focusKey := focusKey? then
+    unless unique.any (·.key == focusKey) do
+      throw <| ClientError.invalidInput s!"focus key '{focusKey}' is not present in analysis requests"
+  if unique.isEmpty then return none
+  return some (← prepareContext profile unique)
 
 /-- Analyze one context in a caller-owned initialized session. The profile
 configuration must match the client's, after canonicalizing the root, and all
@@ -421,14 +443,8 @@ its original URI and admitted version.
 The diagnostic callback receives the analysis token and owns its waits. -/
 def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
-  options.checkCancelled
-  unless ← sameClientConfig client.config profile.client (expectedCanonical := true) do
-    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
-  let unique ← uniqueRequests requests options
-  unless unique.all (·.context == profile.key) do
-    throw <| ClientError.invalidInput "analysis requests must match the session profile context"
-  if unique.isEmpty then return ← checkedBundle { requests := #[], contexts := #[] } options
-  let prepared ← prepareContext profile unique
+  let some prepared ← prepareSessionContext client profile requests options
+    | return ← checkedBundle { requests := #[], contexts := #[] } options
   let (snapshots, observation) ← analyzeContext client prepared options
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
@@ -438,18 +454,15 @@ initialized session. Opens the overlay on first use and updates it in place via
 the server does not support document synchronization or the URI/language
 changes), keeping per-file workers and incremental snapshots warm across edits.
 Updates `ownedRef` immediately on open/change/close so cancellation or errors
-never leave a stale handle in the slot. -/
+never leave a stale handle in the slot. When `focusKey?` is supplied, the full
+prefix is elaborated in the overlay while feature queries and returned snapshots
+are restricted to that single request key. -/
 def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests : Array Request)
-    (ownedRef : IO.Ref (Option OwnedDocument)) (options : AnalysisOptions := {}) :
+    (ownedRef : IO.Ref (Option OwnedDocument)) (options : AnalysisOptions := {})
+    (focusKey? : Option String := none) :
     EIO ClientError Bundle := do
-  options.checkCancelled
-  unless ← sameClientConfig client.config profile.client (expectedCanonical := true) do
-    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
-  let unique ← uniqueRequests requests options
-  unless unique.all (·.context == profile.key) do
-    throw <| ClientError.invalidInput "analysis requests must match the session profile context"
-  if unique.isEmpty then return ← checkedBundle { requests := #[], contexts := #[] } options
-  let prepared ← prepareContext profile unique
+  let some prepared ← prepareSessionContext client profile requests options focusKey?
+    | return ← checkedBundle { requests := #[], contexts := #[] } options
   let ⟨_, path, projection, _⟩ := prepared
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
@@ -479,7 +492,7 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
         ownedRef.set none
         openFresh
     | none => openFresh
-  let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options
+  let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options focusKey?
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
 /-- Analyze a complete plan once at the generator boundary. Duplicate identical

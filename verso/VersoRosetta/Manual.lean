@@ -242,7 +242,9 @@ block_extension Block.lspContexts (contexts : Array ContextObservation) where
         Lean.Html.element "details" #[] <| .seq #[
           Lean.Html.element "summary" #[] (.text s!"Analysis context: {context.key}"),
           Lean.Html.element "p" #[] (.text (sanitizeDiagnosticText context.diagnosticCoverage)),
-          Lean.Html.element "ul" #[] <| .seq <| context.generatedDiagnostics.map fun diagnostic =>
+          Lean.Html.element "ul" #[] <| .seq <|
+            (context.generatedDiagnostics.filter fun d =>
+              d.severity? != some .information && d.severity? != some .hint).map fun diagnostic =>
             Lean.Html.element "li" #[] (.text s!"Context diagnostic: {sanitizeDiagnosticText diagnostic.message}")]
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Array ContextObservation) data with

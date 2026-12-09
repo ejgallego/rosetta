@@ -24,7 +24,7 @@ deriving Inhabited, BEq, ToJson, FromJson
 inductive RequestKind where
   | code
   | reference
-deriving Inhabited, BEq, ToJson, FromJson
+deriving Inhabited, BEq, Hashable, ToJson, FromJson
 
 /-- Inert, serializable author intent. Contains neither process configuration nor
 results. `origins` describes the lines of `text`, including a final empty line. -/

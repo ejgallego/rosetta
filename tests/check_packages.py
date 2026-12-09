@@ -42,6 +42,7 @@ open VersoRosetta
 #check VersoRosetta.LiveContextConfig
 #check VersoRosetta.LiveContextConfig.ofProfile
 #check VersoRosetta.registerLiveContext
+#check VersoRosetta.registerLiveProfile
 #check VersoRosetta.projectLiveRequest
 #check VersoRosetta.projectLivePendingRequest
 #check VersoRosetta.closeLiveSession
@@ -125,6 +126,8 @@ def main():
              "#check Rosetta.analyzeWithDocument\n"
              "#check Rosetta.Document.belongsTo\n"
              "#check Rosetta.Client.isAlive\n"
+             "#check Rosetta.Client.matchesConfig\n"
+             "#check Rosetta.AnalysisOptions.includeDefinitions\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"

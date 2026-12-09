@@ -35,27 +35,11 @@ structure EditorSourceIndex where
 def EditorSourceIndex.ofString (text : String) : EditorSourceIndex :=
   { index := SourceIndex.ofString text, firstCR? := firstCRByte? text }
 
-private def maxBacktickRunEditor (text : String) : Nat := Id.run do
-  let mut best := 0
-  let mut current := 0
-  for c in text do
-    if c == '`' then
-      current := current + 1
-      if current > best then best := current
-    else
-      current := 0
-  return best
-
-private def formatPlaintextHoverMarkdown (text : String) : String :=
-  let body := if text.endsWith "\n" then (text.dropEnd 1).copy else text
-  let fence := String.ofList (List.replicate (max 3 (maxBacktickRunEditor body + 1)) '`')
-  fence ++ "text\n" ++ body ++ "\n" ++ fence
-
 private def editorHoverMarkdown? (query : QuerySnapshot) : Option String := do
   let .ok (some hover) := query.hover | none
   if hover.text.trimAscii.isEmpty then none
   else if hover.format == "markdown" then some hover.text
-  else some (formatPlaintextHoverMarkdown hover.text)
+  else some (Internal.formatFencedCodeBlock "text" hover.text)
 
 private def toLeanSeverity : Option Lsp.DiagnosticSeverity → MessageSeverity
   | some .error => .error
@@ -122,9 +106,16 @@ def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m] [Mona
       Lean.logAt fallbackRef (MessageData.ofFormat (.text text)) (toLeanSeverity diagnostic.severity?)
   | .ok reqIndex =>
     for diagnostic in snapshot.diagnostics do
-      let (stx, stopByte) := match authoredEndpointByteRange? request reqIndex fileIndex diagnostic.range with
+      let safeRange (r : Lsp.Range) : Option (Nat × Nat) := do
+        let (startByte, stopByte) ← authoredEndpointByteRange? request reqIndex fileIndex r
+        guard (!isAfterCR firstCR? stopByte)
+        return (startByte, stopByte)
+      let (stx, stopByte) := match diagnostic.fullRange?.bind safeRange with
         | some (startByte, stopByte) => (syntheticSpanStx startByte stopByte, stopByte)
-        | none => (fallbackRef, fallbackStop)
+        | none =>
+          match authoredEndpointByteRange? request reqIndex fileIndex diagnostic.range with
+          | some (startByte, stopByte) => (syntheticSpanStx startByte stopByte, stopByte)
+          | none => (fallbackRef, fallbackStop)
       if isAfterCR firstCR? stopByte then continue
       let text := formatEditorDiagnostic snapshot.context diagnostic
       Lean.logAt stx (MessageData.ofFormat (.text text)) (toLeanSeverity diagnostic.severity?)
