@@ -46,7 +46,7 @@ private def validate (bundle : Bundle) : EIO ClientError Unit := do
   discard <| checkedUri bundle
   check (bundle.requests.all (·.diagnostics.isEmpty) &&
     bundle.contexts.all (·.generatedDiagnostics.isEmpty)) "valid Isabelle theory had diagnostics"
-  let some body := bundle.requests.find? (·.request.kind == .code)
+  let some body := bundle.requests.find? (·.kind == .code)
     | throw (.invalidInput "missing Isabelle code snapshot")
   let .ok spans := body.tokens | throw (.invalidInput "missing Isabelle semantic spans")
   for kind in #["keyword", "comment", "variable", "typeParameter"] do
@@ -63,14 +63,14 @@ private def validate (bundle : Bundle) : EIO ClientError Unit := do
     | .ok (some hover) => hover.text.contains "free variable" && hover.text.contains ":: nat"
     | _ => false) "no typed Isabelle variable hover"
   for snapshot in bundle.requests do
-    if snapshot.request.kind != .reference then continue
+    if snapshot.kind != .reference then continue
     let #[query] := snapshot.queries | throw (.invalidInput "missing Isabelle fact query")
     let .ok (some hover) := query.hover | throw (.invalidInput "missing Isabelle fact hover")
-    check (hover.text.contains snapshot.request.text) "hover resolved a different fact"
+    check (hover.text.contains snapshot.text) "hover resolved a different fact"
     let .ok #[target] := query.definitions | throw (.invalidInput "missing Isabelle fact definition")
-    if snapshot.request.text == "HOL.if_True" then
+    if snapshot.text == "HOL.if_True" then
       check (target.uri.endsWith "/src/HOL/HOL.thy") "imported fact resolved outside HOL.thy"
-    else check (query.localTargets.contains body.request.key) "local fact did not resolve to the code block"
+    else check (query.localTargets.contains body.key) "local fact did not resolve to the code block"
 
 private def analyzeManual (resolveSource : SourceResolver) (config : IsabelleConfig) : EIO ClientError Bundle := do
   let profile ← isabelleProfile "isabelle" config

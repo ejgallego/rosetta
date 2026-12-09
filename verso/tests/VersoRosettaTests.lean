@@ -549,7 +549,8 @@ private def hoverRenderingChecks : IO Unit := do
   let request : Request := {
     key := "ref", context := "demo", kind := .reference, text := "foo", origins := #[⟨"file:///book", 0, 0⟩] }
   let snapshot (query : QuerySnapshot) : RequestSnapshot := {
-    request, languageId := "cpp", tokens := .ok #[], diagnostics := #[], queries := #[query] }
+    key := request.key, context := request.context, kind := request.kind, text := request.text
+    languageId := "cpp", tokens := .ok #[], diagnostics := #[], queries := #[query] }
   let source (query : QuerySnapshot) : SourceSnapshot := {
     uri := "file:///workspace/source.cpp", range := extent, text := request.text, languageId := "cpp"
     tokens := .ok #[], diagnostics := #[], queries := #[{ query with localTargets := #[] }] }
@@ -786,7 +787,8 @@ private def sanitizationChecks : IO Unit := do
         range := extent, message := "ctx at /home/alice/proj/env.rs:5"
         relatedInformation? := some #[{ location := relatedLoc, message := "related ctx /home/alice/C.lean:2" }] }] }]
     requests := #[{
-      request := req, languageId := "rust"
+      key := req.key, context := req.context, kind := req.kind, text := req.text
+      languageId := "rust"
       tokens := .failed "tok at /home/alice/proj/sample.rs:1"
       diagnostics := #[{
         range := extent, message := "diag at /home/alice/proj/sample.rs:2"
@@ -798,8 +800,10 @@ private def sanitizationChecks : IO Unit := do
         definitions := .ok #[defTarget] }] }] }
   let cleanBundle := sanitizeBundle rawBundle
   let serialized ← IO.ofExcept cleanBundle.toJsonString
+  check (!serialized.contains "origins" && !serialized.contains "file:///home/alice/proj/Book.lean")
+    "saved bundle rev 3 should not embed authored origins"
   check (cleanBundle.requests[0]?.any fun s =>
-      s.request == req &&
+      s.matchesRequest req &&
       (s.tokens matches .failed "tok at sample.rs:1") &&
       s.diagnostics[0]?.any (fun d =>
         d.message == "diag at sample.rs:2" &&
@@ -808,7 +812,7 @@ private def sanitizationChecks : IO Unit := do
       s.queries[0]?.any fun q =>
         (q.hover matches .ok (some ⟨"markdown", "Opened **Book.lean** and See docs and Split.lean:9"⟩)) &&
         match q.definitions with | .ok defs => defs == #[defTarget] | _ => false)
-    "sanitizeBundle did not sanitize Markdown hover or relatedInformation while preserving request and structured locations"
+    "sanitizeBundle did not sanitize Markdown hover or relatedInformation while preserving request identity and structured locations"
   check (cleanBundle.contexts[0]?.any fun c =>
       c.diagnosticCoverage == "full from Cargo.toml" &&
       c.generatedDiagnostics[0]?.any fun d =>
@@ -871,7 +875,9 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
     check (rejects "analysis request changed" (replay.find changed)) "accepted changed request content"
   check (rejects "invalid authored line map" (replay.find { first with origins := #[] }))
     "accepted an invalid live line map"
-  check (!(enrich resolveSource { replay with formatRevision := 1 } original).isOk) "accepted old bundle revision"
+  for rev in #[1, 2] do
+    check (!(enrich resolveSource { replay with formatRevision := rev } original).isOk)
+      s!"accepted old bundle revision {rev}"
   let enriched ← IO.ofExcept <| enrich resolveSource replay original
   let mixed := { original with subParts := #[original.subParts[0]!, enriched.subParts[1]!] }
   let alternateUri := "file:///moved/RosettaWorkflow.lean"
@@ -895,7 +901,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       key := "unicode", languageId := "mock", diagnosticCoverage := "fixture"
       completion := .null, generatedDiagnostics := #[] }]
     requests := #[{
-      request := unicode, languageId := "mock", queries := #[]
+      key := unicode.key, context := unicode.context, kind := unicode.kind, text := unicode.text
+      languageId := "mock", queries := #[]
       diagnostics := #[{ range := ⟨⟨0, 2⟩, ⟨0, 8⟩⟩, message := "sample warning" }]
       tokens := .ok #[
         { range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, tokenType := "namespace", modifiers := #[] },
@@ -911,7 +918,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let shiftedReplay ← IO.ofExcept (Bundle.parseJson (← IO.ofExcept unicodeBundle.toJsonString))
   let #[shifted] ← IO.ofExcept (collect resolveShifted shiftedUnicodeDocument.toPart)
     | throw (IO.userError "missing prose-shifted request")
-  check (unicode.sameContent shifted && unicode.origins[0]!.line != shifted.origins[0]!.line)
+  check (unicode.key == shifted.key && unicode.text == shifted.text &&
+      unicode.origins[0]!.line != shifted.origins[0]!.line)
     "prose edit did not shift the origin of the same request"
   let shiftedManual := shiftedUnicodeDocument.toPart
   let conflicting := { shiftedManual with subParts := #[unicodeDocument.toPart] }
@@ -921,8 +929,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let repeated ← IO.ofExcept (enrich resolveShifted shiftedReplay repeated)
   check ((← IO.ofExcept (collect resolveShifted repeated)) == #[shifted, shifted])
     "enrichment rejected repeated inclusion after relocating and shifting the authored block"
-  let rebound ← IO.ofExcept (shiftedReplay.find shifted)
-  let #[location] ← IO.ofExcept (rebound.request.authoredLocations rebound.diagnostics[0]!.range)
+  let found ← IO.ofExcept (shiftedReplay.find shifted)
+  let #[location] ← IO.ofExcept (shifted.authoredLocations found.diagnostics[0]!.range)
     | throw (IO.userError "missing rebound diagnostic location")
   let origin := shifted.origins[0]!
   check (location.uri == shiftedUri && location.range ==
@@ -936,6 +944,23 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let html ← IO.FS.readFile (shiftedOutput / "html-single/index.html")
   check ((html.splitOn s!"sample warning (source line {origin.line + 1})").length > 1)
     "rendered diagnostic kept the previous authored line number"
+  let twoLineDiagSnapshot : RequestSnapshot := {
+    key := "diag-origins", context := "demo", kind := .code, text := "alpha\nbeta"
+    languageId := "mock", tokens := .ok #[], queries := #[]
+    diagnostics := #[
+      { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, message := "first diag" },
+      { range := ⟨⟨1, 0⟩, ⟨1, 4⟩⟩, message := "second diag" }] }
+  let validDiagHtml := (diagnosticsHtml twoLineDiagSnapshot
+    #[⟨"file:///book", 9, 0⟩, ⟨"file:///book", 10, 0⟩]).asString
+  check ((validDiagHtml.splitOn "first diag (source line 10)").length > 1 &&
+      (validDiagHtml.splitOn "second diag (source line 11)").length > 1)
+    "diagnosticsHtml omitted source line labels for a valid origin map"
+  for badOrigins in #[#[], #[⟨"file:///book", 9, 0⟩],
+      #[⟨"file:///book", 9, 0⟩, ⟨"file:///book", 10, 0⟩, ⟨"file:///book", 11, 0⟩]] do
+    let badHtml := (diagnosticsHtml twoLineDiagSnapshot badOrigins).asString
+    check ((badHtml.splitOn "(source line ").length == 1 &&
+        (badHtml.splitOn "first diag").length > 1 && (badHtml.splitOn "second diag").length > 1)
+      "diagnosticsHtml emitted source line labels for an incomplete or oversized origin map"
   -- Verify externalLink and host-path sanitization wired through Manual.enrich.
   let externalTarget : DefinitionTarget := {
     uri := "file:///home/alice/external/Lib.thy", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, selectionRange := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩ }
@@ -949,13 +974,15 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       completion := .null
       generatedDiagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, message := "generated in /home/alice/env/Setup.thy:4" }] }]
     requests := #[
-      { request := docCode, languageId := "mock", tokens := .ok #[]
+      { key := docCode.key, context := docCode.context, kind := docCode.kind, text := docCode.text
+        languageId := "mock", tokens := .ok #[]
         diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, message := "code error at /home/alice/proj/Book.thy:9:2" }]
         queries := #[{
           range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩
           hover := .ok (some ⟨"markdown", "from **/home/alice/external/Lib.thy** and “/home/alice/external/Lib.thy:12”"⟩)
           definitions := .ok #[externalTarget], localTargets := #[] }] },
-      { request := docRef, languageId := "mock", tokens := .ok #[], diagnostics := #[]
+      { key := docRef.key, context := docRef.context, kind := docRef.kind, text := docRef.text
+        languageId := "mock", tokens := .ok #[], diagnostics := #[]
         queries := #[{
           range := ⟨⟨0, 0⟩, ⟨0, 7⟩⟩
           hover := .failed "hover failed in file:///home/alice/workspace/Local.thy"

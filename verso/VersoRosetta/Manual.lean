@@ -164,7 +164,7 @@ private def Payload.intent : Payload → PendingRequest
 private def Payload.toRequest (payload : Payload) (resolveSource : SourceResolver) : Except String Request := do
   let request ← payload.intent.toRequest resolveSource
   if let .analyzed _ snapshot _ := payload then
-    unless snapshot.request.sameContent request do throw s!"analysis request changed: {request.key}"
+    unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
   return request
 
 def Payload.snapshot? : Payload → Option RequestSnapshot
@@ -229,8 +229,11 @@ block_extension Block.lspCode (request : PendingRequest) via withHighlighting wh
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
       let state ← Verso.Doc.Html.HtmlT.state
+      let origins := match parseLineStarts payload.intent.key payload.intent.text payload.intent.lineStarts with
+        | .ok positions => positions.map fun pos => { uri := "", line := pos.line, character := pos.character : LineOrigin }
+        | .error _ => #[]
       liftM <| codeHtml (g := Manual) payload.intent.text payload.snapshot? (state.htmlId id)
-        (localLink state) payload.externalLink
+        (localLink state) payload.externalLink origins
   toTeX := some <| fun _ go _ data _ => do
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
@@ -538,7 +541,7 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
     Except String (Part Manual) := do
   bundle.validate
   let byKey := bundle.requests.foldl (init := ({} : Std.HashMap String RequestSnapshot))
-    fun map snapshot => map.insert snapshot.request.key snapshot
+    fun map snapshot => map.insert snapshot.key snapshot
   let action := mapPartM (m := StateT (Std.HashMap String Request) (Except String)) (fun payload => do
     let request ← payload.toRequest resolveSource
     if let some previous := (← get)[request.key]? then
@@ -547,7 +550,7 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
       modify (·.insert request.key request)
     let some snapshot := byKey[request.key]?
       | throw s!"missing analysis for {request.key}"
-    let snapshot ← snapshot.bind request
+    unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
     let links := resolveExternalLinks snapshot externalLink
     return Payload.analyzed payload.intent snapshot links) part
   let (part, seen) ← action.run {}

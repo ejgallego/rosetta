@@ -61,12 +61,11 @@ def validateEvidence (bundle : Bundle) : Except String Unit := do
     if context.generatedDiagnostics.any (·.severity? == some .error) then
       throw s!"unexpected generated-context error: {context.key}"
   for snapshot in bundle.requests do
-    let request := snapshot.request
     if snapshot.diagnostics.any (·.severity? == some .error) then
-      throw s!"unexpected diagnostic error in {request.key}"
+      throw s!"unexpected diagnostic error in {snapshot.key}"
     if let .failed message := snapshot.tokens then throw s!"semantic token request failed: {message}"
-    if request.kind == .code then
-      if request.context == "rust" then
+    if snapshot.kind == .code then
+      if snapshot.context == "rust" then
         let .ok spans := snapshot.tokens | throw "missing Rust semantic tokens"
         if spans.isEmpty then throw "empty Rust semantic tokens"
       else
@@ -74,11 +73,11 @@ def validateEvidence (bundle : Bundle) : Except String Unit := do
           throw "expected explicit unsupported Rocq semantic tokens"
     else
       let #[query] := snapshot.queries | throw "expected one explicit reference query"
-      let .ok (some hover) := query.hover | throw s!"missing hover for {request.context}"
+      let .ok (some hover) := query.hover | throw s!"missing hover for {snapshot.context}"
       if hover.text.isEmpty then throw "empty real-prover hover"
-      let .ok #[_] := query.definitions | throw s!"expected one real-prover definition for {request.context}"
-      unless query.localTargets == #[requestKey request.context "body"] do
-        throw s!"reference did not resolve to its own authored block: {request.context}"
+      let .ok #[_] := query.definitions | throw s!"expected one real-prover definition for {snapshot.context}"
+      unless query.localTargets == #[requestKey snapshot.context "body"] do
+        throw s!"reference did not resolve to its own authored block: {snapshot.context}"
 
 /-- The optional recorder relays the same LSP traffic and records frame metadata. -/
 def analyzeDocument (resolveSource : SourceResolver) (rustServer coqServer rustRoot rocqRoot : System.FilePath)

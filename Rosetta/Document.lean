@@ -36,10 +36,6 @@ structure Request where
   origins : Array LineOrigin
 deriving Inhabited, BEq, ToJson, FromJson
 
-/-- Two requests have the same analyzable content regardless of authored file origins. -/
-def Request.sameContent (a b : Request) : Bool :=
-  a.key == b.key && a.context == b.context && a.kind == b.kind && a.text == b.text
-
 /-- Feature support, operational failure, and a successful empty result are
 distinct. The successful value may itself be optional, e.g. a missing hover. -/
 inductive Outcome (α : Type) where
@@ -61,14 +57,22 @@ structure AuthoredLocation where
   range : Lsp.Range
 deriving ToJson, FromJson
 
-/-- Facts for one request; source text is owned by `request` once. -/
+/-- Portable LSP analysis facts for one authored request, independent of authored file origins. -/
 structure RequestSnapshot where
-  request : Request
+  key : String
+  context : String
+  kind : RequestKind
+  text : String
   languageId : String
   tokens : Outcome (Array SemanticSpan)
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot
 deriving ToJson, FromJson
+
+/-- Check whether this snapshot matches the analyzable content of `request`. -/
+def RequestSnapshot.matchesRequest (snapshot : RequestSnapshot) (request : Request) : Bool :=
+  snapshot.key == request.key && snapshot.context == request.context &&
+    snapshot.kind == request.kind && snapshot.text == request.text
 
 /-- Portable LSP analysis facts for a range inside a workspace document. -/
 structure SourceSnapshot where
@@ -93,7 +97,7 @@ structure ContextObservation where
 deriving ToJson, FromJson
 
 structure Bundle where
-  formatRevision : Nat := 2
+  formatRevision : Nat := 3
   requests : Array RequestSnapshot
   contexts : Array ContextObservation
 deriving ToJson, FromJson
@@ -105,23 +109,25 @@ def Request.checkedSourceIndex (request : Request) : Except String SourceIndex :
     throw s!"invalid authored line map: {request.key}"
   return index
 
-/-- Reuse this snapshot for unchanged content and bind it to the caller's authored locations. -/
-def RequestSnapshot.bind (snapshot : RequestSnapshot) (request : Request) : Except String RequestSnapshot := do
-  discard request.checkedSourceIndex
-  unless snapshot.request.sameContent request do throw s!"analysis request changed: {request.key}"
-  return { snapshot with request }
-
-/-- Reuse evidence for unchanged content and bind it to the caller's authored locations. -/
+/-- Find the portable snapshot matching `request`'s analyzable content after checking its live line map. -/
 def Bundle.find (bundle : Bundle) (request : Request) : Except String RequestSnapshot := do
   discard request.checkedSourceIndex
-  let some snapshot := bundle.requests.find? (·.request.key == request.key)
+  let some snapshot := bundle.requests.find? (·.key == request.key)
     | throw s!"missing analysis for {request.key}"
-  snapshot.bind request
+  unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
+  return snapshot
 
 /-- Map each involved text line independently, retaining deindentation gaps. -/
-def Request.authoredLocations (request : Request) (range : Lsp.Range) :
+def Request.authoredLocations (request : Request) (range : Lsp.Range)
+    (sourceIndex? : Option SourceIndex := none) :
     Except String (Array AuthoredLocation) := do
-  let sourceIndex := SourceIndex.ofString request.text
+  let sourceIndex ← match sourceIndex? with
+    | some index =>
+      unless index.text == request.text do throw "source index does not match request text"
+      unless request.origins.size == index.lineCount do
+        throw s!"invalid authored line map: {request.key}"
+      pure index
+    | none => request.checkedSourceIndex
   let some _ := sourceIndex.byteRange? range | throw "invalid request-relative diagnostic range"
   let mut locations := #[]
   for line in [range.start.line:range.end.line + 1] do
@@ -176,22 +182,20 @@ def SourceSnapshot.toJsonString (snapshot : SourceSnapshot) : Except String Stri
 /-- Validate the portable boundary before replay, including unique ownership and
 request-relative ranges. It does not certify the mathematical content. -/
 def Bundle.validate (bundle : Bundle) : Except String Unit := do
-  unless bundle.formatRevision == 2 do throw "unsupported analysis bundle revision"
+  unless bundle.formatRevision == 3 do throw "unsupported analysis bundle revision"
   let mut contextKeys : Std.HashSet String := {}
   for context in bundle.contexts do
     if contextKeys.contains context.key then throw s!"duplicate context: {context.key}"
     contextKeys := contextKeys.insert context.key
   let mut requestContexts : Std.HashMap String String := {}
   for snapshot in bundle.requests do
-    let request := snapshot.request
-    if requestContexts.contains request.key then throw s!"duplicate snapshot: {request.key}"
-    unless contextKeys.contains request.context do throw s!"missing context: {request.context}"
-    requestContexts := requestContexts.insert request.key request.context
+    if requestContexts.contains snapshot.key then throw s!"duplicate snapshot: {snapshot.key}"
+    unless contextKeys.contains snapshot.context do throw s!"missing context: {snapshot.context}"
+    requestContexts := requestContexts.insert snapshot.key snapshot.context
   for snapshot in bundle.requests do
-    let request := snapshot.request
-    let sourceIndex ← request.checkedSourceIndex
+    let sourceIndex := SourceIndex.ofString snapshot.text
     validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics fun target =>
-      requestContexts[target]? == some request.context
+      requestContexts[target]? == some snapshot.context
 
 /-- Decode and validate a saved analysis bundle. -/
 def Bundle.parseJson (text : String) : Except String Bundle := do

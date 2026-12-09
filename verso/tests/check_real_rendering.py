@@ -100,22 +100,22 @@ def link_and_hover(node, enclosing_link, location):
     return href, hovers[0].attrs["data-verso-hover"]
 
 
-def first_authored_location(mode, request, locations):
+def first_authored_location(mode, snapshot, locations):
     # Each request appears in the DOM in authored order in the single-page render.
     if mode == "html-single":
-        assert all(path == "index.html" for path, _ in locations), (request["key"], locations)
+        assert all(path == "index.html" for path, _ in locations), (snapshot["key"], locations)
         return locations[0]
     # The multi-page fixture puts each context in its own chapter under both inclusions.
     first = []
     for location in locations:
         parts = Path(location[0]).parts
-        assert len(parts) == 3, (request["key"], location)
+        assert len(parts) == 3, (snapshot["key"], location)
         inclusion, chapter, page = parts
-        assert inclusion in {"first", "second"} and page == "index.html", (request["key"], location)
-        assert chapter.casefold() == request["context"].casefold(), (request["key"], location)
+        assert inclusion in {"first", "second"} and page == "index.html", (snapshot["key"], location)
+        assert chapter.casefold() == snapshot["context"].casefold(), (snapshot["key"], location)
         if inclusion == "first":
             first.append(location)
-    assert len(first) == 1, (request["key"], "expected one first authored occurrence", locations)
+    assert len(first) == 1, (snapshot["key"], "expected one first authored occurrence", locations)
     return first[0]
 
 
@@ -166,12 +166,11 @@ def check_mode(root, snapshots, occurrences):
             key = by_id[identifier]
             locations[key].append(location)
             snapshot = snapshots[key]
-            request = snapshot["request"]
-            is_reference = request["kind"] == "reference"
+            is_reference = snapshot["kind"] == "reference"
             assert node.has_class("lsp-reference" if is_reference else "lsp-panel"), location
             code = node if is_reference else next(node.find(lambda n: n.tag == "code"))
-            assert code.text() == request["text"], (location, code.text(), request["text"])
-            sources.setdefault(path, {})[identifier] = request["text"]
+            assert code.text() == snapshot["text"], (location, code.text(), snapshot["text"])
+            sources.setdefault(path, {})[identifier] = snapshot["text"]
             if not is_reference:
                 targets = {local_target(link.attrs["href"], base) for link in code.find(lambda n: n.tag == "a")}
                 if targets:
@@ -182,9 +181,9 @@ def check_mode(root, snapshots, occurrences):
             local_keys = {k for q in queries for k in q["localTargets"]}
             assert len(local_keys) == 1, (location, local_keys)
             target_key = next(iter(local_keys))
-            target_request = snapshots[target_key]["request"]
-            assert target_request["kind"] == "code", target_request
-            assert target_request["context"] == request["context"], (location, target_request)
+            target_snapshot = snapshots[target_key]
+            assert target_snapshot["kind"] == "code", target_snapshot
+            assert target_snapshot["context"] == snapshot["context"], (location, target_snapshot)
             target = local_target(href, base)
             expected_hovers = [q["hover"]["ok"]["value"] for q in queries
                                if isinstance(q["hover"], dict) and q["hover"].get("ok", {}).get("value")]
@@ -204,7 +203,7 @@ def check_mode(root, snapshots, occurrences):
                          for n in sections]
             hover = "\n".join(fragments)
             rendered_blocks = [(n.tag, n.text()) for n in sections]
-            expected_markdown = EXPECTED_MARKDOWN_HOVERS.get((request["context"], request["text"]))
+            expected_markdown = EXPECTED_MARKDOWN_HOVERS.get((snapshot["context"], snapshot["text"]))
 
             def matches_hover(item):
                 raw = item["text"]
@@ -215,22 +214,22 @@ def check_mode(root, snapshots, occurrences):
                 expected_raw, expected_blocks = expected_markdown
                 return raw == expected_raw and rendered_blocks == expected_blocks
 
-            assert any(map(matches_hover, expected_hovers)) and request["text"] in hover, (location, hover)
+            assert any(map(matches_hover, expected_hovers)) and snapshot["text"] in hover, (location, hover)
             linked_references.append((target_key, {
                 "mode": root.name, "page": path, "id": identifier, "href": href,
-                "target": target, "context": request["context"], "text": request["text"], "hover": hover,
+                "target": target, "context": snapshot["context"], "text": snapshot["text"], "hover": hover,
             }))
     assert seen_ids == by_id.keys(), (root, "missing occurrences", sorted(by_id.keys() - seen_ids))
     first = {}
     for key, snapshot in snapshots.items():
-        first[key] = first_authored_location(root.name, snapshot["request"], locations[key])
+        first[key] = first_authored_location(root.name, snapshot, locations[key])
         assert registered[key] == first[key], (key, "xref differs from first authored occurrence",
                                                registered[key], first[key])
     for key, location, targets in panel_links:
         snapshot = snapshots[key]
         local_keys = {q["localTargets"][0] for q in snapshot["queries"] if len(q["localTargets"]) == 1}
-        allowed = {first[k] for k in local_keys if snapshots[k]["request"]["kind"] == "code"
-                   and snapshots[k]["request"]["context"] == snapshot["request"]["context"]}
+        allowed = {first[k] for k in local_keys if snapshots[k]["kind"] == "code"
+                   and snapshots[k]["context"] == snapshot["context"]}
         assert targets <= allowed, (location, "unexpected code panel links", targets - allowed)
     references = []
     for target_key, reference in linked_references:
@@ -243,20 +242,21 @@ def check_mode(root, snapshots, occurrences):
 
 def load_and_check(output, contexts, languages, occurrences):
     bundle = json.loads((output / "analysis.json").read_text(encoding="utf-8"))
+    assert bundle.get("formatRevision") == 3, bundle.get("formatRevision")
     context_languages = {c["key"]: c["languageId"] for c in bundle["contexts"]}
     assert context_languages.keys() == set(contexts), bundle["contexts"]
     assert len(context_languages) == len(bundle["contexts"]), "duplicate context keys"
     assert set(context_languages.values()) == set(languages), bundle["contexts"]
-    snapshots = {s["request"]["key"]: s for s in bundle["requests"]}
+    snapshots = {s["key"]: s for s in bundle["requests"]}
     assert len(snapshots) == len(bundle["requests"]), "duplicate bundle request keys"
     for snapshot in snapshots.values():
-        request = snapshot["request"]
-        assert request["kind"] in {"code", "reference"}, request
-        assert context_languages[request["context"]] == snapshot["languageId"], snapshot
-    assert any(not s["request"]["text"].isascii() for s in snapshots.values()
-               if s["request"]["kind"] == "code"), "fixture must exercise Unicode source"
-    assert {s["request"]["context"] for s in snapshots.values()
-            if s["request"]["kind"] == "reference"} == set(contexts), "missing context reference"
+        assert "request" not in snapshot and "origins" not in snapshot, snapshot
+        assert snapshot["kind"] in {"code", "reference"}, snapshot
+        assert context_languages[snapshot["context"]] == snapshot["languageId"], snapshot
+    assert any(not s["text"].isascii() for s in snapshots.values()
+               if s["kind"] == "code"), "fixture must exercise Unicode source"
+    assert {s["context"] for s in snapshots.values()
+            if s["kind"] == "reference"} == set(contexts), "missing context reference"
     checks, sources, summaries = [], {}, {}
     for mode in MODES:
         references, sources[mode], summaries[mode] = check_mode(output / mode, snapshots, occurrences)
