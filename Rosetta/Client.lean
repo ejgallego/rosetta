@@ -22,8 +22,11 @@ open Internal
 def stdio : IO.Process.StdioConfig := {
   stdin := .piped, stdout := .piped, stderr := .piped }
 
+private initialize nextClientId : Std.Mutex Nat ← Std.Mutex.new 0
+
 structure Client where
   private mk ::
+  private sessionId : Nat
   private child : IO.Process.Child { stdio with stdin := .null }
   private state : Std.Mutex State
   private reader : Task (Except ClientError Unit)
@@ -50,6 +53,17 @@ structure OwnedDocument extends Document where
   private mk ::
 
 instance : Coe OwnedDocument Document := ⟨OwnedDocument.toDocument⟩
+
+/-- Check whether `document` belongs to `client`. -/
+def Document.belongsTo (document : Document) (client : Client) : Bool :=
+  document.client.sessionId == client.sessionId
+
+/-- Return `true` while this client's transport is open and has not retired with
+a terminal failure. -/
+def Client.isAlive (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    let s ← get
+    return !s.closing && s.failure?.isNone
 
 def Client.capabilities (client : Client) : BaseIO Json := do
   return ((← client.initializeResult.get).getObjVal? "capabilities").toOption.getD .null
@@ -448,8 +462,12 @@ def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken
   let watchdog ← BaseIO.asTask (watchWrites child state) .dedicated
   let cleanup ← IO.Promise.new
   let initializeResult ← IO.mkRef Json.null
+  let sessionId ← nextClientId.atomically do
+    let id ← get
+    set (id + 1)
+    return id
   let client : Client := {
-    child, state, reader, writer, watchdog,
+    sessionId, child, state, reader, writer, watchdog,
     stderrReader, stderrBytes, initializeResult, config, cleanup }
   let handshake : EIO ClientError Unit := do
     let rootUri := (System.Uri.pathToUri config.root : String)

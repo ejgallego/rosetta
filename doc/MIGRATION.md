@@ -477,3 +477,20 @@ spans for live editor integrations and custom Verso extensions.
   for fixed project members or virtual scratch overlays, optional `preamble`,
   bare-CR rejection, `Lean.isIdFirst`/`Lean.isIdRest` dot-qualified reference
   targeting, and `textDocument/waitForDiagnostics` completion).
+
+## Opt-in live editor mode
+
+- `Rosetta` adds `Document.belongsTo`, `Client.isAlive`, and
+  `analyzeWithDocument`, keeping a caller-owned `OwnedDocument` warm across
+  edits via `OwnedDocument.change` (while honoring fresh overlay URIs for
+  profiles that need them), updating its slot immediately before waits, and
+  re-validating the admitted version at completion.
+- `VersoRosetta` adds `VersoRosetta.Live` (`rosetta.live` option,
+  `LiveContextConfig` with atomic `resolve` and `LiveContextConfig.ofProfile`,
+  `registerLiveContext`, `projectLiveRequest`,
+  `projectLivePendingRequest`, `closeLiveSession`, `closeLiveSessions`
+  returning `CloseReport`s) and wires `lspCode` / `lspRef` to project live
+  diagnostics and hovers (reusing the cached `EditorSourceIndex`) when both
+  `rosetta.live = true` and `Elab.inServer = true` (always inert during batch
+  `lake build`). Added runnable example
+  [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean).
