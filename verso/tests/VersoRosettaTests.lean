@@ -951,13 +951,13 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, message := "first diag" },
       { range := ⟨⟨1, 0⟩, ⟨1, 4⟩⟩, message := "second diag" }] }
   let validDiagHtml := (diagnosticsHtml twoLineDiagSnapshot
-    #[⟨"file:///book", 9, 0⟩, ⟨"file:///book", 10, 0⟩]).asString
+    #[⟨"file:///book", 9, 0⟩, ⟨"file:///book", 10, 0⟩]).render
   check ((validDiagHtml.splitOn "first diag (source line 10)").length > 1 &&
       (validDiagHtml.splitOn "second diag (source line 11)").length > 1)
     "diagnosticsHtml omitted source line labels for a valid origin map"
   for badOrigins in #[#[], #[⟨"file:///book", 9, 0⟩],
       #[⟨"file:///book", 9, 0⟩, ⟨"file:///book", 10, 0⟩, ⟨"file:///book", 11, 0⟩]] do
-    let badHtml := (diagnosticsHtml twoLineDiagSnapshot badOrigins).asString
+    let badHtml := (diagnosticsHtml twoLineDiagSnapshot badOrigins).render
     check ((badHtml.splitOn "(source line ").length == 1 &&
         (badHtml.splitOn "first diag").length > 1 && (badHtml.splitOn "second diag").length > 1)
       "diagnosticsHtml emitted source line labels for an incomplete or oversized origin map"
