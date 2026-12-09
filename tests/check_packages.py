@@ -34,7 +34,11 @@ open VersoRosetta
 #check VersoRosetta.snapshotHtml
 #check VersoRosetta.pendingCodeRequest
 #check VersoRosetta.AuthoredSource
+#check VersoRosetta.PendingRequest.toRequest
 #check VersoRosetta.resolveModuleSourcesWith
+#check VersoRosetta.EditorSourceIndex
+#check VersoRosetta.EditorSourceIndex.ofString
+#check VersoRosetta.projectSnapshotToEditor
 #check VersoRosetta.sourceContentHash
 #check VersoRosetta.sanitizeDiagnosticText
 #check VersoRosetta.sanitizeSnapshot

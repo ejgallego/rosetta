@@ -232,6 +232,162 @@ run_cmd do
         return message.severity == .error && (← message.data.toString).contains expected) do
       Lean.throwError m!"expected {expected} for {repr body}"
 
+-- Editor projection primitive: PendingRequest.toRequest + projectSnapshotToEditor.
+run_cmd do
+  let env ← Lean.getEnv
+  let opts ← Lean.getOptions
+  let elabWithInfo (input : String) (fileName : String := "<input>") :
+      IO (Lean.MessageLog × Lean.Elab.InfoState) := do
+    let inputCtx := Lean.Parser.mkInputContext input fileName
+    let cmdState := { Lean.Elab.Command.mkState env {} opts with
+      infoState := { enabled := true } }
+    let finalState ← Lean.Elab.IO.processCommands inputCtx {} cmdState
+    return (finalState.commandState.messages, finalState.commandState.infoState)
+  let rec collectHovers (infoState : Lean.Elab.InfoState) :
+      Lean.Elab.InfoTree → Array (Lean.Syntax × String) → Array (Lean.Syntax × String)
+    | .context _ tree, acc => collectHovers infoState tree acc
+    | .node info children, acc =>
+      let acc := match info with
+        | .ofCustomInfo ⟨stx, data⟩ =>
+          match data.get? Verso.Hover.CustomHover with
+          | some h => acc.push (stx, h.markedString)
+          | none => acc
+        | _ => acc
+      children.foldl (init := acc) fun acc child => collectHovers infoState child acc
+    | .hole id, acc =>
+      match infoState.assignment.find? id with
+      | some t => collectHovers infoState t acc
+      | none =>
+        match infoState.lazyAssignment.find? id with
+        | some t => collectHovers infoState t.get acc
+        | none => acc
+  let customHoversAt (infoState : Lean.Elab.InfoState) (pos : String.Pos.Raw) : Array (Lean.Syntax × String) :=
+    let all := infoState.trees.foldl (init := #[]) fun acc t => collectHovers infoState t acc
+    all.filter fun (stx, _) =>
+      match stx.getPos? true, stx.getTailPos? true with
+      | some start, some stop => start ≤ pos && pos < stop
+      | _, _ => false
+  -- Custom Verso code block expander exercising pendingCodeRequest -> toRequest -> projectSnapshotToEditor.
+  let editorFixture := String.intercalate "\n" [
+    "open Lean Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta",
+    "",
+    "@[code_block]",
+    "def projectedCode : CodeBlockExpanderOf CodeConfig",
+    "  | config, contents => do",
+    "    let pending ← pendingCodeRequest config contents",
+    "    let req ← IO.ofExcept <| pending.toRequest (fun _ => .ok \"authored:///<editor>\")",
+    "    let snap : RequestSnapshot := {",
+    "      key := req.key, context := req.context, kind := req.kind, text := req.text",
+    "      languageId := \"mock\", tokens := .ok #[]",
+    "      diagnostics := #[",
+    "        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩, severity? := some .error",
+    "          message := \"boom in /home/alice/secret/Book.thy:7:2\"",
+    "          relatedInformation? := some #[{",
+    "            location := { uri := \"file:///home/alice/secret/Helper.thy\", range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩ }",
+    "            message := \"from /home/alice/secret/Helper.thy\" }] },",
+    "        { range := ⟨⟨0, 1⟩, ⟨1, 3⟩⟩, severity? := some .warning, message := \"multiline warn\" },",
+    "        { range := ⟨⟨0, 5⟩, ⟨1, 0⟩⟩, severity? := some .warning, message := \"newline diag\" },",
+    "        { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .hint, message := \"hint msg\" }]",
+    "      queries := #[",
+    "        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩",
+    "          hover := .ok (some ⟨\"markdown\", \"see `/home/alice/secret/Lib.thy` and [click](https://evil.example)\"⟩)",
+    "          definitions := .ok #[], localTargets := #[] },",
+    "        { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩",
+    "          hover := .ok (some ⟨\"plaintext\", \"val alpha\\n```fence```\\n\"⟩)",
+    "          definitions := .ok #[], localTargets := #[] }] }",
+    "    projectSnapshotToEditor req snap (← getRef)",
+    "    ``(Block.other (Block.lspCode $(quote pending)) #[])",
+    "",
+    "#docs (Genre.Manual) projectedDoc \"Editor projection\" :=",
+    ":::::::",
+    "  ```projectedCode \"body\" (context := \"demo\")",
+    "  alpha",
+    "    βeta",
+    "  ```",
+    ":::::::",
+    "",
+    "-- 😀 emoji line + stale-snapshot + invalid-origins fallback check",
+    "run_cmd do",
+    "  let fileMap ← Lean.getFileMap",
+    "  let srcIndex := EditorSourceIndex.ofString fileMap.source",
+    "  let emojiReq : Request := {",
+    "    key := \"emoji\", context := \"demo\", kind := .reference, text := \"emoji\"",
+    "    origins := #[⟨\"authored:///<editor>\", 37, 6⟩] }",
+    "  let emojiSnap : RequestSnapshot := {",
+    "    key := \"emoji\", context := \"demo\", kind := .reference, text := \"emoji\"",
+    "    languageId := \"mock\", tokens := .ok #[]",
+    "    diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .warning, message := \"emoji warn\" }]",
+    "    queries := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, hover := .ok (some ⟨\"plaintext\", \"emoji : T\"⟩), definitions := .ok #[], localTargets := #[] }] }",
+    "  projectSnapshotToEditor emojiReq emojiSnap (← Lean.getRef) (some srcIndex)",
+    "  -- Stale snapshot (mismatched text for same key/context) must emit neither diagnostics nor hovers.",
+    "  let staleSnap : RequestSnapshot := {",
+    "    emojiSnap with",
+    "    text := \"prior\"",
+    "    diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .error, message := \"STALE MUST NOT APPEAR\" }]",
+    "    queries := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, hover := .ok (some ⟨\"plaintext\", \"STALE HOVER\"⟩), definitions := .ok #[], localTargets := #[] }] }",
+    "  projectSnapshotToEditor emojiReq staleSnap (← Lean.getRef) (some srcIndex)",
+    "  let badOriginsReq : Request := { emojiReq with origins := #[] }",
+    "  let fallbackSnap : RequestSnapshot := {",
+    "    emojiSnap with diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .warning, message := \"fallback warn\" }] }",
+    "  projectSnapshotToEditor badOriginsReq fallbackSnap (← Lean.getRef) (some srcIndex)",
+    ""]
+  let (msgs, infoState) ← elabWithInfo editorFixture
+  let msgList ← msgs.toList.mapM fun m => do
+    return (m.severity, m.pos, m.endPos, ← m.data.toString)
+  let hasMsg (sev : Lean.MessageSeverity) (line col endLine endCol : Nat) (needle : String) : Bool :=
+    msgList.any fun (s, p, ep?, txt) =>
+      s == sev && p == ⟨line, col⟩ && ep? == some ⟨endLine, endCol⟩ && txt.contains needle
+  -- Line 32 (0-based) = 1-based line 33: "  alpha" (cols 2..7).
+  -- Line 33 (0-based) = 1-based line 34: "    βeta" (cols 4..8).
+  unless hasMsg .error 34 4 34 8 "[rosetta:demo] boom in Book.thy:7:2" &&
+      hasMsg .error 34 4 34 8 "Note: from Helper.thy" do
+    Lean.throwError m!"missing or misplaced sanitized error diagnostic; got: {repr msgList}"
+  unless hasMsg .warning 33 3 34 5 "[rosetta:demo] multiline warn" do
+    Lean.throwError m!"missing or misplaced multiline warning; got: {repr msgList}"
+  unless hasMsg .warning 33 7 34 2 "[rosetta:demo] newline diag" do
+    Lean.throwError m!"missing or misplaced newline-only diagnostic; got: {repr msgList}"
+  unless hasMsg .information 33 2 33 7 "[rosetta:demo] hint msg" do
+    Lean.throwError m!"missing or misplaced hint diagnostic; got: {repr msgList}"
+  -- Line 37 (0-based) = 1-based line 38: "-- 😀 emoji line ..."
+  -- "-- 😀 " is 6 UTF-16 code units (5 Unicode chars), so "emoji" is Unicode cols 5..10.
+  unless hasMsg .warning 38 5 38 10 "[rosetta:demo] emoji warn" do
+    Lean.throwError m!"missing or misplaced emoji-line warning; got: {repr msgList}"
+  unless msgList.any (fun (s, _, _, txt) => s == .warning && txt.contains "[rosetta:demo] fallback warn") do
+    Lean.throwError m!"missing invalid-origins fallback warning; got: {repr msgList}"
+  unless msgList.all (fun (_, _, _, txt) => !txt.contains "/home/alice/" && !txt.contains "STALE MUST NOT APPEAR") do
+    Lean.throwError m!"unsanitized host path or stale diagnostic leaked into editor message: {repr msgList}"
+  let fileIndex := Rosetta.SourceIndex.ofString editorFixture
+  let some (betaStart, betaStop) := fileIndex.byteRange? ⟨⟨33, 4⟩, ⟨33, 8⟩⟩
+    | Lean.throwError "could not locate βeta byte range"
+  let betaHovers := customHoversAt infoState ⟨betaStart⟩
+  unless betaHovers.any (fun (stx, md) =>
+      stx.getPos? true == some ⟨betaStart⟩ && stx.getTailPos? true == some ⟨betaStop⟩ &&
+      md.contains "Lib.thy" && !md.contains "/home/alice/" && !md.contains "evil.example") do
+    Lean.throwError m!"missing or unsanitized βeta CustomHover: {repr (betaHovers.map (·.2))}"
+  let some (alphaStart, alphaStop) := fileIndex.byteRange? ⟨⟨32, 2⟩, ⟨32, 7⟩⟩
+    | Lean.throwError "could not locate alpha byte range"
+  let alphaHovers := customHoversAt infoState ⟨alphaStart⟩
+  unless alphaHovers.any (fun (stx, md) =>
+      stx.getPos? true == some ⟨alphaStart⟩ && stx.getTailPos? true == some ⟨alphaStop⟩ &&
+      md.startsWith "````text\n" && md.contains "val alpha") do
+    Lean.throwError m!"missing or improperly fenced alpha plaintext CustomHover: {repr (alphaHovers.map (·.2))}"
+  let some (emojiStart, emojiStop) := fileIndex.byteRange? ⟨⟨37, 6⟩, ⟨37, 11⟩⟩
+    | Lean.throwError "could not locate emoji byte range"
+  let emojiHovers := customHoversAt infoState ⟨emojiStart⟩
+  unless emojiHovers.any (fun (stx, md) =>
+      stx.getPos? true == some ⟨emojiStart⟩ && stx.getTailPos? true == some ⟨emojiStop⟩ &&
+      md.contains "emoji : T") && emojiHovers.all (fun (_, md) => !md.contains "STALE HOVER") do
+    Lean.throwError m!"missing or stale emoji-line CustomHover: {repr (emojiHovers.map (·.2))}"
+  -- Surviving bare CR in FileMap.source suppresses affected spans (both diagnostics and CustomHover).
+  for prefixCr in #["-- before\rcr\n", "-- before\r\r\n-- cr\n"] do
+    let (crMsgs, crInfo) ← elabWithInfo (prefixCr ++ editorFixture)
+    unless crMsgs.toList.isEmpty do
+      let crTexts ← crMsgs.toList.mapM (·.data.toString)
+      Lean.throwError m!"surviving bare CR ({repr prefixCr}) emitted shifted diagnostics: {repr crTexts}"
+    let crHovers := crInfo.trees.foldl (init := #[]) fun acc t => collectHovers crInfo t acc
+    unless crHovers.all (fun (_, md) => !md.contains "Lib.thy" && !md.contains "val alpha" && !md.contains "emoji : T") do
+      Lean.throwError m!"surviving bare CR ({repr prefixCr}) emitted shifted CustomHover leaves"
+
 -- Generate a large block so this test exercises compilation without a long fixture file.
 run_cmd do
   let source := r#"open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
