@@ -5,3 +5,4 @@ Author: Emilio J. Gallego Arias
 -/
 import VersoRosetta.Manual
 import VersoRosetta.Editor
+import VersoRosetta.Live

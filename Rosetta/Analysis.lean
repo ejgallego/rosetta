@@ -260,35 +260,44 @@ private def queryTokens (document : Document) (caps : Json) (projection? : Optio
     queries := queries.push (← query document caps projection? position token.range options)
   return queries
 
+private def analyzePreparedDocument (client : Client) (document : Document)
+    (prepared : PreparedContext) (options : AnalysisOptions) :
+    EIO ClientError (Array RequestSnapshot × ContextObservation) := do
+  let ⟨profile, _, projection, placements⟩ := prepared
+  options.checkCancelled
+  let evidence ← profile.collectDiagnostics document options.cancel?
+  let caps ← client.capabilities
+  let tokens ← collectTokens document projection.sourceIndex options (some evidence)
+  let projected ← projectEvidence projection tokens evidence.diagnostics options
+  let mut snapshots := #[]
+  for placement in placements do
+    options.checkCancelled
+    let request := placement.request
+    let spans := projected.spansFor request.key
+    let queries ← if let some (position, range) := placement.reference? then
+        pure #[← query document caps (some projection) position range options]
+      else queryTokens document caps (some projection) spans options
+    snapshots := snapshots.push {
+      key := request.key, context := request.context, kind := request.kind, text := request.text
+      languageId := document.languageId, tokens := projectedTokens tokens spans, queries
+      diagnostics := projected.diagnosticsFor request.key }
+  options.checkCancelled
+  -- Verify the document version is still admitted (guards against concurrent edits/closes
+  -- when collectDiagnostics supplied tokens directly and no later document RPC ran).
+  discard <| document.text
+  return (snapshots, {
+    key := profile.key, languageId := profile.languageId,
+    diagnosticCoverage := evidence.coverage, completion := evidence.completion,
+    provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray })
+
 private def analyzeContext (client : Client) (prepared : PreparedContext) (options : AnalysisOptions) :
     EIO ClientError (Array RequestSnapshot × ContextObservation) := do
-  let ⟨profile, path, projection, placements⟩ := prepared
+  let ⟨profile, path, projection, _⟩ := prepared
   options.checkCancelled
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
-  client.withDocument uri profile.languageId projection.text fun document => do
-    options.checkCancelled
-    let evidence ← profile.collectDiagnostics document options.cancel?
-    let caps ← client.capabilities
-    let tokens ← collectTokens document projection.sourceIndex options (some evidence)
-    let projected ← projectEvidence projection tokens evidence.diagnostics options
-    let mut snapshots := #[]
-    for placement in placements do
-      options.checkCancelled
-      let request := placement.request
-      let spans := projected.spansFor request.key
-      let queries ← if let some (position, range) := placement.reference? then
-          pure #[← query document caps (some projection) position range options]
-        else queryTokens document caps (some projection) spans options
-      snapshots := snapshots.push {
-        key := request.key, context := request.context, kind := request.kind, text := request.text
-        languageId := document.languageId, tokens := projectedTokens tokens spans, queries
-        diagnostics := projected.diagnosticsFor request.key }
-    options.checkCancelled
-    return (snapshots, {
-      key := profile.key, languageId := profile.languageId,
-      diagnosticCoverage := evidence.coverage, completion := evidence.completion,
-      provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray })
+  client.withDocument uri profile.languageId projection.text fun document =>
+    analyzePreparedDocument client document prepared options
 
 private def snapshotSource (doc : Document) (range? : Option Lsp.Range)
     (options : AnalysisOptions) (evidence? : Option DiagnosticEvidence)
@@ -421,6 +430,56 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
   if unique.isEmpty then return ← checkedBundle { requests := #[], contexts := #[] } options
   let prepared ← prepareContext profile unique
   let (snapshots, observation) ← analyzeContext client prepared options
+  checkedBundle { requests := snapshots, contexts := #[observation] } options
+
+/-- Analyze one context using a persistent caller-owned document slot inside an
+initialized session. Opens the overlay on first use and updates it in place via
+`OwnedDocument.change` on subsequent edits (falling back to close + reopen if
+the server does not support document synchronization or the URI/language
+changes), keeping per-file workers and incremental snapshots warm across edits.
+Updates `ownedRef` immediately on open/change/close so cancellation or errors
+never leave a stale handle in the slot. -/
+def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests : Array Request)
+    (ownedRef : IO.Ref (Option OwnedDocument)) (options : AnalysisOptions := {}) :
+    EIO ClientError Bundle := do
+  options.checkCancelled
+  unless ← sameClientConfig client.config profile.client (expectedCanonical := true) do
+    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
+  let unique ← uniqueRequests requests options
+  unless unique.all (·.context == profile.key) do
+    throw <| ClientError.invalidInput "analysis requests must match the session profile context"
+  if unique.isEmpty then return ← checkedBundle { requests := #[], contexts := #[] } options
+  let prepared ← prepareContext profile unique
+  let ⟨_, path, projection, _⟩ := prepared
+  let path := if path.isAbsolute then path else client.config.root / path
+  let uri := (System.Uri.pathToUri path : String)
+  let openFresh : EIO ClientError OwnedDocument := do
+    let opened ← client.openDocument uri profile.languageId projection.text
+    ownedRef.set (some opened)
+    return opened
+  let owned ← match ← ownedRef.get with
+    | some existing =>
+      unless existing.toDocument.belongsTo client do
+        throw <| ClientError.invalidInput "owned document does not belong to this client"
+      if existing.uri == uri && existing.languageId == profile.languageId then
+        if (← existing.text) == projection.text then
+          pure existing
+        else
+          match ← (existing.change projection.text).toBaseIO with
+          | .ok updated =>
+            ownedRef.set (some updated)
+            pure updated
+          | .error (.unsupported _) =>
+            existing.close
+            ownedRef.set none
+            openFresh
+          | .error err => throw err
+      else
+        existing.close
+        ownedRef.set none
+        openFresh
+    | none => openFresh
+  let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
 /-- Analyze a complete plan once at the generator boundary. Duplicate identical

@@ -474,6 +474,51 @@ projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
   reducing raw `\r\r\n` to `\n` before Rosetta receives `FileMap.source`. Use
   standard LF or CRLF line endings.
 
+### Opt-in live editor mode
+
+`Rosetta.analyzeWithDocument client profile requests ownedRef options` analyzes
+one context in a persistent caller-owned document slot (`IO.Ref (Option
+OwnedDocument)`), opening the overlay once and updating it via
+`OwnedDocument.change` across edits (falling back to close + reopen when a
+server does not support document synchronization, and updating `ownedRef`
+immediately so cancellations never leave a stale handle).
+
+`VersoRosetta` layers opt-in live editing on top of `analyzeWithDocument` and
+`projectSnapshotToEditor`:
+
+- Set `set_option rosetta.live true` (default `false`) and register a provider
+  with `VersoRosetta.registerLiveContext context config` (stored in a
+  non-persistent `EnvExtension`, never written to `.olean` files). Use
+  `LiveContextConfig.ofProfile profile options` for a static provider, or
+  `{ resolve, options }` when dynamic inputs (such as `preamble` or `imports`)
+  can change without re-running `registerLiveContext` so the `ContextProfile`
+  and its optional cache partition key (`some key`, or `none` to disable
+  memoization) are derived atomically from one read.
+- Live analysis runs **only** when both `rosetta.live = true` and
+  `Elab.inServer = true`; batch `lake build` never spawns a prover.
+- A process-local session pool keeps one warm `Rosetta.Client` per registered
+  context, reuses persistent `OwnedDocument`s when `profile.overlay` returns
+  the same document path (while preserving fresh per-analysis overlay URIs for
+  profiles that need them, such as Isabelle), memoizes exact ordered request
+  prefixes (bounded to 64 entries per context), validates transport health
+  (`Client.isAlive`) and canonical `ClientConfig` before cache lookup,
+  invalidates cached prefixes when `registerLiveContext` is re-evaluated or
+  workspace configuration changes, makes slot acquisition and cache hits
+  cancellation-aware (`Core.Context.cancelTk?` and `AnalysisOptions.cancel?`),
+  evicts retired transports so subsequent requests restart cleanly, and
+  propagates incomplete `CloseReport`s via `ClientError.cleanup` during
+  automatic client replacement or recovery.
+- `lspCode` and `lspRef` call `VersoRosetta.projectLivePendingRequest`
+  automatically (reusing the cached `EditorSourceIndex` for the current
+  `FileMap.source`); custom Verso extensions can call
+  `projectLivePendingRequest` or `projectLiveRequest` directly.
+- Call `VersoRosetta.closeLiveSession context` (`BaseIO (Option CloseReport)`)
+  or `VersoRosetta.closeLiveSessions` (`BaseIO (Array (String × CloseReport))`)
+  to retire and shut down warm sessions explicitly with observable teardown
+  reports. See
+  [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean)
+  for a runnable example you can open directly in VS Code.
+
 `VersoRosetta` strips host filesystem paths (`file:` URIs, multi-segment Unix
 absolute paths, Windows drive paths, and Windows UNC paths) at the rendering
 boundary across `codeHtml`, `referenceHtml`, `snapshotHtml`, `diagnosticsHtml`,

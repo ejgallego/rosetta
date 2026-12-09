@@ -39,6 +39,13 @@ open VersoRosetta
 #check VersoRosetta.EditorSourceIndex
 #check VersoRosetta.EditorSourceIndex.ofString
 #check VersoRosetta.projectSnapshotToEditor
+#check VersoRosetta.LiveContextConfig
+#check VersoRosetta.LiveContextConfig.ofProfile
+#check VersoRosetta.registerLiveContext
+#check VersoRosetta.projectLiveRequest
+#check VersoRosetta.projectLivePendingRequest
+#check VersoRosetta.closeLiveSession
+#check VersoRosetta.closeLiveSessions
 #check VersoRosetta.sourceContentHash
 #check VersoRosetta.sanitizeDiagnosticText
 #check VersoRosetta.sanitizeSnapshot
@@ -115,6 +122,9 @@ def main():
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
              "#check Rosetta.analyzeSharedSession\n"
+             "#check Rosetta.analyzeWithDocument\n"
+             "#check Rosetta.Document.belongsTo\n"
+             "#check Rosetta.Client.isAlive\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"

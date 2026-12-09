@@ -2737,6 +2737,59 @@ private def leanProfileChecks : EIO ClientError Unit :=
       let okRefSnap ← EIO.ofExcept <| (recovered.find (req "ok-ref" .reference "ok")).mapError ClientError.invalidInput
       check (okRefSnap.queries[0]?.any (fun q => q.localTargets == #["ok"]))
         "Lean session did not recover cleanly after waitForDiagnostics cancellation"
+
+      -- 7. analyzeWithDocument keeps a persistent OwnedDocument warm via didChange across edits.
+      let slot ← IO.mkRef (none : Option OwnedDocument)
+      let persistentProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000
+        document? := some "Persistent.lean", preamble := "open Nat" }
+      let b1 ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
+      let some doc1 ← slot.get | throw (.protocol "analyzeWithDocument did not populate ownedRef")
+      check (b1.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
+        "first analyzeWithDocument version mismatch"
+      -- Unchanged text reuses the exact same admitted version (0 didChange).
+      let b1Again ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
+      let some doc1Again ← slot.get | throw (.protocol "analyzeWithDocument cleared ownedRef unexpectedly")
+      check (doc1Again.version == doc1.version &&
+          b1Again.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
+        "unchanged analyzeWithDocument did not reuse admitted document version"
+      -- Appending a block updates in place via didChange (same URI, strictly newer version).
+      let b2 ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+      let some doc2 ← slot.get | throw (.protocol "analyzeWithDocument lost ownedRef on change")
+      let b2Step ← EIO.ofExcept <| (b2.find refStep).mapError ClientError.invalidInput
+      check (doc2.uri == doc1.uri && doc2.version > doc1.version &&
+          b2Step.queries[0]?.any (fun q => q.localTargets == #["defs"]))
+        "analyzeWithDocument did not update persistent overlay via didChange"
+      -- Wrong-client ownedRef is rejected before sending requests.
+      Client.withSession profile.client fun otherClient => do
+        check (← otherClient.isAlive) "fresh client should report isAlive = true"
+        check (← failsWith (analyzeWithDocument otherClient persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
+          (fun error => match error with
+            | .invalidInput msg => msg.contains "does not belong to this client"
+            | _ => false))
+          "analyzeWithDocument accepted an OwnedDocument from another client"
+      -- Superseded version during collectDiagnostics (with direct tokens, no later document RPC) must fail staleDocument.
+      let supersedingProfile : ContextProfile := {
+        persistentProfile with
+        collectDiagnostics := fun _ _ => do
+          if let some current ← slot.get then
+            let updated ← current.change "-- newer text\n"
+            slot.set (some updated)
+          return {
+            coverage := "direct-tokens-superseded"
+            diagnostics := #[]
+            tokens? := some (.ok #[]) } }
+      check (← failsWith (analyzeWithDocument client supersedingProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
+        (fun error => error matches .staleDocument _ _ _))
+        "analyzeWithDocument returned a bundle for a superseded document version"
+      if let some current ← slot.get then
+        current.close
+        slot.set none
+    check (!(← (do
+      let c ← Client.start profile.client
+      check (← c.isAlive) "started client must be alive"
+      discard <| c.close
+      c.isAlive))) "closed client still reported isAlive = true"
   IO.println "Lean 4 profile (validation, live lean --server, errors, fatal import, cancellation) passed"
 
 def main (args : List String) : IO Unit := do

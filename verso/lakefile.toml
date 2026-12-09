@@ -23,6 +23,10 @@ needs = ["rosetta-workflow"]
 name = "RosettaWorkflow"
 srcDir = "examples"
 
+[[lean_lib]]
+name = "LiveLeanManual"
+srcDir = "examples"
+
 [[lean_exe]]
 name = "rosetta-workflow"
 srcDir = "examples"

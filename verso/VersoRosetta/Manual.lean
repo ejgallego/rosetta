@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 import VersoRosetta.Render
 import VersoRosetta.Sanitize
+import VersoRosetta.Live
 import Rosetta.FileUri
 import VersoManual
 
@@ -308,7 +309,7 @@ instance : Verso.ArgParse.FromArgs CodeConfig m where
   fromArgs := CodeConfig.mk <$> optional (.positional `key .string) <*> .named' `context false
 end
 
-private initialize authoredSourceCache : EnvExtension (Option (SourceIndex × String)) ←
+private initialize authoredSourceCache : EnvExtension (Option (EditorSourceIndex × String)) ←
   registerEnvExtension (pure none) (asyncMode := .local)
 
 private initialize requestOccurrences : EnvExtension (Std.HashMap String Nat) ←
@@ -332,12 +333,12 @@ private def authoredKey (config : CodeConfig) (sourceModule? : Option Name) (kin
   setEnv (requestOccurrences.setState env (counts.insert identity (index + 1)))
   return (Json.arr #[toJson config.context, toJson "auto", toJson s!"{hashHex (hash identity)}-{index}"]).compress
 
-private def getAuthoredSourceCache (source : String) : DocElabM (SourceIndex × String) := do
+private def getAuthoredSourceCache (source : String) : DocElabM (EditorSourceIndex × String) := do
   if let some cached := authoredSourceCache.getState (← getEnv) then
-    if cached.1.text == source then return cached
+    if cached.1.index.text == source then return cached
   -- Lean's parser already applied `crlfToLf` once when building `FileMap.source`;
   -- hash it directly so `\r\r\n` is not normalized twice.
-  let cached := (SourceIndex.ofString source, hashHex (hash source))
+  let cached := (EditorSourceIndex.ofString source, hashHex (hash source))
   modifyEnv fun env => authoredSourceCache.setState env (some cached)
   return cached
 
@@ -389,7 +390,8 @@ private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String �
   let text := contents.getVersoCodeBlock
   let rawIndex := SourceIndex.ofString raw
   let textIndex := SourceIndex.ofString text
-  let (fileIndex, _) ← getAuthoredSourceCache fileMap.source
+  let (editorIndex, _) ← getAuthoredSourceCache fileMap.source
+  let fileIndex := editorIndex.index
   unless rawIndex.lineCount == textIndex.lineCount do
     throwError "code source projection has different line counts"
   let mut lineStarts := #[]
@@ -420,11 +422,28 @@ def pendingCodeRequest (config : CodeConfig) (contents : Lean.Doc.VersoCodeBlock
   let (text, lineStarts) ← codeSource contents
   pendingRequest config .code text lineStarts
 
-/-- Experimental syntax: compilation records intent and never starts a server. -/
+/-- Project live Rosetta diagnostics and hovers for `pending` when `rosetta.live`
+and `Elab.inServer` are enabled and a live provider is registered for
+`pending.context`. Custom Verso extensions built on `pendingCodeRequest` can
+call this alongside `lspCode`. -/
+def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax) : DocElabM Unit := do
+  let opts ← getOptions
+  unless rosetta.live.get opts && Elab.inServer.get opts do return ()
+  let (editorIndex, _) ← getAuthoredSourceCache (← getFileMap).source
+  match pending.toRequest (fun _ => .ok "authored:///<editor>") with
+  | .ok request => projectLiveRequest request fallbackRef (some editorIndex)
+  | .error err =>
+    Lean.logWarningAt fallbackRef s!"[rosetta:{pending.context}] invalid live request: {err}"
+
+/-- Experimental syntax: compilation records intent and never starts a server
+during batch builds. When `rosetta.live` is enabled in the Lean editor server
+and a live provider is registered for `config.context`, projects live
+diagnostics and hovers onto the editor buffer. -/
 @[code_block]
 def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do
     let request ← pendingCodeRequest config contents
+    projectLivePendingRequest request (← getRef)
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
 private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (String × String) := do
@@ -447,8 +466,8 @@ private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (
   let some range := sourceSyntax.getRange? | throwErrorAt inline "lspRef requires source positions"
   unless range.start.extract fileMap.source range.stop == text do
     throwErrorAt inline "lspRef text must match its authored source exactly"
-  let (sourceIndex, _) ← getAuthoredSourceCache fileMap.source
-  let some position := sourceIndex.position? range.start.byteIdx
+  let (editorIndex, _) ← getAuthoredSourceCache fileMap.source
+  let some position := editorIndex.index.position? range.start.byteIdx
     | throwErrorAt inline "invalid authored reference offset"
   return (text, encodeLineStart position)
 
@@ -458,6 +477,7 @@ def lspRef : RoleExpanderOf CodeConfig
   | config, contents => do
     let (text, lineStarts) ← referenceSource contents
     let request ← pendingRequest config .reference text lineStarts
+    projectLivePendingRequest request (← getRef)
     ``(Inline.other (Inline.lspReference $(quote request)) #[])
 
 /-- Transform extension children as well as ordinary blocks. Other extensions'
