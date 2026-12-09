@@ -204,10 +204,16 @@ private def diagnosticList (diagnostics : Array Lsp.Diagnostic) (whereText : Lsp
     Html.element "ul" #[("class", "lsp-diagnostics")] <| .seq <| diagnostics.map fun diagnostic =>
       Html.element "li" #[] (.text (sanitizeDiagnosticText diagnostic.message ++ whereText diagnostic))
 
-def diagnosticsHtml (snapshot : RequestSnapshot) : Html :=
-  diagnosticList snapshot.diagnostics fun diagnostic =>
-    let origin := (snapshot.request.authoredLocations diagnostic.range).toOption.bind (·[0]?)
-    origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
+def diagnosticsHtml (snapshot : RequestSnapshot) (origins : Array LineOrigin := #[]) : Html :=
+  if snapshot.diagnostics.isEmpty then .empty else
+    let request : Request := {
+      key := snapshot.key, context := snapshot.context, kind := snapshot.kind
+      text := snapshot.text, origins }
+    let sourceIndex? := if origins.isEmpty then none else request.checkedSourceIndex.toOption
+    diagnosticList snapshot.diagnostics fun diagnostic =>
+      let origin := sourceIndex?.bind fun index =>
+        (request.authoredLocations diagnostic.range (some index)).toOption.bind (·[0]?)
+      origin.map (fun location => s!" (source line {location.range.start.line + 1})") |>.getD ""
 
 private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
     (tokens? : Option (Outcome (Array SemanticSpan))) (diagnostics : Html)
@@ -224,9 +230,10 @@ private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
 
 def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)
-    (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
+    (externalLink : DefinitionTarget → Option String := fun _ => none)
+    (origins : Array LineOrigin := #[]) : Code.HighlightHtmlM g Html :=
   panelHtml (sourceHtml text snapshot? localLink externalLink) (snapshot?.map (·.tokens))
-    (snapshot?.map diagnosticsHtml |>.getD .empty) attrs
+    (snapshot?.map (diagnosticsHtml · origins) |>.getD .empty) attrs
 
 def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)

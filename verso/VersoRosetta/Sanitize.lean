@@ -738,7 +738,7 @@ private def sanitizeQuery (query : QuerySnapshot) : QuerySnapshot :=
     definitions := sanitizeOutcome id query.definitions }
 
 /-- Strip host filesystem paths from diagnostic (including `relatedInformation`), hover,
-and failure text in a request snapshot, preserving `request` and structured
+and failure text in a request snapshot, preserving request identity and structured
 `DefinitionTarget` coordinates. Markdown hovers are normalized via `MD4Lean` (dropping
 untrusted link/image targets) before re-serializing sanitized CommonMark. -/
 def sanitizeSnapshot (snapshot : RequestSnapshot) : RequestSnapshot :=
@@ -763,7 +763,7 @@ def sanitizeContextObservation (context : ContextObservation) : ContextObservati
     generatedDiagnostics := context.generatedDiagnostics.map sanitizeDiagnostic }
 
 /-- Strip host filesystem paths from diagnostic, hover, and failure text across a bundle,
-preserving request identity, source origins, and structured `DefinitionTarget` coordinates. -/
+preserving request identity and structured `DefinitionTarget` coordinates. -/
 def sanitizeBundle (bundle : Bundle) : Bundle :=
   { bundle with
     requests := bundle.requests.map sanitizeSnapshot

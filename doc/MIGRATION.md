@@ -371,3 +371,32 @@ digest plus occurrence index. Generated HTML tag hints for `lspCode` and
   `sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`
   (which also sanitize `diagnostic.relatedInformation` messages and re-serialize
   Markdown hovers as sanitized CommonMark).
+
+## Core delayering (bundle revision 3 and `SourceSnapshot`)
+
+Regenerate saved analysis bundles. Bundle revision 3 drops authored file
+`origins` from saved `RequestSnapshot` records, so `RequestSnapshot` entries
+no longer embed authored file paths or line starts, and an existing bundle can
+be replayed across checkout moves or prose edits that shift authored lines.
+(Fresh analysis still records captured workspace `DefinitionTarget` URIs and
+caller-supplied `provenance`.) Revisions 1 and 2 are rejected.
+
+- `RequestSnapshot` now stores `key`, `context`, `kind`, and `text` directly
+  instead of embedding `request : Request` with stale `origins`.
+- `Request.sameContent` and `RequestSnapshot.bind` are removed; use
+  `snapshot.matchesRequest request` (or `bundle.find request`) and call
+  `request.authoredLocations diagnostic.range` on the live `Request`.
+- Direct callers of `VersoRosetta.diagnosticsHtml` / `VersoRosetta.codeHtml`
+  that want `(source line N)` annotations can pass the live `origins : Array LineOrigin`
+  as the trailing optional argument; `Manual` rendering supplies line starts
+  from `PendingRequest.lineStarts` automatically.
+- `HighlightedPiece`, `SourceExcerpt`, `Document.sourceExcerpt`,
+  `Client.sourceExcerpt`, and `Client.symbolSource` are removed in favor of
+  `SourceSnapshot`:
+  - Replace `document.sourceExcerpt range` with `snapshotRange document range`
+    (pass `{ maxQueriesPerCodeBlock := 0 }` if you do not need hover/definition
+    queries).
+  - Replace `client.sourceExcerpt languageId location` with
+    `snapshotLocation client languageId location`.
+  - Replace `client.symbolSource languageId name container?` with
+    `snapshotSymbol client languageId name container?`.

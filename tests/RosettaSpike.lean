@@ -105,7 +105,9 @@ private def bundleChecks : IO Unit := do
     key := "body", context := "demo", kind := .code
     text := "abcd\n", origins := #[⟨"file:///authored", 10, 2⟩, ⟨"file:///authored", 11, 0⟩] }
   let bundle : Bundle := {
-    requests := #[{ request, languageId := "test", tokens := .ok #[], diagnostics := #[], queries := #[] }]
+    requests := #[{
+      key := request.key, context := request.context, kind := request.kind, text := request.text
+      languageId := "test", tokens := .ok #[], diagnostics := #[], queries := #[] }]
     contexts := #[{
       key := "demo", languageId := "test", diagnosticCoverage := "test"
       completion := .null, provenance := Json.mkObj [("revision", toJson "caller-owned")], generatedDiagnostics := #[] }] }
@@ -121,34 +123,42 @@ private def bundleChecks : IO Unit := do
     let saved := { initial with tokens := .ok spans }
     check (!({ bundle with requests := #[saved] }.validate).isOk)
       "saved bundle accepted invalid spans rejected by the live contract"
-  check (!({ bundle with formatRevision := 1 }.validate).isOk) "accepted obsolete bundle schema"
+  for rev in #[1, 2] do
+    check (!({ bundle with formatRevision := rev }.validate).isOk) s!"accepted obsolete bundle revision {rev}"
   let oversized := { initial with diagnostics := #[
     { range := range 0 0 0 99, message := "oversized saved range" }] }
   check (!({ bundle with requests := #[oversized] }.validate).isOk)
     "bundle validation clamped a saved diagnostic range"
   let json ← IO.ofExcept bundle.toJsonString
+  check (!json.contains "origins" && !json.contains "file:///authored")
+    "saved bundle rev 3 should not embed authored origins or host file URIs"
   let replay ← IO.ofExcept <| Bundle.parseJson json
   check (toJson replay == toJson bundle) "bundle replay lost caller provenance"
   let live := { request with origins := #[⟨"file:///relocated", 40, 4⟩, ⟨"file:///relocated", 41, 0⟩] }
-  check (request.sameContent live) "authored origins changed request content"
-  let rebound ← IO.ofExcept (replay.find live)
-  check (rebound.request == live) "bundle lookup did not rebind the request"
-  let mapped ← IO.ofExcept (rebound.request.authoredLocations (range 0 1 0 3))
+  let found ← IO.ofExcept (replay.find live)
+  check (found.matchesRequest live) "bundle lookup did not match the relocated live request"
+  let mapped ← IO.ofExcept (live.authoredLocations (range 0 1 0 3))
   check (mapped[0]?.any fun location =>
     location.uri == "file:///relocated" && location.range == range 40 5 40 7)
     "replayed evidence did not use both the new URI and the shifted origin"
   for changed in #[{ live with text := "different\n" },
       { live with context := "other" }, { live with kind := .reference }] do
-    check (!request.sameContent changed && (match replay.find changed with
+    check (!found.matchesRequest changed && (match replay.find changed with
       | .error "analysis request changed: body" => true | _ => false))
       "bundle replay accepted changed request content"
   check (match replay.find { live with origins := #[] } with
     | .error "invalid authored line map: body" => true | _ => false)
     "bundle replay accepted a malformed live line map"
-  let obsolete := { bundle with formatRevision := 1 }
-  let obsoleteJson := (toJson obsolete).compress
-  check (!obsolete.toJsonString.isOk && !(Bundle.parseJson obsoleteJson).isOk)
-    "bundle JSON helpers accepted an obsolete bundle"
+  for badOrigins in #[#[], #[⟨"file:///relocated", 40, 4⟩],
+      #[⟨"file:///relocated", 40, 4⟩, ⟨"file:///relocated", 41, 0⟩, ⟨"file:///relocated", 42, 0⟩]] do
+    check (match ({ live with origins := badOrigins }.authoredLocations (range 0 1 0 3)) with
+      | .error "invalid authored line map: body" => true | _ => false)
+      "authoredLocations accepted a partial or oversized origin map"
+  for rev in #[1, 2] do
+    let obsolete := { bundle with formatRevision := rev }
+    let obsoleteJson := (toJson obsolete).compress
+    check (!obsolete.toJsonString.isOk && !(Bundle.parseJson obsoleteJson).isOk)
+      s!"bundle JSON helpers accepted obsolete revision {rev}"
   check (!(Bundle.parseJson "{").isOk) "bundle parser accepted malformed JSON"
   let mapped ← IO.ofExcept <| request.authoredLocations (range 0 1 0 3)
   check (mapped[0]?.any (·.range == range 10 3 10 5)) "authored diagnostic mapping is not derived correctly"
@@ -160,7 +170,7 @@ private def bundleChecks : IO Unit := do
   check (mapped.map (·.range) == #[range 10 4 10 5, range 11 0 11 1, range 12 1 12 2])
     "authored diagnostics used different line endings from source projection"
   let some initial := bundle.requests[0]? | throw <| IO.userError "missing test snapshot"
-  let mixedSnapshot := { initial with request := mixed, tokens := .ok #[
+  let mixedSnapshot := { initial with text := mixed.text, tokens := .ok #[
     { range := range 1 0 1 1, tokenType := "test", modifiers := #[] }] }
   IO.ofExcept ({ bundle with requests := #[mixedSnapshot] }.validate)
   let invalid := { mixedSnapshot with tokens := .ok #[
@@ -1017,10 +1027,10 @@ private def scopeOwnershipChecks (config : ClientConfig) (uri alias : String) : 
         check (← failsWith (client.request method .null) requiresLifecycle)
           s!"a session query admitted the lifecycle method {method}"
       let requested := range 0 1 0 5
-      let excerpt ← document.sourceExcerpt requested
-      check (excerpt.languageId == "test" && excerpt.location == ⟨alias, requested⟩ &&
-        excerpt.pieces.map (·.text) == #["verl"])
-        "the scoped excerpt did not use the versioned overlay text and wire URI"
+      let snap ← snapshotRange document requested { maxQueriesPerCodeBlock := 0 }
+      check (snap.languageId == "test" && snap.uri == alias && snap.range == requested &&
+        snap.text == "verl")
+        "the scoped snapshot did not use the versioned overlay text and wire URI"
       -- The reply follows both diagnostics, including the stale one.
       let state ← scopeRequest client
       check (state.getObjValD "documents" == Json.mkObj [(alias, toJson overlayText)])
@@ -1034,8 +1044,8 @@ private def scopeOwnershipChecks (config : ClientConfig) (uri alias : String) : 
     let isStale := fun error : ClientError => error matches .staleDocument _ _ _
     check (← failsWith former.text isStale) "the released scope still exposed its text"
     let owner ← client.openDocument alias "test" overlayText
-    check (← failsWith (former.sourceExcerpt (range 0 0 0 1)) isStale)
-      "reopening the overlay revived the released scope's excerpt"
+    check (← failsWith (snapshotRange former (range 0 0 0 1) { maxQueriesPerCodeBlock := 0 }) isStale)
+      "reopening the overlay revived the released scope's snapshot"
     check (← failsWith (client.retryDocumentClose owner.uri owner.version) rejectsScope)
       "explicit close recovery closed a caller-owned overlay"
     client.withDocument uri "test" overlayText fun first =>
@@ -1132,7 +1142,7 @@ private def scopeChecks (server : String) : EIO ClientError Unit := do
       IO.FS.removeFile (root / "resume")
       scopeQueueChecks config uri true
 
-private def sourceExcerptInterruptionChecks (config : ClientConfig) (file : System.FilePath)
+private def snapshotInterruptionChecks (config : ClientConfig) (file : System.FilePath)
     (location : Lsp.Location) (text : String) : EIO ClientError Unit := do
   let method := "textDocument/semanticTokens/range"
   let request : Request := {
@@ -1141,10 +1151,12 @@ private def sourceExcerptInterruptionChecks (config : ClientConfig) (file : Syst
   let profile : ContextProfile := {
     key := request.context, languageId := "test-language", client := config, overlay := AnalysisOverlay.static file
     collectDiagnostics := fun document cancel? => do
-      let excerpt ← document.sourceExcerpt location.range (cancel? := cancel?)
-      check (excerpt.pieces.any (fun piece => piece.tokenType == "function" && piece.text == "measure"))
-        "diagnostic excerpt lost semantic coloring"
-      return { coverage := "excerpt", diagnostics := #[] } }
+      let snap ← snapshotRange document location.range { maxQueriesPerCodeBlock := 0, cancel? }
+      check (match snap.tokens with
+        | .ok spans => spans.any fun span => span.tokenType == "function" && span.range == range 0 7 0 14
+        | _ => false)
+        "diagnostic snapshot lost semantic coloring"
+      return { coverage := "snapshot", diagnostics := #[] } }
   Client.withSession config fun client => do
     let cancel ← Std.CancellationToken.new
     client.notify "test/hold-next-token" .null
@@ -1154,24 +1166,25 @@ private def sourceExcerptInterruptionChecks (config : ClientConfig) (file : Syst
     discard <| client.request "test/barrier" .null
     cancel.cancel
     check (match ← IO.wait task with | .error (.cancelled actual) => actual == method | _ => false)
-      "diagnostic excerpt did not forward cancellation to its in-flight request"
-    check ((← client.document? location.uri).isNone) "cancelled diagnostic excerpt leaked its overlay"
+      "diagnostic snapshot did not forward cancellation to its in-flight request"
+    check ((← client.document? location.uri).isNone) "cancelled diagnostic snapshot leaked its overlay"
     let cancellations ← IO.ofExcept <| (← client.request "test/cancellations" .null).getArr?
-    check (cancellations.size == 1) "server did not receive diagnostic excerpt cancellation"
+    check (cancellations.size == 1) "server did not receive diagnostic snapshot cancellation"
     discard <| client.request "test/release-document" .null
 
     client.notify "test/hold-next-token" .null
     let started ← IO.monoMsNow
-    check (← failsWith (client.sourceExcerpt profile.languageId location (timeoutMs := 500))
+    check (← failsWith (snapshotLocation client profile.languageId location
+        { maxQueriesPerCodeBlock := 0, requestTimeoutMs? := some 500 })
       (fun error => match error with | .deadline actual => actual == method | _ => false))
-      "workspace excerpt did not forward its request deadline"
-    check ((← IO.monoMsNow) - started < 3000) "workspace excerpt used the default deadline"
-    check ((← client.document? location.uri).isNone) "expired workspace excerpt leaked its overlay"
+      "workspace snapshot did not forward its request deadline"
+    check ((← IO.monoMsNow) - started < 3000) "workspace snapshot used the default deadline"
+    check ((← client.document? location.uri).isNone) "expired workspace snapshot leaked its overlay"
     discard <| client.request "test/release-document" .null
 
     let bundle ← run { maxQueriesPerCodeBlock := 0 }
-    check (bundle.contexts[0]?.any (·.diagnosticCoverage == "excerpt"))
-      "analysis did not reuse the session after excerpt interruption"
+    check (bundle.contexts[0]?.any (·.diagnosticCoverage == "snapshot"))
+      "analysis did not reuse the session after snapshot interruption"
 
 private def featureInterruptionChecks (client : Client) (label method : String)
     (run : Nat → Option Std.CancellationToken → EIO ClientError α) : EIO ClientError Unit := do
@@ -1316,23 +1329,26 @@ private def workspaceFeatureChecks (config : ClientConfig) (uri text : String) :
       | _ => false)) "Document.hover accepted a stale handle"
 
   let container := some "Container"
-  let apis : Array (String × (String → Nat → Option Std.CancellationToken → EIO ClientError Unit)) := #[
-    ("workspaceSymbols", fun name timeout cancel? => discard <| client.workspaceSymbols name timeout cancel?),
-    ("lookupSymbols", fun name timeout cancel? => discard <| client.lookupSymbols name container timeout cancel?),
-    ("lookupSymbol", fun name timeout cancel? => discard <| client.lookupSymbol name container timeout cancel?),
-    ("symbolSource", fun name timeout cancel? =>
-      discard <| client.symbolSource "test-language" name container timeout cancel?)]
+  let apis : Array (String × String × (String → Nat → Option Std.CancellationToken → EIO ClientError Unit)) := #[
+    ("workspaceSymbols", "workspace/symbol", fun name timeout cancel? => discard <| client.workspaceSymbols name timeout cancel?),
+    ("lookupSymbols", "workspace/symbol", fun name timeout cancel? => discard <| client.lookupSymbols name container timeout cancel?),
+    ("lookupSymbol", "workspace/symbol", fun name timeout cancel? => discard <| client.lookupSymbol name container timeout cancel?),
+    ("snapshotSymbol", "analysis", fun name timeout cancel? =>
+      discard <| snapshotSymbol client "test-language" name container
+        { maxQueriesPerCodeBlock := 0, requestTimeoutMs? := some timeout, cancel? })]
   let cancel ← Std.CancellationToken.new
   cancel.cancel
-  for (label, run) in apis do
+  for (label, preCancelMethod, run) in apis do
     check (← failsWith (run "measure" 3000 (some cancel))
-      (fun error => error matches .cancelled "workspace/symbol")) s!"{label} accepted pre-cancelled work"
+      (fun error => match error with | .cancelled actual => actual == preCancelMethod | _ => false))
+      s!"{label} accepted pre-cancelled work"
     featureInterruptionChecks client label "workspace/symbol" (run "measure")
     let deferred := if label == "workspaceSymbols" then "raw-defer" else "deferred"
     featureInterruptionChecks client label "workspaceSymbol/resolve" (run deferred)
-  featureInterruptionChecks client "symbolSource" "textDocument/semanticTokens/range"
-    (fun timeout cancel? => client.symbolSource "test-language" "measure" container timeout cancel?)
-  check ((← client.document? uri).isNone) "interrupted symbolSource leaked its document"
+  featureInterruptionChecks client "snapshotSymbol" "textDocument/semanticTokens/range"
+    (fun timeout cancel? => snapshotSymbol client "test-language" "measure" container
+      { maxQueriesPerCodeBlock := 0, requestTimeoutMs? := some timeout, cancel? })
+  check ((← client.document? uri).isNone) "interrupted snapshotSymbol leaked its document"
 
 /-- The indexed declaration starts at a return type whose definition is in another file.
 The preceding Unicode comment and the CRLF terminator exercise exact source slicing. -/
@@ -1499,34 +1515,39 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
       assertCheck ((← client.lookupSymbols "complete-container" (some "Other")).isEmpty)
         "exact lookup matched a container that was absent before resolution"
       let remoteUri := sourceUri.replace "file:///" "file://authority/"
-      assertCheck (← failsWith (client.sourceExcerpt "test-language" { indexedLocation with uri := remoteUri })
+      assertCheck (← failsWith (snapshotLocation client "test-language" { indexedLocation with uri := remoteUri }
+          { maxQueriesPerCodeBlock := 0 })
         (fun error => error matches .unsupported _)) "a remote authority could read a local path"
       let traffic ← client.request "test/workspace-traffic" .null
       assertCheck (traffic == Json.mkObj [("documentOpens", toJson 0), ("definitionRequests", toJson 0)])
         s!"workspace lookup sent document traffic: {traffic}"
-      let source ← client.symbolSource "test-language" "measure" container
-      let excerpt ← client.sourceExcerpt "test-language" indexedLocation
-      assertCheck (toJson source == toJson excerpt) "symbol source differed from the excerpt at the indexed location"
-      assertCheck (source.location == indexedLocation && source.languageId == "test-language" &&
-        String.join (source.pieces.toList.map HighlightedPiece.text) == "MyType measure();")
-        "symbol source did not preserve the indexed declaration"
-      assertCheck (source.pieces.any (fun piece => piece.tokenType == "function" &&
-          piece.text == "measure" && piece.modifiers == #["declaration"])) "semantic coloring was lost"
+      let tokensOnly : AnalysisOptions := { maxQueriesPerCodeBlock := 0 }
+      let (symLoc, source) ← snapshotSymbol client "test-language" "measure" container tokensOnly
+      let locSnap ← snapshotLocation client "test-language" indexedLocation tokensOnly
+      assertCheck (symLoc == indexedLocation && toJson source == toJson locSnap)
+        "symbol snapshot differed from the location snapshot at the indexed location"
+      assertCheck (source.uri == indexedLocation.uri && source.range == indexedLocation.range &&
+        source.languageId == "test-language" && source.text == "MyType measure();")
+        "symbol snapshot did not preserve the indexed declaration"
+      assertCheck (match source.tokens with
+        | .ok spans => spans.any fun span => span.tokenType == "function" &&
+            span.range == range 0 7 0 14 && span.modifiers == #["declaration"]
+        | _ => false) "semantic coloring was lost"
       assertCheck ((← client.document? sourceUri).isNone) "reading the indexed source left its document open"
       let traffic ← client.request "test/workspace-traffic" .null
       assertCheck ((traffic.getObjValAs? Nat "definitionRequests").toOption == some 0)
         s!"reading source sent a definition request: {traffic}"
       client.withDocument sourceUri "test-language" symbolText fun document => do
-        let scopedExcerpt ← document.sourceExcerpt indexedLocation.range
-        assertCheck (toJson scopedExcerpt == toJson excerpt)
-          "the scoped excerpt lost the workspace range or semantic coloring"
+        let scopedSnap ← snapshotRange document indexedLocation.range tokensOnly
+        assertCheck (toJson scopedSnap == toJson locSnap)
+          "the scoped snapshot lost the workspace range or semantic coloring"
         let #[definition] ← document.definitions indexedLocation.range.start
           | throw <| ClientError.invalidInput "explicit navigation lost the type definition target"
         assertCheck (definition.uri == targetUri && definition.range == range 0 0 0 17 &&
           definition.selectionRange == range 0 7 0 13 &&
           definition.originSelectionRange? == some (range 0 9 0 15)) "type definition link ranges were ignored"
-        let typeSource ← client.sourceExcerpt "test-language" { uri := definition.uri, range := definition.range }
-        assertCheck (String.join (typeSource.pieces.toList.map HighlightedPiece.text) == "struct MyType {};")
+        let typeSource ← snapshotLocation client "test-language" { uri := definition.uri, range := definition.range } tokensOnly
+        assertCheck (typeSource.text == "struct MyType {};")
           "explicit navigation did not lead to the type declaration"
         let #[first, second] ← document.definitions ⟨0, 16⟩
           | throw <| ClientError.invalidInput "explicit navigation lost multiple definition targets"
@@ -1541,11 +1562,11 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
         "token decoding accepted the disk index for a different unsaved overlay"
       assertCheck ((← client.lookupSymbol "measure" container) == indexedLocation)
         "workspace lookup depended on the overlay contents"
-      check (← failsWith (client.symbolSource "another-language" "measure" container)
+      check (← failsWith (snapshotSymbol client "another-language" "measure" container tokensOnly)
         (fun error => error matches .invalidInput "cannot change a borrowed document language"))
         "source highlighting accepted an overlay with a different language"
-      let overlaid ← client.symbolSource "test-language" "measure" container
-      assertCheck (String.join (overlaid.pieces.toList.map HighlightedPiece.text) == "MyType collect();")
+      let (_, overlaid) ← snapshotSymbol client "test-language" "measure" container tokensOnly
+      assertCheck (overlaid.text == "MyType collect();")
         "workspace helper ignored the open overlay"
       assertCheck ((← overlay.text) == overlayText) "workspace helper closed a borrowed document"
       let borrowed ← client.withDocument sourceUri "test-language" overlayText fun document => pure document.version
@@ -1557,7 +1578,7 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
         (fun error => error matches .invalidInput "cannot change a borrowed document language"))
         "scoped helper accepted identical text with a different language"
       client.notify "test/hold-next-token" .null
-      let highlighting ← EIO.asTask (client.symbolSource "test-language" "measure" container) .dedicated
+      let highlighting ← EIO.asTask (snapshotSymbol client "test-language" "measure" container tokensOnly) .dedicated
       awaitNotification client "test/held-highlight"
       let edited ← overlay.change overlayText
       let stale ← IO.wait highlighting
@@ -1605,13 +1626,16 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
         "successful borrowed release changed the primary error"
       assertCheck ((← owner.text) == overlayText) "borrowed release closed the owner's valid overlay"
       owner.close
-      let clipped ← client.sourceExcerpt "test-language" { indexedLocation with range := range 0 10 0 17 }
-      assertCheck (String.join (clipped.pieces.toList.map HighlightedPiece.text) == "yType m" &&
-        clipped.pieces.any (fun piece => piece.text == "yType" && piece.tokenType == "type") &&
-        clipped.pieces.any (fun piece => piece.text == "m" && piece.tokenType == "function"))
-        "clipping an excerpt lost text or semantic coloring at a source boundary"
-      let multiline ← client.sourceExcerpt "test-language" { indexedLocation with range := range 0 0 1 0 }
-      assertCheck (String.join (multiline.pieces.toList.map HighlightedPiece.text) == symbolText)
+      let clipped ← snapshotLocation client "test-language" { indexedLocation with range := range 0 10 0 17 } tokensOnly
+      assertCheck (clipped.text == "yType m" &&
+        match clipped.tokens with
+        | .ok spans =>
+          spans.any (fun span => span.range == range 0 0 0 5 && span.tokenType == "type") &&
+          spans.any (fun span => span.range == range 0 6 0 7 && span.tokenType == "function")
+        | _ => false)
+        "clipping a snapshot lost text or semantic coloring at a source boundary"
+      let multiline ← snapshotLocation client "test-language" { indexedLocation with range := range 0 0 1 0 } tokensOnly
+      assertCheck (multiline.text == symbolText)
         "source slice lost Unicode or its CRLF terminator"
       let traffic ← client.request "test/workspace-traffic" .null
       assertCheck ((traffic.getObjValAs? Nat "definitionRequests").toOption == some 2)
@@ -1639,36 +1663,36 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
       assertCheck (match unconfigured with | .error (.invalidInput _) => true | _ => false)
         "readiness wait accepted an unconfigured notification method"
       IO.println "Indexed workspace source, explicit definitions, and Unicode highlighting passed"
-    sourceExcerptInterruptionChecks (workspaceConfig sourceUri []) indexFile indexedLocation symbolText
+    snapshotInterruptionChecks (workspaceConfig sourceUri []) indexFile indexedLocation symbolText
     let uri := "untitled:workspace-symbol"
     let virtualLocation := { indexedLocation with uri }
+    let tokensOnly : AnalysisOptions := { maxQueriesPerCodeBlock := 0 }
     for definitionProvider in #[Json.bool true, Json.bool false, Json.null] do
       Client.withSession (workspaceConfig uri [
           ("definitionProvider", definitionProvider), ("tokenMode", "none")]) fun client => do
         assertCheck ((← client.lookupSymbol "measure" container) == virtualLocation)
           s!"lookup could not return an unopened virtual symbol with definition provider {definitionProvider}"
-        assertCheck (← failsWith (snapshotSymbol client "test-language" "measure" container)
-          (fun error => error matches .unsupported _)) "symbol snapshot accepted a non-file URI"
-        let readSource := client.symbolSource "test-language" "measure" container
+        let readSource := snapshotSymbol client "test-language" "measure" container tokensOnly
         assertCheck (← failsWith readSource (fun error => error matches .unsupported _))
-          "the source helper hid the unsupported URI"
+          "symbol snapshot accepted a non-file URI"
         let traffic ← client.request "test/workspace-traffic" .null
         assertCheck (traffic == Json.mkObj [("documentOpens", toJson 0), ("definitionRequests", toJson 0)])
           s!"an unopened virtual symbol sent document traffic: {traffic}"
         client.withDocument uri "test-language" symbolText fun document => do
-          let source ← document.sourceExcerpt virtualLocation.range
-          assertCheck (source.location == virtualLocation && source.languageId == "test-language" &&
-            source.pieces.map (·.text) == #["MyType measure();"])
-            "a temporary virtual excerpt failed to use its admitted text"
+          let source ← snapshotRange document virtualLocation.range tokensOnly
+          assertCheck (source.uri == virtualLocation.uri && source.range == virtualLocation.range &&
+            source.languageId == "test-language" && source.text == "MyType measure();" &&
+            source.tokens matches .unsupported)
+            "a temporary virtual snapshot failed to use its admitted text"
         let traffic ← client.request "test/workspace-traffic" .null
         assertCheck (traffic == Json.mkObj [("documentOpens", toJson 1), ("definitionRequests", toJson 0)])
-          s!"reading an excerpt through its scoped view reopened the virtual document: {traffic}"
+          s!"reading a snapshot through its scoped view reopened the virtual document: {traffic}"
         let overlay ← client.openDocument uri "test-language" symbolText
-        let source ← readSource
-        assertCheck (source.location == virtualLocation && source.pieces.size == 1 &&
-          source.pieces[0]!.text == "MyType measure();" &&
-          source.pieces[0]!.tokenType.isEmpty && source.pieces[0]!.modifiers.isEmpty)
-          "the source helper lost the plain text of the virtual overlay"
+        let (symLoc, source) ← readSource
+        assertCheck (symLoc == virtualLocation && source.uri == virtualLocation.uri &&
+          source.range == virtualLocation.range && source.text == "MyType measure();" &&
+          source.tokens matches .unsupported)
+          "symbol snapshot lost the plain text of the virtual overlay"
         assertCheck ((← overlay.text) == symbolText) "reading a virtual symbol closed its overlay"
         overlay.close
         let traffic ← client.request "test/workspace-traffic" .null
@@ -1678,19 +1702,22 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
       Client.withSession (workspaceConfig sourceUri [("tokenMode", toJson tokenMode)]) fun client => do
         assertCheck ((← client.latestNotification "test/status").isNone)
           "retained state leaked into another session"
-        let source ← client.symbolSource "test-language" "measure" container
-        assertCheck (String.join (source.pieces.toList.map HighlightedPiece.text) == "MyType measure();")
+        let (_, source) ← snapshotSymbol client "test-language" "measure" container tokensOnly
+        assertCheck (source.text == "MyType measure();")
           s!"{tokenMode}: source slice changed"
-        assertCheck ((source.pieces.any (fun piece => piece.tokenType == "function")) ==
-          (tokenMode == "range" || tokenMode == "full")) s!"{tokenMode}: token result was mishandled"
+        let hasFunction := match source.tokens with
+          | .ok spans => spans.any (·.tokenType == "function")
+          | _ => false
+        assertCheck (hasFunction == (tokenMode == "range" || tokenMode == "full"))
+          s!"{tokenMode}: token result was mishandled"
         if tokenMode == "none" || tokenMode == "absent" then
           let wholeRange := range 0 0 1 0
-          let plain ← client.sourceExcerpt "test-language" { indexedLocation with range := wholeRange }
-          assertCheck (plain.pieces.size == 1 && plain.pieces[0]!.text == symbolText &&
-            plain.pieces[0]!.tokenType.isEmpty && plain.pieces[0]!.modifiers.isEmpty)
-            "unsupported tokens changed Unicode or CRLF in the exact excerpt"
-          assertCheck (← failsWith (client.sourceExcerpt "test-language" {
-            indexedLocation with range := range 0 100 0 99 }) (fun error => error matches .protocol _))
+          let plain ← snapshotLocation client "test-language" { indexedLocation with range := wholeRange } tokensOnly
+          assertCheck (plain.text == symbolText && plain.tokens matches .unsupported)
+            "unsupported tokens changed Unicode or CRLF in the exact snapshot"
+          assertCheck (← failsWith (snapshotLocation client "test-language" {
+            indexedLocation with range := range 0 100 0 99 } tokensOnly)
+            (fun error => error matches .protocol _))
             "unsupported tokens hid a reversed source range"
           client.withDocument sourceUri "test-language" symbolText fun document => do
             assertCheck (← failsWith (document.semanticTokens (some wholeRange))
@@ -1705,28 +1732,26 @@ def workspaceChecks (server : String) : EIO ClientError Unit :=
       let clientLocation := { indexedLocation with range := range 0 99 1 99 }
       let overlay ← client.openDocument sourceUri "test-language" mixedText
       try
-        let excerpt ← client.sourceExcerpt "test-language" clientLocation
-        assertCheck (excerpt.location == clientLocation &&
-          String.join (excerpt.pieces.toList.map HighlightedPiece.text) == "\r😀tail")
-          "clamping a server location lost the original range or changed the exact source slice"
+        let snap ← snapshotLocation client "test-language" clientLocation tokensOnly
+        assertCheck (snap.uri == clientLocation.uri && snap.range == range 0 26 1 6 &&
+          snap.text == "\r😀tail")
+          "clamping a server location changed the exact source slice or clamped range"
         for bad in #[range 0 4 0 26, range 0 0 3 0, range 0 100 0 99] do
-          assertCheck (← failsWith (client.sourceExcerpt "test-language" { clientLocation with range := bad })
+          assertCheck (← failsWith (snapshotLocation client "test-language" { clientLocation with range := bad } tokensOnly)
             (fun error => error matches .protocol _)) "invalid server range reached the token request"
       finally overlay.close
     for failureMode in #["server-error", "disconnect", "protocol", "deadline"] do
       Client.withSession { workspaceConfig sourceUri [("tokenMode", toJson failureMode)] with
           timeoutMs := 1000 } fun client => do
-        let result ← (client.symbolSource "test-language" "measure" container).toBaseIO
+        let result ← (snapshotSymbol client "test-language" "measure" container tokensOnly).toBaseIO
         let detail := match result with | .ok _ => "success" | .error error => toString error
-        assertCheck (match result with
-          | .error error =>
-            match failureMode, error with
-            | "server-error", .server (-32601) _ _ => true
-            | "disconnect", .documentCleanup _ _ .disconnected (some .disconnected) => true
-            | "protocol", .protocol _ => true
-            | "deadline", .deadline _ => true
-            | _, _ => false
-          | .ok _ => false) s!"symbol source lost the {failureMode} token error: {detail}"
+        assertCheck (match failureMode, result with
+          | "server-error", .ok (_, snap) =>
+            snap.text == "MyType measure();" && (snap.tokens matches .failed _)
+          | "disconnect", .error (.documentCleanup _ _ .disconnected (some .disconnected)) => true
+          | "protocol", .error (.protocol _) => true
+          | "deadline", .error (.deadline _) => true
+          | _, _ => false) s!"symbol snapshot lost the {failureMode} token error: {detail}"
     IO.println "Virtual overlays, semantic token negotiation, and typed failures passed"
 
 private def analysisBudgetChecks (client : Client) (profile : ContextProfile) (code reference : Request) :

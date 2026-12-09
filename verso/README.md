@@ -51,7 +51,7 @@ controls query budgets, request deadlines and cancellation.
 `analyzeWithClient` reuses a caller-owned initialized server for one profile.
 
 For standalone workspace source, capture a `Rosetta.SourceSnapshot` with
-`snapshotRange`, `snapshotDocument` or `snapshotSymbol`. Use
+`snapshotRange`, `snapshotDocument`, `snapshotLocation`, or `snapshotSymbol`. Use
 `VersoRosetta.snapshotHtml` in the Verso highlighting monad to render tokens,
 hovers and diagnostics from the saved evidence. The panel displays diagnostic
 line numbers from the original workspace file and uses the same CSS and hover
@@ -176,10 +176,11 @@ basenames and `:line[:col]` suffixes (`sanitizeDiagnosticText`,
 disabled and rendering links and images as plain text.
 
 The workflow examples validate bundle JSON with `Rosetta.Bundle.toJsonString`
-and `Rosetta.Bundle.parseJson`. Saved bundles use revision 2. Regenerate older
-bundles. Replay matches the request key, context, kind and exact text and
-uses the current authored URI and lines. Profiles may record caller-owned
-provenance for review. Callers remain responsible for external project freshness.
+and `Rosetta.Bundle.parseJson`. Saved bundles use revision 3 and omit authored
+file origins. Regenerate older bundles. Replay matches the request key, context,
+kind and exact text and uses the current authored URI and lines. Profiles may
+record caller-owned provenance for review. Callers remain responsible for
+external project freshness.
 
 Run the checkout and `srcDir` artifact-cache regressions from a clean commit with
 `python3 verso/tests/check_artifact_relocation.py`.

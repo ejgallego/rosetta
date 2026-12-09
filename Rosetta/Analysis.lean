@@ -271,7 +271,8 @@ private def analyzeContext (client : Client) (prepared : PreparedContext) (optio
           pure #[← query document caps (some projection) position range options]
         else queryTokens document caps (some projection) spans options
       snapshots := snapshots.push {
-        request, languageId := document.languageId, tokens := projectedTokens tokens spans, queries
+        key := request.key, context := request.context, kind := request.kind, text := request.text
+        languageId := document.languageId, tokens := projectedTokens tokens spans, queries
         diagnostics := projected.diagnosticsFor request.key }
     options.checkCancelled
     return (snapshots, {
@@ -280,9 +281,13 @@ private def analyzeContext (client : Client) (prepared : PreparedContext) (optio
       provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray })
 
 private def snapshotSource (doc : Document) (range? : Option Lsp.Range)
-    (options : AnalysisOptions) (evidence? : Option DiagnosticEvidence) : EIO ClientError SourceSnapshot := do
+    (options : AnalysisOptions) (evidence? : Option DiagnosticEvidence)
+    (docIndex? : Option SourceIndex := none) : EIO ClientError SourceSnapshot := do
   options.checkCancelled
-  let docIndex := SourceIndex.ofString (← doc.text)
+  let text ← doc.text
+  let docIndex := match docIndex? with
+    | some index => if index.text == text then index else SourceIndex.ofString text
+    | none => SourceIndex.ofString text
   let range := range?.getD docIndex.fullRange
   let (projection, sliceIndex) ← EIO.ofExcept <|
     (Projection.slice docIndex doc.uri range).mapError ClientError.invalidInput
@@ -312,6 +317,21 @@ def snapshotDocument (doc : Document) (options : AnalysisOptions := {})
     (evidence? : Option DiagnosticEvidence := none) : EIO ClientError SourceSnapshot :=
   snapshotSource doc none options evidence?
 
+/-- Capture a workspace location from a live overlay or an unopened local file, clamping
+oversized UTF-16 columns to their line ends. -/
+def snapshotLocation (client : Client) (languageId : String) (location : Lsp.Location)
+    (options : AnalysisOptions := {})
+    (collectDiagnostics? : Option (Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence) := none) :
+    EIO ClientError SourceSnapshot := do
+  options.checkCancelled
+  client.withSourceDocument location.uri languageId fun doc => do
+    options.checkCancelled
+    let docIndex := SourceIndex.ofString (← doc.text)
+    let some (clampedRange, _, _) := docIndex.clampedByteRange? location.range
+      | throw (.protocol "invalid source range")
+    let evidence? ← collectDiagnostics?.mapM fun collect => collect doc options.cancel?
+    snapshotSource doc (some clampedRange) options evidence? (docIndex? := some docIndex)
+
 /-- Capture the unique indexed location of a local workspace symbol.
 Borrows an open live overlay when present; otherwise opens the file from disk
 for the duration of the capture. -/
@@ -322,14 +342,7 @@ def snapshotSymbol (client : Client) (languageId name : String) (container? : Op
   options.checkCancelled
   let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
   let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
-  options.checkCancelled
-  client.withSourceDocument symbol.uri languageId fun doc => do
-    options.checkCancelled
-    let index := SourceIndex.ofString (← doc.text)
-    let some (clampedRange, _, _) := index.clampedByteRange? symbol.range
-      | throw (.protocol "invalid workspace symbol range")
-    let evidence? ← collectDiagnostics?.mapM fun collect => collect doc options.cancel?
-    return (symbol, ← snapshotRange doc clampedRange options evidence?)
+  return (symbol, ← snapshotLocation client languageId symbol options collectDiagnostics?)
 
 private def uniqueRequests (requests : Array Request) (options : AnalysisOptions) :
     EIO ClientError (Array Request) := do

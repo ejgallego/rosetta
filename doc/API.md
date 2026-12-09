@@ -53,7 +53,7 @@ overlapping analyses on the same file, open the matching overlay yourself
 before starting either analysis. A temporary overlay belongs exclusively to
 the scope that opened it. A competing scope fails before its callback runs.
 Both kinds of callback receive a query-only `Document`. Use
-`document.sourceExcerpt range` inside the callback to read and highlight that
+`snapshotRange document range` inside the callback to read and analyze that
 version. To edit a file, retain the `OwnedDocument` returned by
 `client.openDocument`. Each successful `owner.change text` returns the owner
 of the new version. An edit or close invalidates borrowers of the old version.
@@ -76,7 +76,7 @@ Both analysis calls accept an optional `AnalysisOptions` argument.
 | `cancel?` | Check cancellation between phases and pass the token to the diagnostic callback and feature requests. `analyze` also passes it to each session it starts. A pre-cancelled call exits before launching a server. |
 
 A profile supplies `collectDiagnostics document cancel?`. Forward `cancel?`
-to diagnostic requests, `document.sourceExcerpt` when reading highlighted source,
+to diagnostic requests, `snapshotRange` when reading highlighted source,
 and `client.waitForNotification` when waiting for server readiness. A profile
 with its own polling loop must check the token in that loop. The profile chooses
 its diagnostic deadline. Server initialization and cleanup use their own
@@ -113,7 +113,6 @@ no filesystem resolution or dot-segment normalization.
 | `document.request method params timeoutMs cancel?` | RPC with matching URI/version, checked at admission and delivery |
 | `document.hover position timeoutMs cancel?` | Decode hover contents from this version, including a successful empty result |
 | `document.languageId` | Read the language ID supplied when this version was admitted |
-| `document.sourceExcerpt range timeoutMs cancel?` | Read the selected text and semantic coloring from this version |
 | `owner.change text` | Admit an edit and return the owner for the new version |
 | `document.diagnostics` | Read the snapshot through a current handle |
 | `owner.close` | Close the owned version |
@@ -147,19 +146,20 @@ retain their existing responsibilities. `VersoRosetta.collect resolveSource part
 and `VersoRosetta.enrich resolveSource bundle part` are pure operations on Manual
 parts. Both take a `SourceResolver` of type `Lean.Name → Except String String`.
 
-## Workspace symbols and source excerpts
+## Workspace symbols and source snapshots
 
-To display a named symbol, pass its name and optional container separately.
-The following call reads a Rust method after the server has indexed the project.
+To capture a named symbol, pass its name and optional container separately.
+The following call captures a Rust method after the server has indexed the project.
 
 ```lean
-client.symbolSource "rust" "compress" (container? := some "EdwardsPoint")
+snapshotSymbol client "rust" "compress" (container? := some "EdwardsPoint")
 ```
 
-The result is a `SourceExcerpt` containing the indexed `location`, the requested
-`languageId`, and the text `pieces`. The server chooses the
-range. An index entry spanning `MyType measure();` yields that declaration.
-An entry spanning only `measure` yields only the name.
+The result is `(Lsp.Location, SourceSnapshot)` containing the indexed location
+and portable evidence for the selected slice (clamping oversized UTF-16 columns
+to their line ends). The server chooses the range. An index entry spanning
+`MyType measure();` yields that declaration. An entry spanning only `measure`
+yields only the name.
 
 Use `client.lookupSymbols "compress" (container? := some "EdwardsPoint")`
 for an array of distinct `Lsp.Location` values in server order. The array can
@@ -174,45 +174,54 @@ For all search candidates, use `client.workspaceSymbols query`. Both search APIs
 reject reversed ranges and reject a resolve response that changes the candidate's
 name, kind, URI or previously supplied container.
 
-`workspaceSymbols`, `lookupSymbols`, `lookupSymbol`, and `symbolSource` take
-optional `timeoutMs` and `cancel?` arguments. The timeout applies to each
-search, deferred resolve, or semantic-token RPC. Cancellation is shared
-throughout the operation.
+`workspaceSymbols`, `lookupSymbols`, and `lookupSymbol` take optional
+`timeoutMs` and `cancel?` arguments. For Go to Definition, call
+`document.definitions position` with the position of the reference you want to
+follow. In `MyType measure();`, asking at the start of the declaration can take
+you to the definition of `MyType`. Named lookup therefore uses only the indexed
+location. The direct definition request returns all targets from the server,
+including an empty array or several targets.
 
-For Go to Definition, call `document.definitions position` with the position
-of the reference you want to follow. In `MyType measure();`, asking at the
-start of the declaration can take you to the definition of `MyType`. Named
-lookup therefore uses only the indexed location. The direct definition request
-returns all targets from the server, including an empty array or several targets.
+Use `snapshotRange doc range options evidence?` for a slice of a live document,
+or `snapshotDocument doc options evidence?` for its full admitted text.
+`snapshotRange` requires a range in bounds on UTF-16 boundaries. Use
+`snapshotLocation client languageId location options collectDiagnostics?` when
+you have an `Lsp.Location` (e.g. from `lookupSymbols` or `definitions`), or
+`snapshotSymbol client languageId name container? options collectDiagnostics?`
+to resolve a unique workspace symbol and capture its indexed range. Both enter
+`client.withSourceDocument`: an already-open live overlay is borrowed (requiring
+the same `languageId`), and an unopened local file URI without a query or
+fragment is read from disk and opened for the duration of the capture. Other
+URIs require an open overlay. A competing temporary scope returns
+`ClientError.invalidInput`, and a concurrent edit or close that invalidates a
+borrowed version is reported at scope release. Both clamp oversized UTF-16
+columns on existing lines and reject reversed ranges, missing lines, or
+surrogate-pair splits with `ClientError.protocol`.
 
-Use `document.sourceExcerpt range` when you have a document handle.
-Use `client.sourceExcerpt languageId location` when you have an `Lsp.Location`.
-When the caller has the document open, Rosetta borrows its current overlay and
-checks that the language matches. A competing temporary scope returns
-`ClientError.invalidInput`. A workspace symbol range carries no document
-version, so an edit since indexing can change the text at that range. For an
-unopened local file URI without a query or fragment, Rosetta reads it from disk
-and opens a temporary document. Other URIs need an open overlay. A concurrent
-edit or close that invalidates a borrowed version is reported at scope release.
+The resulting `SourceSnapshot` stores the workspace URI, selected range, exact
+text (including Unicode and CR, LF, or CRLF line endings), and language ID. It
+clips tokens and intersecting diagnostics to the slice and records their ranges
+relative to the captured text. The stored workspace range must span exactly the
+text's line breaks and UTF-16 columns. Query ranges are also slice-relative.
+Definition locations retain their server coordinates. Standalone snapshots have
+no request keys or `localTargets`.
 
-Concatenating `pieces` reproduces the selected text, including Unicode and CR,
-LF or CRLF line endings. Oversized UTF-16 columns on existing lines select the
-end of those lines. Reversed ranges, missing lines and columns that split a
-surrogate pair are protocol errors. `SourceExcerpt.location` retains the supplied
-range. Rosetta requests range tokens using the clamped coordinates or uses full
-tokens when range tokens are unavailable. It clips tokens at the excerpt boundaries. Missing token
-support or a null token result yields plain text. A caller explicitly requesting
-tokens with `document.semanticTokens range?` receives `ClientError.unsupported`
-when the requested operation is unavailable.
-
-Both excerpt helpers accept an optional `timeoutMs` and `cancel?` after their
-range or location. These control the semantic token request. The deadline
-defaults to the client's configured request timeout.
+Snapshots use the same `AnalysisOptions` as composed analysis, including
+`queryTokenTypes`, `maxQueriesPerCodeBlock`, `requestTimeoutMs?` and `cancel?`.
+Pass `{ maxQueriesPerCodeBlock := 0 }` when only text, tokens, and diagnostics
+are needed. By default they request semantic tokens for the selected range when
+the server supports range tokens, fall back to full-document tokens when
+available, and use the latest diagnostics admitted for the document version.
+Missing token support yields `Outcome.unsupported` and server errors on optional
+features yield `Outcome.failed`; explicit `document.semanticTokens range?` calls
+still return `ClientError.unsupported` or `ClientError.server`. Supply
+`DiagnosticEvidence` (or `collectDiagnostics?`) from a readiness collector for
+that version to control diagnostics and optionally supply tokens.
 
 Exact lookup reports `ClientError.invalidInput` if the name or supplied
-container is empty. `lookupSymbol` and `symbolSource` also report it when the
+container is empty. `lookupSymbol` and `snapshotSymbol` also report it when the
 server returns zero or several distinct matching locations. Malformed replies,
-server errors, timeouts, disconnections and source-reading failures propagate.
+timeouts, disconnections and source-reading failures propagate.
 
 Initialization options remain caller-owned. For example, rust-analyzer needs
 `workspace.symbol.search.kind = "all_symbols"` to include methods. Workspace
@@ -226,7 +235,7 @@ Client.withSession { config with
     retainedNotificationMethods := config.retainedNotificationMethods.push "experimental/serverStatus" } fun client => do
   let _ ← client.waitForNotification "experimental/serverStatus" (fun status =>
     (status.getObjValAs? Bool "quiescent").toOption == some true) 30000
-  client.symbolSource "rust" "compress" (container? := some "EdwardsPoint")
+  snapshotSymbol client "rust" "compress" (container? := some "EdwardsPoint")
 ```
 
 `Client.latestNotification method : BaseIO (Option Json)` returns the latest
@@ -250,35 +259,6 @@ describe the observed status at the time of the wait.
 with an eviction count. Diagnostics remain in `Document.diagnostics`, outside
 both general-notification stores. The generic API accepts server-reported symbol
 names and containers without parsing language-specific syntax.
-
-## Workspace source snapshots
-
-Use `snapshotRange doc range options evidence?` for a slice of a live document,
-or `snapshotDocument doc options evidence?` for its full admitted text.
-A range must be in bounds on UTF-16 boundaries. The resulting `SourceSnapshot`
-stores the workspace URI, selected range, text and language ID. It clips tokens
-and intersecting diagnostics to the slice and records their ranges relative to
-the captured text. The stored workspace range must span exactly the text's
-line breaks and UTF-16 columns. Query ranges are also slice-relative. Definition locations
-retain their server coordinates. Standalone snapshots have no request keys or
-`localTargets`.
-
-Snapshots use the same `AnalysisOptions` as composed analysis, including
-`queryTokenTypes`, `maxQueriesPerCodeBlock`, `requestTimeoutMs?` and `cancel?`.
-By default they request semantic tokens for the selected range when the server
-supports range tokens, fall back to full-document tokens when available, and
-use the latest diagnostics admitted for the document version. Supply `DiagnosticEvidence` from a readiness collector
-for that version to control diagnostics and optionally supply tokens.
-
-Use `snapshotSymbol client languageId name container? options collectDiagnostics?`
-to resolve a unique workspace symbol and capture its indexed range. It returns
-the indexed `Lsp.Location` and the snapshot. An oversized column on
-an existing line is clamped for the snapshot range. The location retains the
-original indexed range. Like `sourceExcerpt`, it enters `client.withSourceDocument`:
-an already-open live overlay is borrowed (requiring the same `languageId`), and
-an unopened file is read from disk and opened for the duration of the capture.
-The optional diagnostics collector receives the admitted document and cancellation
-token. The caller waits for workspace indexing as needed.
 
 `SourceSnapshot.validate`, `SourceSnapshot.parseJson` and
 `SourceSnapshot.toJsonString` check the stored range and slice-relative evidence.
@@ -338,11 +318,10 @@ The analysis and lookup operations have distinct roles:
   profile's language-specific wrapper. It does not search a workspace index.
 - `lookupSymbols` finds all distinct indexed locations for an exact symbol name
   and optional container. `lookupSymbol` requires one location.
-- `sourceExcerpt` presents an existing source range, using an open overlay when
-  available. `symbolSource` combines lookup and excerpt in one call.
 - `snapshotRange` captures reusable evidence for a live workspace slice.
-  `snapshotDocument` captures the full document. `snapshotSymbol` combines
-  indexed lookup and slice capture.
+  `snapshotDocument` captures the full document. `snapshotLocation` captures an
+  `Lsp.Location` (borrowing an open overlay or opening a local file), and
+  `snapshotSymbol` combines indexed lookup and location capture.
 
 `analyze` degrades explicit optional-feature server errors into `Outcome.failed`
 and unavailable capabilities into `Outcome.unsupported`. Transport, protocol,
@@ -362,8 +341,11 @@ definition selection that extends past the end of a line is clamped to that
 line. Diagnostics on generated text retain normalized coordinates in the
 composed document.
 
-Bundle revision 2 stores each request's diagnostics in request coordinates.
-Use `Request.authoredLocations` to recover their locations in the authored file.
+Bundle revision 3 stores portable `RequestSnapshot` records (`key`, `context`,
+`kind`, `text`, `languageId`, `tokens`, `diagnostics`, `queries`) with no
+authored file `origins` and diagnostics in request coordinates.
+Use `request.authoredLocations diagnostic.range` with the live `Request` to
+recover locations in the authored file.
 `Bundle.parseJson` and `Bundle.toJsonString` validate bundles when decoding and
 encoding JSON strings. Callers handle reading and writing those strings.
 Live semantic tokens and replay share `validateSemanticSpans`: ranges must be
@@ -396,13 +378,17 @@ version of the file gets its own index, even if the URI is the same.
 `ContextProfile.provenance : Json` is caller-owned evidence copied into the
 context observation. It can record project revision, server version and profile
 identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches the request key, context, kind and exact text. `Bundle.find`
-validates the live line map and returns evidence bound to that live request.
+Replay matches the request key, context, kind and exact text via
+`RequestSnapshot.matchesRequest`. `Bundle.find` validates the live line map and
+returns the matching portable snapshot.
 Both pending and already-enriched Manual parts resolve their compiled intent
 using the current resolver. A checkout move or a prose edit that shifts authored
-line starts can reuse the same bundle. `Request.authoredLocations` then reports
-the current URI and lines. Workspace definition targets and provenance retain
-their captured values. Callers remain responsible for dependency freshness.
+line starts does not alter `RequestSnapshot` request fields, so an existing
+bundle can be replayed directly without re-running analysis.
+`request.authoredLocations` then reports the current URI and lines. Workspace
+definition targets and provenance retain their captured values (and fresh
+analysis from a moved checkout can still record new workspace target URIs).
+Callers remain responsible for dependency freshness.
 Live analysis and Manual enrichment both reject distinct authored requests
 with a shared key. Repeated inclusions of the same request are allowed.
 
