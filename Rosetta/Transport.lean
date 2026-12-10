@@ -8,6 +8,7 @@ module
 public import Rosetta.Framing
 public import Rosetta.Protocol
 public import Std.Sync.Mutex
+public import Std.Sync.CancellationToken
 import Rosetta.FileUri
 import all Rosetta.Process
 
@@ -53,15 +54,22 @@ private def Overlay.requireCallerOwner (overlay : Overlay) : EIO ClientError Uni
   unless overlay.owner == .caller do
     throw <| ClientError.invalidInput "document belongs to a temporary scope"
 
+private structure PendingEntry where
+  ready : Std.CancellationToken
+  documentUri? : Option String := none
+  response? : Option (Except ClientError Json) := none
+
 private structure State where
   nextId : Nat := 0
   nextVersion : Int := 1
-  pending : Std.HashMap Nat (Option (Except ClientError Json)) := {}
+  pending : Std.HashMap Nat PendingEntry := {}
   documents : Std.HashMap String Overlay := {}
   queue : Array Outbound := #[]
+  cancelQueue : Array Outbound := #[]
   queuedBytes : Nat := 0
   active? : Option Outbound := none
   stopWriter : Bool := false
+  writeWakeup : Std.Condvar
   latestNotifications : Std.HashMap String Json := {}
   notifications : Array Json := #[]
   droppedNotifications : Nat := 0
@@ -70,8 +78,23 @@ private structure State where
   terminationClaimed : Bool := false
   terminationSignaled : Bool := false
 
+private def wakePending (s : State) : BaseIO Unit := do
+  for (_, entry) in s.pending do
+    entry.ready.cancel
+
+private def wakePendingForUri (s : State) (uri : String) : BaseIO Unit := do
+  for (_, entry) in s.pending do
+    if entry.documentUri? == some uri then
+      entry.ready.cancel
+
 private def fail (s : State) (error : ClientError) : State :=
-  { s with failure? := s.failure? <|> some error, queue := #[], queuedBytes := 0, stopWriter := true }
+  { s with failure? := s.failure? <|> some error, queue := #[], cancelQueue := #[], queuedBytes := 0, stopWriter := true }
+
+private def failState (s : State) (error : ClientError) : BaseIO State := do
+  let s := fail s error
+  wakePending s
+  s.writeWakeup.notifyOne
+  return s
 
 private def admit (s : State) (internal : Bool := false) : EIO ClientError Unit := do
   if s.closing && !internal then throw ClientError.closed
@@ -82,7 +105,9 @@ private def enqueue (config : ClientConfig) (s : State) (frame : Outbound) : EIO
   if s.queue.size ≥ config.maxQueuedMessages ||
       s.queuedBytes + frame.payload.utf8ByteSize > config.maxQueuedBytes then
     throw ClientError.queueFull
-  return { s with queue := s.queue.push frame, queuedBytes := s.queuedBytes + frame.payload.utf8ByteSize }
+  let s := { s with queue := s.queue.push frame, queuedBytes := s.queuedBytes + frame.payload.utf8ByteSize }
+  s.writeWakeup.notifyOne
+  return s
 
 private def checkedDocument (s : State) (uri : String) (version : Int) : EIO ClientError Overlay := do
   let some doc := s.documents[uri]? | throw <| ClientError.staleDocument uri version none
@@ -143,12 +168,19 @@ private def checkLifecycleMethod (method : String) : EIO ClientError Unit := do
   if #["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"].contains method then
     throw <| ClientError.invalidInput "use document lifecycle operations"
 
-private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State) : EIO ClientError Unit := do
+private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State)
+    (writeWakeup : Std.Condvar) : EIO ClientError Unit := do
   try
     repeat
-      let (frame?, stopped) ← state.atomically do
+      let (frame?, stopped) ← state.atomicallyOnce writeWakeup
+        (do let s ← get; return s.stopWriter || !s.cancelQueue.isEmpty || !s.queue.isEmpty) do
         let s ← get
-        if s.stopWriter && s.queue.isEmpty then return (none, true)
+        if s.stopWriter && s.cancelQueue.isEmpty && s.queue.isEmpty then return (none, true)
+        if let some frame := s.cancelQueue[0]? then
+          set { s with
+            cancelQueue := s.cancelQueue.extract 1 s.cancelQueue.size
+            active? := some frame }
+          return (some frame, false)
         let some frame := s.queue[0]? | return (none, false)
         set { s with
           queue := s.queue.extract 1 s.queue.size
@@ -161,9 +193,9 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State) :
       if let some frame := frame? then
         input.writeSerializedLspMessage frame.payload
         state.atomically do modify fun s => { s with active? := none }
-      else IO.sleep 2
   catch error => state.atomically do
-    modify fun s => { (fail s error) with active? := none }
+    let s ← failState (← get) error
+    set { s with active? := none }
 
 /-- A partially written frame cannot be cancelled and followed by another frame.
 The watchdog retires the transport and may claim forced termination under the
@@ -176,7 +208,8 @@ private def watchWrites {cfg : IO.Process.StdioConfig} (child : IO.Process.Child
       let s ← get
       if s.closing || s.terminationClaimed then return (false, true)
       if s.active?.any (fun frame => s.failure?.isSome || now ≥ frame.deadline) then
-        set { (fail s (.deadline "write")) with terminationClaimed := true }
+        let s ← failState s (.deadline "write")
+        set { s with terminationClaimed := true }
         return (true, false)
       return (false, s.stopWriter && s.active?.isNone)
     if claimKill then
@@ -244,9 +277,10 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
         pure <| Except.error <| ClientError.server code message (error.getObjVal? "data").toOption
       else pure <| Except.ok (← protocol result)
     state.atomically do
-      modify fun s =>
-        if s.pending.contains id then { s with pending := s.pending.insert id (some response) }
-        else s -- Late responses never answer another operation.
+      let s ← get
+      if let some entry := s.pending[id]? then
+        set { s with pending := s.pending.insert id { entry with response? := some response } }
+        entry.ready.cancel
 
 private partial def receiveLoop (config : ClientConfig) (output : IO.FS.Stream)
     (state : Std.Mutex State) : EIO ClientError Unit := do
@@ -255,7 +289,7 @@ private partial def receiveLoop (config : ClientConfig) (output : IO.FS.Stream)
       let raw ← readFrame output config.maxInboundBytes
       let message ← protocol (Json.parse raw)
       dispatch config state message
-  catch error => state.atomically do modify (fail · error)
+  catch error => state.atomically do set (← failState (← get) error)
 
 end Internal
 end Rosetta

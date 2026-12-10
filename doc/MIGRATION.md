@@ -514,3 +514,17 @@ spans for live editor integrations and custom Verso extensions.
   elaboration pass (warning once with the failing executable while still
   recording later blocks; re-registering, editing the registration/first block,
   or restarting the file retries launch).
+
+## Event-driven transport and prover profile submodules
+
+- `Rosetta.Transport` and `Rosetta.Client` replace the 2 ms polling loops in the
+  outbound writer and per-request response wait with a `Std.Condvar` writer
+  wakeup and per-request `Std.Async.Selectable.one` (`ready` + `Sleep` +
+  `cancel?`), eliminating the 2–4 ms polling floor on every LSP round trip.
+- Cancelling a request while its frame is mid-write on a healthy pipe now
+  enqueues `$/cancelRequest` behind the in-flight frame instead of retiring the
+  transport (while deadline expiry on a blocked pipe still retires the session
+  immediately).
+- `RosettaProverProfiles.lean` is split into focused per-prover submodules under
+  `RosettaProverProfiles/` (`Common`, `Rust`, `Coq`, `Clangd`, `Lean`,
+  `Isabelle`) and re-exported unchanged from `RosettaProverProfiles`.
