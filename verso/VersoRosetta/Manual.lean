@@ -184,6 +184,47 @@ def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceR
     key := pending.key, context := pending.context, kind := pending.kind
     text := pending.text, origins }
 
+private def quotePosition (pos : Lsp.Position) : TSyntax `term :=
+  ⟨Syntax.mkCApp ``Lsp.Position.mk #[quote pos.line, quote pos.character]⟩
+
+private def quoteRange (range : Lsp.Range) : TSyntax `term :=
+  ⟨Syntax.mkCApp ``Lsp.Range.mk #[quotePosition range.start, quotePosition range.end]⟩
+
+private def quoteOptionRange : Option Lsp.Range → TSyntax `term
+  | none => mkCIdent ``Option.none
+  | some range => Syntax.mkCApp ``Option.some #[quoteRange range]
+
+instance : Quote SourceTarget where
+  quote
+    | .symbol name container? =>
+      ⟨Syntax.mkCApp ``SourceTarget.symbol #[quote name, quoteOptionString container?]⟩
+    | .file path range? =>
+      ⟨Syntax.mkCApp ``SourceTarget.file #[quote path, quoteOptionRange range?]⟩
+    | .definition reference extraLines =>
+      ⟨Syntax.mkCApp ``SourceTarget.definition #[quote reference, quote extraLines]⟩
+
+instance : Quote SourceExcerptRequest where
+  quote req :=
+    ⟨Syntax.mkCApp ``SourceExcerptRequest.mk #[quote req.key, quote req.context, quote req.target]⟩
+
+/-- Compiled intent for a standalone external/workspace source excerpt. -/
+inductive SourceExcerptPayload where
+  | pending (request : SourceExcerptRequest)
+  | analyzed (request : SourceExcerptRequest) (snapshot : SourceSnapshot)
+      (externalLinks : Array (DefinitionTarget × String) := #[])
+deriving ToJson, FromJson
+
+private def SourceExcerptPayload.intent : SourceExcerptPayload → SourceExcerptRequest
+  | .pending request | .analyzed request _ _ => request
+
+def SourceExcerptPayload.snapshot? : SourceExcerptPayload → Option SourceSnapshot
+  | .pending _ => none
+  | .analyzed _ snapshot _ => some snapshot
+
+private def SourceExcerptPayload.externalLink : SourceExcerptPayload → DefinitionTarget → Option String
+  | .pending _ => fun _ => none
+  | .analyzed _ _ links => fun target => (links.find? (·.1 == target)).map (·.2)
+
 /-- Keep compiled intent available to validate source resolution on replay. -/
 inductive Payload where
   | pending (request : PendingRequest)
@@ -299,6 +340,38 @@ inline_extension Inline.lspReference (request : PendingRequest) via withHighligh
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload => go (.code payload.intent.text)
+
+-- Standalone source excerpt captured from an existing workspace or library file
+-- for offline replay via `Bundle.excerpts`.
+block_extension Block.lspSource (request : SourceExcerptRequest) via withHighlighting where
+  data := toJson (SourceExcerptPayload.pending request)
+  traverse _ _ _ := pure none
+  extraCss := [CSS.mk css]
+  extraJs := [JS.mk hoverJs]
+  toHtml := some <| fun _ _ _ data _ => do
+    match fromJson? (α := SourceExcerptPayload) data with
+    | .error message => Verso.reportError message *> pure .empty
+    | .ok payload =>
+      let req := payload.intent
+      match payload with
+      | .pending _ =>
+        liftM <| codeHtml (g := Manual) "" none #[("data-rosetta-excerpt", req.key)]
+      | .analyzed _ snapshot _ =>
+        let mut attrs := #[("data-rosetta-excerpt", req.key)]
+        if let some loc := formatUriLocation? snapshot.uri snapshot.range.start.line then
+          attrs := attrs.push ("data-rosetta-location", loc)
+        liftM <| snapshotHtml (g := Manual) snapshot attrs payload.externalLink
+  toTeX := some <| fun _ go _ data _ => do
+    match fromJson? (α := SourceExcerptPayload) data with
+    | .error message => Verso.reportError message *> pure .empty
+    | .ok (.pending _) => pure Verso.Output.TeX.empty
+    | .ok (.analyzed _ snapshot _) =>
+      let code ← go (.code snapshot.text)
+      let diagnostics ← if snapshot.diagnostics.isEmpty then pure Verso.Output.TeX.empty
+        else go (.para #[.text <| String.intercalate "\n" <|
+          snapshot.diagnostics.toList.map fun diagnostic =>
+            s!"{sanitizeDiagnosticText diagnostic.message} (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"])
+      return code ++ diagnostics
 
 structure CodeConfig where
   key? : Option String
@@ -424,6 +497,36 @@ def pendingCodeRequest (config : CodeConfig) (contents : Lean.Doc.VersoCodeBlock
   let (text, lineStarts) ← codeSource contents
   pendingRequest config .code text lineStarts
 
+/-- Build a compiled `PendingRequest` for a single-line inline reference from raw text
+and its authored syntax node without starting a prover. When `stx` is a quoted string
+literal directly wrapping `text` (`"<text>"`), the recorded authored origin points at the
+first character inside the quotes. -/
+def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax) :
+    DocElabM PendingRequest := do
+  if text.trimAscii.isEmpty || text.any (fun c => c == '\n' || c == '\r') then
+    throwErrorAt stx "reference request requires a nonempty single-line body"
+  let some range := stx.getRange? | throwErrorAt stx "reference request requires source positions"
+  let fileMap ← getFileMap
+  let raw := range.start.extract fileMap.source range.stop
+  let startByte := if raw == "\"" ++ text ++ "\"" then range.start.byteIdx + 1 else range.start.byteIdx
+  let (editorIndex, _) ← getAuthoredSourceCache fileMap.source
+  let some position := editorIndex.index.position? startByte
+    | throwErrorAt stx "invalid authored reference offset"
+  pendingRequest config .reference text (encodeLineStart position)
+
+/-- Build a relocatable `SourceExcerptRequest` targeting an existing workspace or
+external library symbol, file slice, or definition without starting a prover. -/
+def pendingSourceExcerpt (context : String) (target : SourceTarget)
+    (key? : Option String := none) : DocElabM SourceExcerptRequest := do
+  if let .error msg := target.validate then
+    throwError msg
+  let key := match key? with
+    | some explicit => requestKey context explicit
+    | none =>
+      let identity := (Json.arr #[toJson context, toJson "excerpt", toJson target]).compress
+      (Json.arr #[toJson context, toJson "excerpt", toJson (hashHex (hash identity))]).compress
+  return { key, context, target }
+
 /-- Project live Rosetta diagnostics and hovers for `pending` when `rosetta.live`
 and `Elab.inServer` are enabled and a live provider is registered for
 `pending.context`. Custom Verso extensions built on `pendingCodeRequest` can
@@ -448,7 +551,7 @@ def lspCode : CodeBlockExpanderOf CodeConfig
     projectLivePendingRequest request (← getRef)
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
-private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (String × String) := do
+private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (String × Syntax) := do
   let fileMap ← getFileMap
   let multiline (text : String) := text.any (fun c => c == '\n' || c == '\r')
   -- The parser can treat whitespace at the brackets as trivia.
@@ -468,24 +571,22 @@ private def referenceSource (contents : Array Lean.Doc.VersoInline) : DocElabM (
   let some range := sourceSyntax.getRange? | throwErrorAt inline "lspRef requires source positions"
   unless range.start.extract fileMap.source range.stop == text do
     throwErrorAt inline "lspRef text must match its authored source exactly"
-  let (editorIndex, _) ← getAuthoredSourceCache fileMap.source
-  let some position := editorIndex.index.position? range.start.byteIdx
-    | throwErrorAt inline "invalid authored reference offset"
-  return (text, encodeLineStart position)
+  return (text, sourceSyntax)
 
 /-- References record one authored inline in an explicitly named analysis context. -/
 @[role]
 def lspRef : RoleExpanderOf CodeConfig
   | config, contents => do
-    let (text, lineStarts) ← referenceSource contents
-    let request ← pendingRequest config .reference text lineStarts
+    let (text, sourceSyntax) ← referenceSource contents
+    let request ← pendingReferenceRequest config text sourceSyntax
     projectLivePendingRequest request (← getRef)
     ``(Inline.other (Inline.lspReference $(quote request)) #[])
 
 /-- Transform extension children as well as ordinary blocks. Other extensions'
 opaque JSON is left alone; nested document data requires its own explicit hook. -/
 private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload → m Payload)
-    (part : Part Manual) : m (Part Manual) := do
+    (part : Part Manual) (onExcerpt : SourceExcerptPayload → m SourceExcerptPayload := pure) :
+    m (Part Manual) := do
   let onInline := fun (recurse : Verso.Doc.Inline Manual → m (Verso.Doc.Inline Manual))
       (container : Verso.Genre.Manual.Inline) (children : Array (Verso.Doc.Inline Manual)) => do
     let container ← if container.name == ``Inline.lspReference then
@@ -505,12 +606,18 @@ private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload →
           | .error message => throw message
         let payload ← f payload
         pure { container with data := toJson payload }
+      else if container.name == ``Block.lspSource then
+        let payload ← match fromJson? (α := SourceExcerptPayload) container.data with
+          | .ok payload => pure payload
+          | .error message => throw message
+        let payload ← onExcerpt payload
+        pure { container with data := toJson payload }
       else pure container
     return Verso.Doc.Block.other container (← children.mapM recurse)
   return { part with
     title := ← part.title.mapM (·.rewriteOtherM onInline)
     content := ← part.content.mapM (·.rewriteOtherM onInline onBlock)
-    subParts := ← part.subParts.mapM (mapPartM f) }
+    subParts := ← part.subParts.mapM (mapPartM f · onExcerpt) }
 
 private def canonicalSourcePath (path : System.FilePath) : ExceptT String IO System.FilePath := do
   match ← (IO.FS.realPath path).toBaseIO with
@@ -623,51 +730,86 @@ def collect (resolveSource : SourceResolver) (part : Part Manual) : Except Strin
     return payload) part
   return (← action.run #[]).2
 
-private def resolveExternalLinks (snapshot : RequestSnapshot)
+/-- Collect all compiled `Block.lspSource` excerpt requests from a Manual part in document order. -/
+def collectExcerpts (part : Part Manual) : Except String (Array SourceExcerptRequest) := do
+  let action := mapPartM (m := StateT (Array SourceExcerptRequest) (Except String)) pure part
+    (onExcerpt := fun payload => do
+      let req := payload.intent
+      req.target.validate
+      modify (·.push req)
+      return payload)
+  return (← action.run #[]).2
+
+private def resolveQueryExternalLinks (queries : Array QuerySnapshot)
     (externalLink : DefinitionTarget → Option String) : Array (DefinitionTarget × String) := Id.run do
   let mut links := #[]
-  for query in snapshot.queries do
+  for query in queries do
     if let .ok #[target] := query.definitions then
       if !links.any (·.1 == target) then
         if let some href := externalLink target then
           links := links.push (target, href)
   return links
 
-/-- Resolve compiled authored modules and attach matching snapshots for offline replay.
-Also validates per-context request order and membership (preserving first-occurrence
-order across repeated placements) so sequential provers cannot silently replay a
-reordered or truncated bundle. -/
+private structure EnrichState where
+  seenRequests : Std.HashMap String Request := {}
+  docKeysByCtx : Std.HashMap String (List String) := {}
+  seenExcerpts : Std.HashMap String SourceExcerptRequest := {}
+
+/-- Resolve compiled authored modules and attach matching request and source-excerpt
+snapshots for offline replay. Also validates per-context request order and membership
+(preserving first-occurrence order across repeated placements) so sequential provers
+cannot silently replay a reordered or truncated bundle. -/
 def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manual)
     (externalLink : DefinitionTarget → Option String := fun _ => none) :
     Except String (Part Manual) := do
   bundle.validate
   let byKey := bundle.requests.foldl (init := ({} : Std.HashMap String RequestSnapshot))
     fun map snapshot => map.insert snapshot.key snapshot
-  let action := mapPartM (m := StateT (Std.HashMap String Request × Std.HashMap String (List String)) (Except String))
+  let byExcerptKey := bundle.excerpts.foldl (init := ({} : Std.HashMap String SourceExcerptSnapshot))
+    fun map excerpt => map.insert excerpt.key excerpt
+  let action := mapPartM (m := StateT EnrichState (Except String))
     (fun payload => do
       let request ← payload.toRequest resolveSource
-      let (seen, docKeysByCtx) ← get
-      if let some previous := seen[request.key]? then
+      let st ← get
+      if let some previous := st.seenRequests[request.key]? then
         unless previous == request do throw s!"conflicting request identity: {request.key}"
       else
-        let ctxKeys := request.key :: docKeysByCtx[request.context]?.getD []
-        set (seen.insert request.key request, docKeysByCtx.insert request.context ctxKeys)
+        let ctxKeys := request.key :: st.docKeysByCtx[request.context]?.getD []
+        set { st with
+          seenRequests := st.seenRequests.insert request.key request
+          docKeysByCtx := st.docKeysByCtx.insert request.context ctxKeys }
       let some snapshot := byKey[request.key]?
         | throw s!"missing analysis for {request.key}"
       unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
-      let links := resolveExternalLinks snapshot externalLink
-      return Payload.analyzed payload.intent snapshot links) part
-  let (part, (seen, docKeysByCtx)) ← action.run ({}, {})
+      let links := resolveQueryExternalLinks snapshot.queries externalLink
+      return Payload.analyzed payload.intent snapshot links)
+    part
+    (onExcerpt := fun payload => do
+      let req := payload.intent
+      req.target.validate
+      let st ← get
+      if let some previous := st.seenExcerpts[req.key]? then
+        unless previous == req do throw s!"conflicting source excerpt identity: {req.key}"
+      else
+        set { st with seenExcerpts := st.seenExcerpts.insert req.key req }
+      let some excerpt := byExcerptKey[req.key]?
+        | throw s!"missing source excerpt for {req.key}"
+      unless excerpt.matchesRequest req do throw s!"source excerpt changed: {req.key}"
+      let links := resolveQueryExternalLinks excerpt.snapshot.queries externalLink
+      return SourceExcerptPayload.analyzed req excerpt.snapshot links)
+  let (part, st) ← action.run {}
   let mut bundleKeysByCtx : Std.HashMap String (List String) := {}
   for snapshot in bundle.requests do
     let existing := bundleKeysByCtx[snapshot.context]?.getD []
     bundleKeysByCtx := bundleKeysByCtx.insert snapshot.context (snapshot.key :: existing)
-  for (ctx, docKeysRev) in docKeysByCtx.toArray do
+  for (ctx, docKeysRev) in st.docKeysByCtx.toArray do
     let bundleKeysRev := bundleKeysByCtx[ctx]?.getD []
     unless docKeysRev == bundleKeysRev do
       throw s!"analysis request order or membership changed for context '{ctx}'"
-  let usedContexts := seen.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
+  let usedContexts := st.seenRequests.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
     contexts.insert request.context
+  let usedContexts := st.seenExcerpts.fold (init := usedContexts) fun contexts _ excerpt =>
+    contexts.insert excerpt.context
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun
     | .other container _ => container.name != ``Block.lspContexts

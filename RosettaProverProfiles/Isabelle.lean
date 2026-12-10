@@ -322,21 +322,24 @@ and reference query offsets before starting any server via `Rosetta.analyzeShare
 def analyzeIsabelleRequests (requests : Array Request)
     (cfg : IsabelleSessionConfig := {})
     (options : AnalysisOptions := {})
-    (workspaceRoot? : Option System.FilePath := none) :
+    (workspaceRoot? : Option System.FilePath := none)
+    (excerpts : Array SourceExcerptRequest := #[]) :
     EIO ClientError Bundle := do
   if let some token := options.cancel? then
     if ← token.isCancelled then
       throw (.cancelled "analysis")
   let (factCtx, termCtx?) ← EIO.ofExcept <| cfg.validateContexts.mapError ClientError.invalidInput
-  for req in requests do
-    unless req.context == factCtx || termCtx? == some req.context do
+  let checkCtx (ctx : String) : EIO ClientError Unit := do
+    unless ctx == factCtx || termCtx? == some ctx do
       let expectedDesc := match termCtx? with
         | some termCtx => s!"'{factCtx}' or '{termCtx}'"
         | none => s!"'{factCtx}'"
-      throw (.invalidInput s!"unexpected Rosetta context '{req.context}' (expected {expectedDesc})")
-  if requests.isEmpty then
-    return { requests := #[], contexts := #[] }
+      throw (.invalidInput s!"unexpected Rosetta context '{ctx}' (expected {expectedDesc})")
+  for req in requests do checkCtx req.context
+  for ex in excerpts do checkCtx ex.context
+  if requests.isEmpty && excerpts.isEmpty then
+    return { requests := #[], contexts := #[], excerpts := #[] }
   let profiles ← cfg.toProfiles workspaceRoot?
-  Rosetta.analyzeSharedSession profiles requests options
+  Rosetta.analyzeSharedSession profiles requests options excerpts
 
 end Rosetta.ProverProfiles

@@ -288,6 +288,89 @@ private def applyTextEdits (text : String) (edits : Array TextEdit) : String := 
     copyStart := edit.stop
   return out ++ String.Pos.Raw.extract text ⟨copyStart⟩ text.rawEndPos
 
+private def hexNibble? (b : UInt8) : Option UInt8 :=
+  if 0x30 ≤ b && b ≤ 0x39 then some (b - 0x30)
+  else if 0x41 ≤ b && b ≤ 0x46 then some (b - 0x41 + 10)
+  else if 0x61 ≤ b && b ≤ 0x66 then some (b - 0x61 + 10)
+  else none
+
+private def percentDecodeUtf8? (text : String) : Option String := Id.run do
+  let bytes := text.toUTF8
+  let mut out := ByteArray.emptyWithCapacity bytes.size
+  let mut i := 0
+  while i < bytes.size do
+    let b := bytes[i]!
+    if b == 0x25 && i + 2 < bytes.size then
+      if let (some hi, some lo) := (hexNibble? bytes[i + 1]!, hexNibble? bytes[i + 2]!) then
+        out := out.push ((hi <<< 4) ||| lo)
+        i := i + 3
+        continue
+    out := out.push b
+    i := i + 1
+  return String.fromUTF8? out
+
+private def uriSchemeEnd? (raw : String) : Option String.Pos.Raw := Id.run do
+  let some (first, next) := peek? raw 0 | return none
+  if !first.isAlpha then return none
+  let mut j := next
+  let mut len := 1
+  while !j.atEnd raw do
+    let c := j.get raw
+    if c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-' then
+      j := j.next raw
+      len := len + 1
+    else break
+  if len < 2 then return none
+  match peek? raw j with
+  | some (':', afterColon) => return some afterColon
+  | _ => return none
+
+private def stripUriQueryFragment (text : String) : String := Id.run do
+  let mut p : String.Pos.Raw := 0
+  while !p.atEnd text do
+    let c := p.get text
+    if c == '?' || c == '#' then
+      return String.Pos.Raw.extract text 0 p
+    p := p.next text
+  return text
+
+/-- Extract a safe, path-sanitized filename from a URI or filesystem path.
+For URIs (RFC 3986 schemes of length ≥ 2), strips query/fragment and scheme/authority,
+and UTF-8 percent-decodes `%XX` sequences *before* splitting on `/` and `\` so encoded
+path separators cannot smuggle host directory segments. Rejects empty segments, `.`, `..`,
+bare Windows drive letters, and control characters. -/
+public def sanitizedUriBasename? (raw : String) : Option String := do
+  let decoded ← match uriSchemeEnd? raw with
+    | some afterScheme =>
+      let rest := stripUriQueryFragment (String.Pos.Raw.extract raw afterScheme raw.rawEndPos)
+      let uriPath ← if let some afterSlashes := rest.dropPrefix? "//" then
+          -- Skip authority (`//host/path` or `///path`); an authority with no path yields none.
+          let authority := afterSlashes.takeWhile (fun c => c != '/' && c != '\\')
+          let tail := afterSlashes.drop authority.utf8ByteSize
+          guard (!tail.isEmpty)
+          pure tail.copy
+        else pure rest
+      percentDecodeUtf8? uriPath
+    | none => pure raw
+  if decoded.isEmpty then failure
+  let lastChar := (decoded.rawEndPos.prev decoded).get decoded
+  if lastChar == '/' || lastChar == '\\' then failure
+  let mut basePos := decoded.rawEndPos
+  while basePos.byteIdx > 0 do
+    let prev := basePos.prev decoded
+    let c := prev.get decoded
+    if c == '/' || c == '\\' then break
+    basePos := prev
+  let mut base := String.Pos.Raw.extract decoded basePos decoded.rawEndPos
+  -- Strip any leading Windows drive prefix (`C:` or `C:foo.lean`).
+  if let some (c0, p1) := peek? base 0 then
+    if let some (c1, p2) := peek? base p1 then
+      if c0.isAlpha && c1 == ':' then
+        base := String.Pos.Raw.extract base p2 base.rawEndPos
+  guard (!base.isEmpty && base != "." && base != "..")
+  guard (!base.any fun c => c.toNat < 0x20 || c.toNat == 0x7f)
+  return base
+
 end Internal
 
 /-- Strip host filesystem paths (`file:` URIs, multi-segment Unix absolute paths,

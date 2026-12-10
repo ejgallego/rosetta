@@ -270,6 +270,40 @@ names and containers without parsing language-specific syntax.
 styles and hover table as Manual replay and displays diagnostics with
 one-based workspace line numbers.
 
+### Persisting workspace and library excerpts in bundles
+
+To capture and replay `SourceSnapshot` excerpts from existing workspace or
+external library files alongside authored snippets without embedding host
+filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
+
+- `SourceTarget.symbol name container?` resolves via `snapshotSymbol`.
+- `SourceTarget.file path range?` resolves a workspace-relative POSIX file path
+  (validating against absolute paths, backslashes, `.`/`..` segments, directory
+  targets, and symlink escapes outside `client.config.root`).
+- `SourceTarget.definition reference extraLines` probes a reference through the
+  profile's `referenceEnvelope` and `textDocument/definition`, rejects self-hits
+  on the temporary probe overlay, and opens the target file (including external
+  library/toolchain sources) covering full lines
+  `[target.range.start.line, target.range.end.line + extraLines]`.
+
+Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
+`analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
+Set `ContextProfile.collectSourceDiagnostics?` when the profile's diagnostic
+collector applies to existing workspace/library documents (enabled on the Rust,
+Rocq, clangd, and Lean profiles; `none` on Isabelle because Isabelle's
+scratch-theory trailer is absent from existing `.thy` files). Captured excerpts
+are validated by `Bundle.validate`, serialized in `Bundle.excerpts` (optional
+in rev-3 JSON for compatibility with bundles containing no excerpts), and
+looked up via `Bundle.findExcerpt`.
+
+In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
+`VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,
+collect them across a Manual with `VersoRosetta.collectExcerpts part`, and
+attach their saved snapshots offline via `VersoRosetta.enrich` (which validates
+excerpt identities, resolves `externalLink`s on excerpt queries, includes
+excerpt-only contexts in `Block.lspContexts`, and renders `data-rosetta-location`
+using `formatUriLocation?`).
+
 ## Error contract
 
 `ClientError` is the machine-facing failure interface:
@@ -440,10 +474,13 @@ local path. Encode whitespace and control characters with percent escapes. Lake'
 artifact cache can reuse the compiled Manual across checkouts and
 source-directory moves.
 
-Custom Verso code-block extensions can call `VersoRosetta.pendingCodeRequest`
-to build a `PendingRequest` using the same deindentation line map, authored
-source hash, and automatic key rules as `lspCode`, and convert it into a
-`Request` via `PendingRequest.toRequest`.
+Custom Verso code-block and reference extensions can call
+`VersoRosetta.pendingCodeRequest` (for code blocks) or
+`VersoRosetta.pendingReferenceRequest config text stx` (for single-line inline
+references, adjusting the authored origin inside quoted string literals when
+`stx` wraps `text`) to build a `PendingRequest` using the same authored source
+hash, line-start encoding, and automatic key rules as `lspCode` / `lspRef`, and
+convert it into a `Request` via `PendingRequest.toRequest`.
 
 ### Editor projection primitive
 
@@ -549,9 +586,15 @@ link/image destinations) and sanitized across inline formatting, entity, and
 code boundaries via `parseSanitizedMarkdown?`. `VersoRosetta.enrich` leaves
 stored snapshots unchanged; callers that want sanitized data before writing or
 inspecting bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
-`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`,
+`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`
+(which also sanitizes `bundle.excerpts`),
 which also sanitize `diagnostic.relatedInformation` messages (preserving their
 structured locations) and re-serialize Markdown hovers as sanitized CommonMark.
+For path-sanitized `<basename>:<1-based line>` display strings (handling Unix,
+`file://`, Windows drive, UNC, and percent-encoded URIs safely before splitting
+separators), use `formatUriLocation?`, `formatDefinitionTarget?`, and
+`formatSnapshotDefinitionLocation?` (which skips queries with non-empty
+`localTargets` so synthetic scratch overlay paths are never surfaced).
 
 For Manual syntax, write `lspCode (context := "rust")` on a code fence or
 `` {lspRef (context := "rust")}[`step`] `` in prose. Both accept an optional

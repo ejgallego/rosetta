@@ -7,6 +7,7 @@ module
 
 public import Rosetta.Workspace
 public import Rosetta.Document
+import Rosetta.FileUri
 
 public section
 
@@ -50,6 +51,9 @@ structure ContextProfile where
   validateSource : String → Except String Unit := fun _ => pure ()
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
+  /-- Optional diagnostic collector suitable for existing workspace/library documents
+  (without Rosetta's generated overlay trailer). Defaults to `none`. -/
+  collectSourceDiagnostics? : Option (Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence) := none
 
 /-- Semantic token types eligible for eager hover and definition queries. -/
 def defaultQueryTokenTypes : Array String := #[
@@ -385,22 +389,160 @@ private def uniqueRequests (requests : Array Request) (options : AnalysisOptions
       unique := unique.push request
   return unique
 
-private def preparePlan (profiles : Array ContextProfile) (requests : Array Request)
-    (options : AnalysisOptions) : EIO ClientError (Array PreparedContext) := do
+private def uniqueExcerpts (excerpts : Array SourceExcerptRequest) (options : AnalysisOptions) :
+    EIO ClientError (Array SourceExcerptRequest) := do
+  let mut unique := #[]
+  let mut seen : Std.HashMap String SourceExcerptRequest := {}
+  for excerpt in excerpts do
+    options.checkCancelled
+    EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
+    if let some previous := seen[excerpt.key]? then
+      unless previous == excerpt do
+        throw <| ClientError.invalidInput s!"conflicting source excerpt identity: {excerpt.key}"
+    else
+      seen := seen.insert excerpt.key excerpt
+      unique := unique.push excerpt
+  return unique
+
+private def validateExcerptForProfile (profile : ContextProfile) (excerpt : SourceExcerptRequest) :
+    EIO ClientError Unit := do
+  EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
+  match excerpt.target with
+  | .definition reference _ =>
+    EIO.ofExcept <| (profile.validateSource reference).mapError ClientError.invalidInput
+    let bodyOffset := profile.referenceQueryOffset reference
+    unless bodyOffset < reference.utf8ByteSize do
+      throw <| ClientError.invalidInput "reference query offset is outside its text"
+    unless (reference.pos? ⟨bodyOffset⟩).isSome do
+      throw <| ClientError.invalidInput "reference query offset is inside a UTF-8 character"
+  | _ => pure ()
+
+private def isWithinRoot (root file : System.FilePath) : Bool :=
+  let parts := root.components
+  let parts := if parts.getLast? == some "" then parts.dropLast else parts
+  parts.isPrefixOf file.components
+
+private def captureExcerpt (client : Client) (profile : ContextProfile)
+    (excerpt : SourceExcerptRequest) (options : AnalysisOptions) :
+    EIO ClientError SourceExcerptSnapshot := do
+  options.checkCancelled
+  validateExcerptForProfile profile excerpt
+  let collect? := profile.collectSourceDiagnostics?
+  let snapshot ← match excerpt.target with
+    | .symbol name container? =>
+      let (_, snap) ← snapshotSymbol client profile.languageId name container? options collect?
+      pure snap
+    | .file relPath range? =>
+      let candidate := client.config.root / relPath
+      let canonical ← match ← (IO.FS.realPath candidate).toBaseIO with
+        | .ok p => pure p
+        | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) =>
+          throw <| ClientError.invalidInput s!"source excerpt file not found: {relPath}"
+        | .error err => throw <| ClientError.io err
+      unless isWithinRoot client.config.root canonical do
+        throw <| ClientError.invalidInput s!"source excerpt path escapes workspace root: {relPath}"
+      match ← canonical.metadata.toBaseIO with
+      | .ok m =>
+        unless m.type == .file do
+          throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
+      | .error err => throw <| ClientError.io err
+      let uri := (System.Uri.pathToUri canonical : String)
+      client.withSourceDocument uri profile.languageId fun doc => do
+        options.checkCancelled
+        let evidence? ← collect?.mapM fun collect => collect doc options.cancel?
+        match range? with
+        | some r => snapshotRange doc r options evidence?
+        | none => snapshotDocument doc options evidence?
+    | .definition reference extraLines =>
+      let probeReq : Request := {
+        key := excerpt.key, context := profile.key, kind := .reference, text := reference
+        origins := #[⟨"excerpt:///probe", 0, 0⟩] }
+      let prepared ← prepareContext profile #[probeReq]
+      let some placement := prepared.placements[0]?
+        | throw <| ClientError.protocol "missing probe placement"
+      let some (position, _) := placement.reference?
+        | throw <| ClientError.protocol "missing probe reference position"
+      let path := if prepared.document.isAbsolute then prepared.document
+        else client.config.root / prepared.document
+      let probeUri := (System.Uri.pathToUri path : String)
+      let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
+      let target ← client.withDocument probeUri profile.languageId prepared.projection.text fun doc => do
+        options.checkCancelled
+        discard <| profile.collectDiagnostics doc options.cancel?
+        options.checkCancelled
+        let caps ← client.capabilities
+        unless supports caps "definitionProvider" do
+          throw <| ClientError.unsupported "textDocument/definition"
+        let targets ← doc.definitions position timeoutMs options.cancel?
+        let #[target] := targets
+          | throw <| ClientError.invalidInput
+              s!"expected unique definition for '{reference}', got {targets.size}"
+        if sameDocumentUri target.uri doc.uri then
+          throw <| ClientError.invalidInput
+            s!"definition for '{reference}' resolved to temporary probe overlay"
+        return target
+      options.checkCancelled
+      client.withSourceDocument target.uri profile.languageId fun doc => do
+        options.checkCancelled
+        let docIndex := SourceIndex.ofString (← doc.text)
+        let lastLine := if docIndex.lineCount == 0 then 0 else docIndex.lineCount - 1
+        let startLine := min target.range.start.line lastLine
+        let endLine := min (max startLine (target.range.end.line + extraLines)) lastLine
+        let endCol := (docIndex.lineLength? endLine).getD 0
+        let fullLineRange : Lsp.Range := ⟨⟨startLine, 0⟩, ⟨endLine, endCol⟩⟩
+        let some (clampedRange, _, _) := docIndex.clampedByteRange? fullLineRange
+          | throw (.protocol "invalid source range")
+        let evidence? ← collect?.mapM fun collect => collect doc options.cancel?
+        snapshotSource doc (some clampedRange) options evidence? (docIndex? := some docIndex)
+  return { key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
+
+private structure ContextPlan where
+  profile : ContextProfile
+  prepared? : Option PreparedContext
+  excerpts : Array SourceExcerptRequest
+
+private def prepareFullPlan (profiles : Array ContextProfile) (requests : Array Request)
+    (excerpts : Array SourceExcerptRequest) (options : AnalysisOptions) :
+    EIO ClientError (Array ContextPlan) := do
   let mut contexts := #[]
-  let mut groups : Std.HashMap String (List Request) := {}
+  let mut reqGroups : Std.HashMap String (List Request) := {}
+  let mut excerptGroups : Std.HashMap String (List SourceExcerptRequest) := {}
   for request in requests do
     options.checkCancelled
-    unless groups.contains request.context do contexts := contexts.push request.context
-    groups := prependFor groups request.context request
+    unless reqGroups.contains request.context || excerptGroups.contains request.context do
+      contexts := contexts.push request.context
+    reqGroups := prependFor reqGroups request.context request
+  for excerpt in excerpts do
+    options.checkCancelled
+    unless reqGroups.contains excerpt.context || excerptGroups.contains excerpt.context do
+      contexts := contexts.push excerpt.context
+    excerptGroups := prependFor excerptGroups excerpt.context excerpt
   let mut plan := #[]
   for context in contexts do
     options.checkCancelled
     let #[profile] := profiles.filter (·.key == context)
       | throw <| ClientError.invalidInput s!"expected one profile for context {context}"
-    let prepared ← prepareContext profile (groups[context]?.getD []).reverse.toArray
-    plan := plan.push prepared
+    let ctxReqs := (reqGroups[context]?.getD []).reverse.toArray
+    let ctxExcerpts := (excerptGroups[context]?.getD []).reverse.toArray
+    for excerpt in ctxExcerpts do
+      validateExcerptForProfile profile excerpt
+    let prepared? ← if ctxReqs.isEmpty then pure none else pure (some (← prepareContext profile ctxReqs))
+    plan := plan.push { profile, prepared?, excerpts := ctxExcerpts }
   return plan
+
+private def runContextPlan (client : Client) (plan : ContextPlan) (options : AnalysisOptions) :
+    EIO ClientError (Array RequestSnapshot × ContextObservation × Array SourceExcerptSnapshot) := do
+  let (snapshots, observation) ← match plan.prepared? with
+    | some prepared => analyzeContext client prepared options
+    | none =>
+      pure (#[], {
+        key := plan.profile.key, languageId := plan.profile.languageId
+        diagnosticCoverage := "workspace source excerpts", completion := .null
+        provenance := plan.profile.provenance, generatedDiagnostics := #[] })
+  let mut captured := #[]
+  for excerpt in plan.excerpts do
+    captured := captured.push (← captureExcerpt client plan.profile excerpt options)
+  return (snapshots, observation, captured)
 
 private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO ClientError Bundle := do
   options.checkCancelled
@@ -442,11 +584,18 @@ analysis. An identical open overlay for the same local file is borrowed with
 its original URI and admitted version.
 The diagnostic callback receives the analysis token and owns its waits. -/
 def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : Array Request)
-    (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
-  let some prepared ← prepareSessionContext client profile requests options
-    | return ← checkedBundle { requests := #[], contexts := #[] } options
-  let (snapshots, observation) ← analyzeContext client prepared options
-  checkedBundle { requests := snapshots, contexts := #[observation] } options
+    (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
+    EIO ClientError Bundle := do
+  let prepared? ← prepareSessionContext client profile requests options
+  let uniqueEx ← uniqueExcerpts excerpts options
+  unless uniqueEx.all (·.context == profile.key) do
+    throw <| ClientError.invalidInput "source excerpts must match the session profile context"
+  for excerpt in uniqueEx do
+    validateExcerptForProfile profile excerpt
+  if prepared?.isNone && uniqueEx.isEmpty then
+    return ← checkedBundle { requests := #[], contexts := #[] } options
+  let (snapshots, observation, captured) ← runContextPlan client { profile, prepared?, excerpts := uniqueEx } options
+  checkedBundle { requests := snapshots, contexts := #[observation], excerpts := captured } options
 
 /-- Analyze one context using a persistent caller-owned document slot inside an
 initialized session. Opens the overlay on first use and updates it in place via
@@ -502,41 +651,51 @@ client configuration and observes the analysis token. Diagnostic callbacks own t
 Use `analyzeWithClient` to reuse an initialized session or `analyzeSharedSession`
 to run multiple compatible contexts in one session. -/
 def analyze (profiles : Array ContextProfile) (requests : Array Request)
-    (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
+    (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
+    EIO ClientError Bundle := do
   options.checkCancelled
   let unique ← uniqueRequests requests options
-  let plan ← preparePlan profiles unique options
-  let mut bundle : Bundle := { requests := #[], contexts := #[] }
-  for prepared in plan do
+  let uniqueEx ← uniqueExcerpts excerpts options
+  let plan ← prepareFullPlan profiles unique uniqueEx options
+  let mut bundle : Bundle := { requests := #[], contexts := #[], excerpts := #[] }
+  for ctxPlan in plan do
     options.checkCancelled
-    let (snapshots, observation) ← Client.withSession prepared.profile.client (cancel? := options.cancel?) fun client =>
-      analyzeContext client prepared options
-    bundle := { requests := bundle.requests ++ snapshots, contexts := bundle.contexts.push observation }
+    let (snapshots, observation, captured) ← Client.withSession ctxPlan.profile.client (cancel? := options.cancel?) fun client =>
+      runContextPlan client ctxPlan options
+    bundle := {
+      requests := bundle.requests ++ snapshots
+      contexts := bundle.contexts.push observation
+      excerpts := bundle.excerpts ++ captured }
   checkedBundle bundle options
 
 /-- Analyze multiple contexts sharing a single LSP session. All used contexts
 are prepared and verified to share one client configuration (after canonicalizing
 roots) before starting the server. Preserves first-seen context order and
-deduplicates identical requests like `analyze`. -/
+deduplicates identical requests and source excerpts like `analyze`. -/
 def analyzeSharedSession (profiles : Array ContextProfile) (requests : Array Request)
-    (options : AnalysisOptions := {}) : EIO ClientError Bundle := do
+    (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
+    EIO ClientError Bundle := do
   options.checkCancelled
   let unique ← uniqueRequests requests options
-  let plan ← preparePlan profiles unique options
+  let uniqueEx ← uniqueExcerpts excerpts options
+  let plan ← prepareFullPlan profiles unique uniqueEx options
   let some first := plan[0]?
-    | return ← checkedBundle { requests := #[], contexts := #[] } options
-  for prepared in plan.extract 1 plan.size do
+    | return ← checkedBundle { requests := #[], contexts := #[], excerpts := #[] } options
+  for ctxPlan in plan.extract 1 plan.size do
     options.checkCancelled
-    unless ← sameClientConfig first.profile.client prepared.profile.client do
+    unless ← sameClientConfig first.profile.client ctxPlan.profile.client do
       throw <| ClientError.invalidInput
-        s!"shared-session profiles '{first.profile.key}' and '{prepared.profile.key}' have incompatible client configurations"
+        s!"shared-session profiles '{first.profile.key}' and '{ctxPlan.profile.key}' have incompatible client configurations"
   options.checkCancelled
   let bundle ← Client.withSession first.profile.client (cancel? := options.cancel?) fun client => do
-    let mut bundle : Bundle := { requests := #[], contexts := #[] }
-    for prepared in plan do
+    let mut bundle : Bundle := { requests := #[], contexts := #[], excerpts := #[] }
+    for ctxPlan in plan do
       options.checkCancelled
-      let (snapshots, observation) ← analyzeContext client prepared options
-      bundle := { requests := bundle.requests ++ snapshots, contexts := bundle.contexts.push observation }
+      let (snapshots, observation, captured) ← runContextPlan client ctxPlan options
+      bundle := {
+        requests := bundle.requests ++ snapshots
+        contexts := bundle.contexts.push observation
+        excerpts := bundle.excerpts ++ captured }
     return bundle
   checkedBundle bundle options
 

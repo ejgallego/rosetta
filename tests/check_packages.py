@@ -33,6 +33,11 @@ open VersoRosetta
 
 #check VersoRosetta.snapshotHtml
 #check VersoRosetta.pendingCodeRequest
+#check VersoRosetta.pendingReferenceRequest
+#check VersoRosetta.pendingSourceExcerpt
+#check VersoRosetta.SourceExcerptPayload
+#check VersoRosetta.Block.lspSource
+#check VersoRosetta.collectExcerpts
 #check VersoRosetta.AuthoredSource
 #check VersoRosetta.PendingRequest.toRequest
 #check VersoRosetta.resolveModuleSourcesWith
@@ -53,6 +58,9 @@ open VersoRosetta
 #check VersoRosetta.sanitizeSourceSnapshot
 #check VersoRosetta.sanitizeContextObservation
 #check VersoRosetta.sanitizeBundle
+#check VersoRosetta.formatUriLocation?
+#check VersoRosetta.formatDefinitionTarget?
+#check VersoRosetta.formatSnapshotDefinitionLocation?
 
 def main : IO Unit := do
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
@@ -130,6 +138,11 @@ def main():
              "#check Rosetta.AnalysisOptions.includeDefinitions\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
+             "#check Rosetta.Bundle.findExcerpt\n"
+             "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.validate\n"
+             "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
+             "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
+             "#check Rosetta.ContextProfile.collectSourceDiagnostics?\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
              "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n"
              "#check Rosetta.snapshotLocation\n#check Rosetta.snapshotSymbol\n"

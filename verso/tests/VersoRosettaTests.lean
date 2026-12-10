@@ -54,6 +54,86 @@ line one
   for message in messages.toList do
     if message.severity == .error then Lean.logError message.data
 
+-- Verify pendingReferenceRequest and pendingSourceExcerpt + Block.lspSource + collectExcerpts.
+run_cmd do
+  let source := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta
+
+@[role]
+def customStrRef : RoleExpanderOf CodeConfig
+  | config, contents => do
+    let #[inline] := contents | Lean.throwError "expected one inline"
+    let some code := Lean.Doc.CodeView.of inline | Lean.throwError "expected code"
+    let req ← pendingReferenceRequest config code.getVersoCode code.content.raw
+    ``(Inline.other (Inline.lspReference $(Lean.quote req)) #[])
+
+@[directive]
+def customSource : DirectiveExpanderOf CodeConfig
+  | config, _ => do
+    let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 2) config.key?
+    let fileEx ← pendingSourceExcerpt config.context (.file "src/Lib.lean" (some ⟨⟨0, 0⟩, ⟨0, 4⟩⟩))
+    ``(Block.concat #[
+      Block.other (Block.lspSource $(Lean.quote ex)) #[],
+      Block.blockquote #[Block.other (genre := Verso.Genre.Manual) (Block.lspSource $(Lean.quote fileEx)) #[]]])
+
+#docs (Genre.Manual) extDoc "Custom ref and source excerpt" :=
+:::::::
+See {customStrRef "r1" (context := "demo")}[`Nat.add`].
+
+:::customSource "ex-add" (context := "demo")
+:::
+:::::::
+
+#guard (collect (fun _ => .error "virtual") extDoc.toPart).toOption.any fun requests =>
+  requests.size == 1 && requests[0]!.context == "demo" && requests[0]!.kind == .reference &&
+    requests[0]!.text == "Nat.add" && requests[0]!.origins.size == 1
+
+#guard (collectExcerpts extDoc.toPart).toOption.any fun excerpts =>
+  excerpts.size == 2 &&
+    excerpts[0]!.key == requestKey "demo" "ex-add" &&
+    excerpts[0]!.target == .definition "Nat.add" 2 &&
+    excerpts[1]!.context == "demo" &&
+    excerpts[1]!.target == .file "src/Lib.lean" (some ⟨⟨0, 0⟩, ⟨0, 4⟩⟩)
+"#
+  let (_, messages) ← Lean.Elab.process source ((← Lean.getEnv).setMainModule `CustomRefExt) (← Lean.getOptions)
+  for message in messages.toList do
+    if message.severity == .error then Lean.logError message.data
+  -- Verify quoted string literal offset adjustment (+1 past opening quote) and bad input rejections.
+  let quoteSource := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta
+
+@[role_expander quotedRef]
+def quotedRef : RoleExpander
+  | args, _ => do
+    let #[.anon (.str s)] := args | Lean.throwError "expected one string argument"
+    let req ← pendingReferenceRequest { key? := some "q", context := "demo" } s.getString s.raw
+    return #[← ``(Inline.other (Inline.lspReference $(Lean.quote req)) #[])]
+
+#docs (Genre.Manual) qDoc "Quoted ref" :=
+:::::::
+{quotedRef "Nat.add"}[x]
+:::::::
+
+#guard (collect (fun _ => .error "virtual") qDoc.toPart).toOption.any fun requests =>
+  requests.size == 1 && requests[0]!.origins[0]?.any (·.character == 12)
+"#
+  let (_, qMsgs) ← Lean.Elab.process quoteSource ((← Lean.getEnv).setMainModule `QuotedRefExt) (← Lean.getOptions)
+  for message in qMsgs.toList do
+    if message.severity == .error then Lean.logError message.data
+  let badExcerptSource := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta
+@[directive]
+def badSource : DirectiveExpanderOf Unit
+  | (), _ => do
+    let ex ← pendingSourceExcerpt "demo" (.file "../secret.lean" none)
+    ``(Block.other (Block.lspSource $(Lean.quote ex)) #[])
+#docs (Genre.Manual) badDoc "Bad" :=
+:::::::
+:::badSource
+:::
+:::::::
+"#
+  let (_, badMsgs) ← Lean.Elab.process badExcerptSource ((← Lean.getEnv).setMainModule `BadExExt) (← Lean.getOptions)
+  unless ← badMsgs.toList.anyM (fun m => do return m.severity == .error && (← m.data.toString).contains "must not contain empty, '.', or '..'") do
+    Lean.logError "pendingSourceExcerpt did not reject escaping path at elaboration time"
+
 run_cmd do
   let source := r#"open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -1616,11 +1696,81 @@ private def sanitizationChecks : IO Unit := do
         range := extent
         hover := .ok (some ⟨"markdown",
           "Opened **/home/alice/Book.lean** and [See docs](/home/alice/Secret.lean) and /home[/alice](https://docs.example)/Split.lean:9"⟩)
-        definitions := .ok #[defTarget] }] }] }
+        definitions := .ok #[defTarget] }] }]
+    excerpts := #[{
+      key := "ex-sample", context := "demo", target := .file "sample.rs" (some extent)
+      snapshot := source }] }
   let cleanBundle := sanitizeBundle rawBundle
   let serialized ← IO.ofExcept cleanBundle.toJsonString
   check (!serialized.contains "origins" && !serialized.contains "file:///home/alice/proj/Book.lean")
     "saved bundle rev 3 should not embed authored origins"
+  check (cleanBundle.excerpts[0]?.any fun ex =>
+      ex.snapshot.uri == source.uri &&
+      (ex.snapshot.tokens matches .failed "failed at sample.rs:1") &&
+      ex.snapshot.diagnostics[0]?.any (·.message == "error in sample.rs:1:2") &&
+      ex.snapshot.queries[0]?.any fun q => match q.hover with
+        | .ok (some h) => h.text == "defined in `sample.rs:1`"
+        | _ => false)
+    "sanitizeBundle did not sanitize bundle.excerpts"
+  -- Path-sanitized URI/definition location formatters.
+  for (uri, line0, expected) in #[
+      ("file:///home/alice/work/Nat.thy", 0, some "Nat.thy:1"),
+      ("file://localhost/home/alice/Foo.lean", 41, some "Foo.lean:42"),
+      ("file:/a/b/Bar.lean", 9, some "Bar.lean:10"),
+      ("file:///home/alice/My%20File.lean?v=1#L12", 4, some "My File.lean:5"),
+      ("file:///home/alice/dir%2Fsub%5Cevil.lean", 0, some "evil.lean:1"),
+      ("file:///home/alice/%C3%A9.lean", 2, some "é.lean:3"),
+      ("file:///home/alice/100%25.lean", 0, some "100%.lean:1"),
+      ("file:///C:/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
+      ("file:///C%3A/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
+      ("C:\\Users\\alice\\Foo.lean", 3, some "Foo.lean:4"),
+      ("C:Foo.lean", 0, some "Foo.lean:1"),
+      ("\\\\server\\share\\dir\\Foo.thy", 11, some "Foo.thy:12"),
+      ("file://server/share/Foo.thy", 11, some "Foo.thy:12"),
+      ("/home/alice/Lib.lean", 5, some "Lib.lean:6"),
+      ("file:///home/alice/dir/", 0, none),
+      ("file:///home/alice/foo%2F", 0, none),
+      ("file:///home/alice/dir%2F..", 0, none),
+      ("file:///home/alice/.", 0, none),
+      ("file:///C%3A", 0, none),
+      ("C:", 0, none),
+      ("file://server", 0, none),
+      ("file:///home/alice/%FF.lean", 0, none),
+      ("file:///home/alice/bad%00.lean", 0, none),
+      ("file:///home/alice/bad%0A.lean", 0, none),
+      ("", 0, none)] do
+    let actual := formatUriLocation? uri line0
+    check (actual == expected)
+      s!"formatUriLocation? mismatch for {repr uri}: expected {repr expected}, got {repr actual}"
+  let docCommentTarget : DefinitionTarget := {
+    uri := "file:///home/alice/proj/Nat.lean"
+    range := ⟨⟨10, 0⟩, ⟨15, 5⟩⟩
+    selectionRange := ⟨⟨12, 4⟩, ⟨12, 7⟩⟩ }
+  check (formatDefinitionTarget? docCommentTarget == some "Nat.lean:13")
+    "formatDefinitionTarget? did not use selectionRange.start.line"
+  let localSnap : RequestSnapshot := {
+    key := "ref-local", context := "demo", kind := .reference, text := "x", languageId := "lean4"
+    tokens := .ok #[], diagnostics := #[]
+    queries := #[{
+      range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, hover := .ok none
+      definitions := .ok #[{
+        uri := "file:///tmp/scratch/_RosettaOverlay.lean"
+        range := ⟨⟨20, 0⟩, ⟨20, 5⟩⟩, selectionRange := ⟨⟨20, 0⟩, ⟨20, 5⟩⟩ }]
+      localTargets := #["defs"] }] }
+  check (formatSnapshotDefinitionLocation? localSnap == none)
+    "formatSnapshotDefinitionLocation? surfaced a synthetic scratch overlay path despite non-empty localTargets"
+  let multiExtSnap : RequestSnapshot := {
+    localSnap with
+    queries := #[
+      { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, hover := .ok none
+        definitions := .ok #[
+          docCommentTarget,
+          { docCommentTarget with uri := "file:///home/bob/other/Nat.lean" },
+          { uri := "file:///home/alice/proj/Int.lean", range := ⟨⟨3, 0⟩, ⟨3, 4⟩⟩, selectionRange := ⟨⟨3, 0⟩, ⟨3, 4⟩⟩ },
+          { uri := "file:///home/alice/proj/List.lean", range := ⟨⟨9, 0⟩, ⟨9, 4⟩⟩, selectionRange := ⟨⟨9, 0⟩, ⟨9, 4⟩⟩ }]
+        localTargets := #[] }] }
+  check (formatSnapshotDefinitionLocation? multiExtSnap == some "Nat.lean:13 (+2 more)")
+    s!"formatSnapshotDefinitionLocation? mismatch: {repr (formatSnapshotDefinitionLocation? multiExtSnap)}"
   check (cleanBundle.requests[0]?.any fun s =>
       s.matchesRequest req &&
       (s.tokens matches .failed "tok at sample.rs:1") &&
@@ -1958,6 +2108,73 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
     check (rejects "authored source path for Book is not a regular file:"
         (← (resolveModuleSourcesWith (fun _ => pure pkgADir) pkgPart).run))
       "resolveModuleSourcesWith accepted a directory as an authored source file"
+  -- Offline Block.lspSource excerpt replay: collectExcerpts, enrich, externalLink, lspContexts, HTML output.
+  let exTarget : SourceTarget := .definition "HOL.Nat.add" 1
+  let exReq : SourceExcerptRequest := {
+    key := requestKey "ext-only" "nat-add", context := "ext-only", target := exTarget }
+  let exDefTarget : DefinitionTarget := {
+    uri := "file:///opt/isabelle/src/HOL/Nat.thy"
+    range := ⟨⟨41, 0⟩, ⟨41, 10⟩⟩, selectionRange := ⟨⟨41, 0⟩, ⟨41, 10⟩⟩ }
+  let exSourceSnap : SourceSnapshot := {
+    uri := "file:///opt/isabelle/src/HOL/Nat.thy"
+    range := ⟨⟨41, 0⟩, ⟨41, 14⟩⟩
+    text := "lemma add_0: x"
+    languageId := "isabelle"
+    tokens := .ok #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := "keyword", modifiers := #[] }]
+    diagnostics := #[{ range := ⟨⟨0, 6⟩, ⟨0, 11⟩⟩, message := "note in /opt/isabelle/src/HOL/Nat.thy:42" }]
+    queries := #[{
+      range := ⟨⟨0, 6⟩, ⟨0, 11⟩⟩
+      hover := .ok (some ⟨"plaintext", "defined in /opt/isabelle/src/HOL/Nat.thy"⟩)
+      definitions := .ok #[exDefTarget] }] }
+  let exSnap : SourceExcerptSnapshot := {
+    key := exReq.key, context := exReq.context, target := exReq.target, snapshot := exSourceSnap }
+  let exBundle : Bundle := {
+    contexts := #[{
+      key := "ext-only", languageId := "isabelle", diagnosticCoverage := "workspace source excerpts"
+      completion := .null, generatedDiagnostics := #[] }]
+    requests := #[]
+    excerpts := #[exSnap] }
+  let exPart : Part Verso.Genre.Manual := {
+    title := #[], titleString := "Excerpt replay", metadata := none
+    content := #[.other (Block.lspSource exReq) #[]], subParts := #[] }
+  check ((← IO.ofExcept (collectExcerpts exPart)) == #[exReq])
+    "collectExcerpts did not return Block.lspSource request"
+  let noResolver : SourceResolver := fun _ => .error "no authored modules"
+  check (rejects s!"missing source excerpt for {exReq.key}"
+      (enrich noResolver { exBundle with excerpts := #[] } exPart))
+    "enrich did not reject missing source excerpt"
+  check (rejects s!"source excerpt changed: {exReq.key}"
+      (enrich noResolver { exBundle with excerpts := #[{ exSnap with target := .definition "Other" 0 }] } exPart))
+    "enrich did not reject changed source excerpt target"
+  let conflictingExPart : Part Verso.Genre.Manual := {
+    exPart with
+    content := #[.other (Block.lspSource exReq) #[],
+                 .other (Block.lspSource { exReq with target := .definition "Other" 0 }) #[]] }
+  check (rejects s!"conflicting source excerpt identity: {exReq.key}"
+      (enrich noResolver exBundle conflictingExPart))
+    "enrich did not reject conflicting source excerpt identities"
+  let enrichedEx ← IO.ofExcept <| enrich noResolver exBundle exPart fun target =>
+    if target == exDefTarget then some "https://docs.example/HOL/Nat#add_0" else none
+  let exOut := output / "excerpt-replay"
+  let exCode ← manualMain enrichedEx (options := []) (config := {
+    destination := exOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (exCode == 0) "excerpt replay HTML generation failed"
+  let exHtml ← IO.FS.readFile (exOut / "html-single/index.html")
+  check (exHtml.contains "data-rosetta-location=\"Nat.thy:42\"" &&
+      exHtml.contains "https://docs.example/HOL/Nat#add_0" &&
+      exHtml.contains "note in Nat.thy:42 (line 42)" &&
+      exHtml.contains "Analysis context: ext-only" &&
+      !exHtml.contains "/opt/isabelle/")
+    s!"Block.lspSource offline HTML replay mismatch: {exHtml}"
+  -- Re-enriching without externalLink strips stale external links on Block.lspSource too.
+  let reEnrichedEx ← IO.ofExcept <| enrich noResolver exBundle enrichedEx
+  let exStripOut := output / "excerpt-stripped"
+  let exStripCode ← manualMain reEnrichedEx (options := []) (config := {
+    destination := exStripOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (exStripCode == 0) "excerpt re-enrich HTML generation failed"
+  let exStripHtml ← IO.FS.readFile (exStripOut / "html-single/index.html")
+  check (!exStripHtml.contains "https://docs.example/HOL/Nat#add_0")
+    "re-enriching Block.lspSource without externalLink kept stale external URL"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

@@ -60,6 +60,7 @@ def rustProfile (key : String) (config : RustConfig) : EIO ClientError ContextPr
     referenceEnvelope := fun _ => ("const _: () = { let _ = ", "; };")
     referenceQueryOffset := rustReferenceOffset
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => rustDiagnostics doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc cancel? => rustDiagnostics doc config.readinessTimeoutMs cancel?
+    collectSourceDiagnostics? := some fun doc cancel? => rustDiagnostics doc config.readinessTimeoutMs cancel? }
 
 end Rosetta.ProverProfiles

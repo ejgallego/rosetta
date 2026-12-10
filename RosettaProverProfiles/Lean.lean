@@ -129,6 +129,7 @@ def leanProfile (key : String) (config : LeanConfig) : EIO ClientError ContextPr
     referenceQueryOffset := leanReferenceOffset
     validateSource := validateNoBareCR "Lean"
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => leanDiagnostics doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc cancel? => leanDiagnostics doc config.readinessTimeoutMs cancel?
+    collectSourceDiagnostics? := some fun doc cancel? => leanDiagnostics doc config.readinessTimeoutMs cancel? }
 
 end Rosetta.ProverProfiles

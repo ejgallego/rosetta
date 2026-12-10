@@ -2923,6 +2923,45 @@ private def leanProfileChecks : EIO ClientError Unit :=
       check (← failsWith (analyzeWithDocument client supersedingProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
         (fun error => error matches .staleDocument _ _ _))
         "analyzeWithDocument returned a bundle for a superseded document version"
+      -- 8. Workspace & external library source excerpts via live lean --server.
+      let helperPath := dir / "Helper.lean"
+      let helperText := "def helperVal : Nat := 42\ndef helperNext : Nat := helperVal + 1\n"
+      IO.FS.writeFile helperPath helperText
+      let exFile : SourceExcerptRequest := {
+        key := "ex-helper", context := "lean"
+        target := .file "Helper.lean" (some (range 0 0 0 25)) }
+      let exDef : SourceExcerptRequest := {
+        key := "ex-nat-add", context := "lean"
+        target := .definition "Nat.add" 2 }
+      let exBundle ← analyzeWithClient client profile #[] { maxQueriesPerCodeBlock := 2 } #[exFile, exDef]
+      check (exBundle.requests.isEmpty && exBundle.excerpts.size == 2 && exBundle.contexts.size == 1)
+        "excerpt-only analyzeWithClient produced unexpected bundle counts"
+      let exJson ← EIO.ofExcept <| exBundle.toJsonString.mapError ClientError.invalidInput
+      let exParsed ← EIO.ofExcept <| (Bundle.parseJson exJson).mapError ClientError.invalidInput
+      let helperSnap ← EIO.ofExcept <| (exParsed.findExcerpt exFile).mapError ClientError.invalidInput
+      check (helperSnap.snapshot.text == "def helperVal : Nat := 42" &&
+          helperSnap.snapshot.languageId == "lean4" &&
+          (match helperSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false) &&
+          helperSnap.snapshot.diagnostics.isEmpty)
+        s!"Lean .file source excerpt mismatch: {(toJson helperSnap).compress}"
+      let natAddSnap ← EIO.ofExcept <| (exParsed.findExcerpt exDef).mapError ClientError.invalidInput
+      check (natAddSnap.snapshot.text.contains "add" &&
+          natAddSnap.snapshot.languageId == "lean4" &&
+          natAddSnap.snapshot.range.end.line ≥ natAddSnap.snapshot.range.start.line &&
+          (match natAddSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false))
+        s!"Lean .definition Nat.add excerpt mismatch: {(toJson natAddSnap).compress}"
+      -- A definition resolving to the temporary probe overlay itself is rejected.
+      let selfProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000
+        preamble := "def rosetta_probe_self : Nat := 0" }
+      let exSelf : SourceExcerptRequest := {
+        key := "ex-self", context := "lean"
+        target := .definition "rosetta_probe_self" 0 }
+      check (← failsWith (analyzeWithClient client selfProfile #[] {} #[exSelf])
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "temporary probe overlay"
+          | _ => false))
+        "captureExcerpt allowed a definition resolving to the temporary probe overlay"
       if let some current ← slot.get then
         current.close
         slot.set none
@@ -2933,6 +2972,106 @@ private def leanProfileChecks : EIO ClientError Unit :=
       c.isAlive))) "closed client still reported isAlive = true"
   IO.println "Lean 4 profile (validation, live lean --server, errors, fatal import, cancellation) passed"
 
+private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
+  -- 1. Pure SourceTarget.validate checks.
+  for valid in #[
+      SourceTarget.symbol "foo" none,
+      SourceTarget.symbol "foo" (some "Mod"),
+      SourceTarget.file "src/lib.rs" none,
+      SourceTarget.file "Foo.lean" (some (range 0 0 0 3)),
+      SourceTarget.definition "Nat.add" 2] do
+    check valid.validate.isOk s!"SourceTarget.validate rejected valid target: {(toJson valid).compress}"
+  for invalid in #[
+      SourceTarget.symbol "" none,
+      SourceTarget.symbol "   " none,
+      SourceTarget.symbol "a\x00b" none,
+      SourceTarget.symbol "a" (some ""),
+      SourceTarget.symbol "a" (some "b\x00c"),
+      SourceTarget.file "" none,
+      SourceTarget.file "/etc/passwd" none,
+      SourceTarget.file "a/../b.rs" none,
+      SourceTarget.file "./a.rs" none,
+      SourceTarget.file "a//b.rs" none,
+      SourceTarget.file "a\\b.rs" none,
+      SourceTarget.file "C:foo.rs" none,
+      SourceTarget.file "a\x00b.rs" none,
+      SourceTarget.file "a.rs" (some (range 2 0 1 0)),
+      SourceTarget.definition "" 0,
+      SourceTarget.definition "  " 0,
+      SourceTarget.definition "a\nb" 0,
+      SourceTarget.definition "a\rb" 0,
+      SourceTarget.definition "a\x00b" 0] do
+    check (!invalid.validate.isOk) s!"SourceTarget.validate accepted invalid target: {(toJson invalid).compress}"
+  -- 2. Rev-3 JSON without "excerpts" key still parses with empty excerpts.
+  let legacyJson := "{\"formatRevision\":3,\"requests\":[],\"contexts\":[]}"
+  let legacyBundle ← EIO.ofExcept <| (Bundle.parseJson legacyJson).mapError ClientError.invalidInput
+  check legacyBundle.excerpts.isEmpty "rev-3 JSON without excerpts did not default to empty"
+  -- 3. Bundle.validate / findExcerpt rejection paths.
+  let validSnap : SourceSnapshot := {
+    uri := "file:///ws/a.txt", range := range 0 0 0 5, text := "hello", languageId := "mock"
+    tokens := .ok #[], diagnostics := #[], queries := #[] }
+  let exReq : SourceExcerptRequest := { key := "ex1", context := "demo", target := .file "a.txt" none }
+  let exSnap : SourceExcerptSnapshot := { key := "ex1", context := "demo", target := .file "a.txt" none, snapshot := validSnap }
+  let ctx : ContextObservation := {
+    key := "demo", languageId := "mock", diagnosticCoverage := "test", completion := .null, generatedDiagnostics := #[] }
+  let goodBundle : Bundle := { requests := #[], contexts := #[ctx], excerpts := #[exSnap] }
+  check goodBundle.validate.isOk "valid excerpt bundle failed validation"
+  check (goodBundle.findExcerpt exReq).isOk "findExcerpt missed valid excerpt"
+  check (!(goodBundle.findExcerpt { exReq with key := "missing" }).isOk) "findExcerpt accepted missing key"
+  check (!(goodBundle.findExcerpt { exReq with target := .file "b.txt" none }).isOk) "findExcerpt accepted changed target"
+  check (!({ goodBundle with excerpts := #[exSnap, exSnap] }).validate.isOk) "Bundle.validate accepted duplicate excerpt key"
+  check (!({ goodBundle with contexts := #[] }).validate.isOk) "Bundle.validate accepted excerpt with missing context"
+  check (!({ goodBundle with excerpts := #[{ exSnap with target := .file "../bad" none }] }).validate.isOk)
+    "Bundle.validate accepted invalid excerpt target"
+  check (!({ goodBundle with excerpts := #[{ exSnap with snapshot := { validSnap with text := "wrong length" } }] }).validate.isOk)
+    "Bundle.validate accepted mismatched excerpt snapshot range"
+  -- 4. Mock server end-to-end: .file capture, dedup, conflict, symlink escape, directory, missing file.
+  let server ← IO.FS.realPath server
+  IO.FS.withTempDir fun dir => do
+    let root := dir / "ws"
+    let outside := dir / "outside"
+    IO.FS.createDirAll (root / "sub")
+    IO.FS.createDirAll outside
+    IO.FS.writeFile (root / "sample.txt") "alpha beta\ngamma\n"
+    IO.FS.writeFile (outside / "secret.txt") "secret\n"
+    let ln ← IO.Process.output { cmd := "ln", args := #["-s", (outside / "secret.txt").toString, (root / "escape.txt").toString] }
+    check (ln.exitCode == 0) "failed to create escape symlink"
+    let profile : ContextProfile := {
+      key := "demo", languageId := "mock"
+      client := { command := "python3", args := #[server.toString], root }
+      overlay := AnalysisOverlay.static "overlay.txt"
+      collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[] } }
+    let fullReq : SourceExcerptRequest := { key := "full", context := "demo", target := .file "sample.txt" none }
+    let sliceReq : SourceExcerptRequest := { key := "slice", context := "demo", target := .file "sample.txt" (some (range 0 0 0 5)) }
+    -- Duplicate identical excerpts deduplicate cleanly; analyzeSharedSession captures excerpts too.
+    let bundle ← analyzeSharedSession #[profile] #[] { maxQueriesPerCodeBlock := 0 } #[fullReq, fullReq, sliceReq]
+    check (bundle.excerpts.size == 2 && bundle.requests.isEmpty && bundle.contexts.size == 1)
+      "analyzeSharedSession did not deduplicate or capture excerpts"
+    let fullFound ← EIO.ofExcept <| (bundle.findExcerpt fullReq).mapError ClientError.invalidInput
+    let sliceFound ← EIO.ofExcept <| (bundle.findExcerpt sliceReq).mapError ClientError.invalidInput
+    check (fullFound.snapshot.text == "alpha beta\ngamma\n" && sliceFound.snapshot.text == "alpha")
+      "mock .file excerpt captured unexpected text"
+    -- Conflicting excerpt identity fails before launching server.
+    let unlaunched : ContextProfile := { profile with client := { profile.client with command := (dir / "missing-exe").toString } }
+    check (← failsWith (analyze #[unlaunched] #[] {} #[fullReq, { fullReq with target := sliceReq.target }])
+      (fun err => match err with | .invalidInput msg => msg.contains "conflicting source excerpt identity" | _ => false))
+      "conflicting excerpt identity was not rejected before server startup"
+    -- Symlink escape, directory target, missing file, and wrong-context analyzeWithClient are rejected.
+    Client.withSession profile.client fun client => do
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "esc", context := "demo", target := .file "escape.txt" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "escapes workspace root" | _ => false))
+        "symlink escape excerpt was not rejected"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "dir", context := "demo", target := .file "sub" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "directory excerpt was not rejected"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "miss", context := "demo", target := .file "nope.txt" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "file not found" | _ => false))
+        "missing file excerpt was not rejected"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ fullReq with context := "other" }])
+        (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
+        "analyzeWithClient accepted excerpt for another context"
+  IO.println "Source excerpt validation and capture checks passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
@@ -2941,6 +3080,6 @@ def main (args : List String) : IO Unit := do
     sourceSnapshotChecks
     (profileChecks *> directProfileChecks server *> clangdProfileChecks server *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
       analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
-      isabelleSessionRunnerChecks *> leanProfileChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      isabelleSessionRunnerChecks *> sourceExcerptChecks server *> leanProfileChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

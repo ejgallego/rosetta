@@ -256,10 +256,38 @@ public def sanitizeContextObservation (context : ContextObservation) : ContextOb
     generatedDiagnostics := context.generatedDiagnostics.map sanitizeDiagnostic }
 
 /-- Strip host filesystem paths from diagnostic, hover, and failure text across a bundle,
-preserving request identity and structured `DefinitionTarget` coordinates. -/
+preserving request identity, source excerpts, and structured `DefinitionTarget` coordinates. -/
 public def sanitizeBundle (bundle : Bundle) : Bundle :=
   { bundle with
     requests := bundle.requests.map sanitizeSnapshot
-    contexts := bundle.contexts.map sanitizeContextObservation }
+    contexts := bundle.contexts.map sanitizeContextObservation
+    excerpts := bundle.excerpts.map fun excerpt =>
+      { excerpt with snapshot := sanitizeSourceSnapshot excerpt.snapshot } }
+
+/-- Format a URI or filesystem path and 0-based LSP line number as a path-sanitized
+`<basename>:<1-based line>` display string, returning `none` if no safe basename exists. -/
+public def formatUriLocation? (uri : String) (line0 : Nat) : Option String :=
+  (Internal.sanitizedUriBasename? uri).map fun base => s!"{base}:{line0 + 1}"
+
+/-- Format a `DefinitionTarget` as a path-sanitized `<basename>:<1-based line>` string
+using its `selectionRange` start line. -/
+public def formatDefinitionTarget? (target : DefinitionTarget) : Option String :=
+  formatUriLocation? target.uri target.selectionRange.start.line
+
+/-- Format external definition locations recorded in `snapshot` as a path-sanitized summary
+(`"<basename>:<line>"` or `"<basename>:<line> (+N more)"`). Queries with non-empty
+`localTargets` are skipped so synthetic scratch overlay paths are never surfaced. -/
+public def formatSnapshotDefinitionLocation? (snapshot : RequestSnapshot) : Option String := Id.run do
+  let mut locs : Array String := #[]
+  for query in snapshot.queries do
+    unless query.localTargets.isEmpty do continue
+    if let .ok targets := query.definitions then
+      for target in targets do
+        if let some loc := formatDefinitionTarget? target then
+          unless locs.contains loc do
+            locs := locs.push loc
+  if locs.isEmpty then return none
+  if locs.size == 1 then return some locs[0]!
+  return some s!"{locs[0]!} (+{locs.size - 1} more)"
 
 end VersoRosetta
