@@ -2652,11 +2652,11 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "        doc = msg['params']['textDocument']\n" ++
       "        lines = doc['text'].splitlines()\n" ++
       "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2]) if len(lines) >= 2 else None\n" ++
+      "        kw_spans = [{'range': [1, 0, 1, 5]}] if len(lines) > 1 and lines[1].startswith('lemma') else []\n" ++
       "        if marker is not None:\n" ++
       "            span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
-      "            entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else [])} for c in DECORATION_CLASSES]\n" ++
+      "            entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else (kw_spans if c == 'text_keyword1' else []))} for c in DECORATION_CLASSES]\n" ++
       "        else:\n" ++
-      "            kw_spans = [{'range': [1, 0, 1, 5]}] if len(lines) > 1 and lines[1].startswith('lemma') else []\n" ++
       "            entries = [{'type': c, 'content': (kw_spans if c == 'text_keyword1' else [])} for c in DECORATION_CLASSES]\n" ++
       "        entries += [{'type': c, 'content': []} for c in IDLE_CLASSES]\n" ++
       "        send({'method': 'PIDE/decoration', 'params': {'uri': doc['uri'], 'entries': entries}})\n" ++
@@ -2684,7 +2684,8 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
         | _ => false))
       "analyzeSharedSession did not reject incompatible client configurations before launch"
     let sampleThy := dir / "Sample.thy"
-    IO.FS.writeFile sampleThy "theory Sample imports Main begin\nlemma add_0: True by simp\nend\n"
+    IO.FS.writeFile sampleThy
+      "theory Sample imports Main begin\nlemma add_0: True by simp\nterm \"sample_complete :: prop\"\nend\n"
     let crlfThy := dir / "Crlf.thy"
     IO.FS.writeFile crlfThy "theory Crlf imports Main begin\r\nlemma ok: True by simp\r\nend\r\n"
     let bareCrThy := dir / "BareCR.thy"
@@ -2728,14 +2729,16 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
         "Isabelle existing-theory excerpt did not reject bare CR on disk"
       let sampleUri := (System.Uri.pathToUri (← IO.FS.realPath sampleThy) : String)
       let ownedRef ← IO.mkRef (← client.openDocument sampleUri "isabelle"
-        "theory Sample imports Main begin\nlemma add_0: True by simp\nend\n")
+        "theory Sample imports Main begin\nlemma add_0: True by simp\nterm \"sample_complete :: prop\"\nend\n")
       try
         let v1Ev ← factProfile.collectDiagnostics (← ownedRef.get).toDocument none
         check (v1Ev.completion.getObjValD "complete" == toJson false &&
             (v1Ev.tokens? matches some .unsupported))
-          "Isabelle existing-theory collectDiagnostics did not mark unverified decorations incomplete"
-        -- Edit to a comment without the peer sending new decorations: v2 must not inherit v1's keyword token.
-        ownedRef.set (← (← ownedRef.get).change "theory Sample imports Main begin\n(* comment, not a lemma *)\nend\n")
+          "Isabelle existing-theory collectDiagnostics mistook matching trailer text for a fresh scratch overlay"
+        -- Edit to a comment while keeping the matching trailer text, without the peer sending new decorations:
+        -- v2 must still take the incomplete/.unsupported path and never inherit v1's keyword token.
+        ownedRef.set (← (← ownedRef.get).change
+          "theory Sample imports Main begin\n(* comment, not a lemma *)\nterm \"sample_complete :: prop\"\nend\n")
         let commentExcerpt : SourceExcerptRequest := {
           key := "ex-sample-v2", context := "isabelle"
           target := .file "Sample.thy" (some (range 1 0 1 26)) }

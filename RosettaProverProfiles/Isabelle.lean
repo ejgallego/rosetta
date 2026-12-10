@@ -35,7 +35,8 @@ private def isabelleMarker (theory : String) : String := theory.toLower ++ "_com
 private def isabelleTrailer (theory : String) : String :=
   s!"term \"{isabelleMarker theory} :: prop\"\nend\n"
 
-private def isabelleOverlay (root : System.FilePath) (imports : String) :
+private def isabelleOverlay (root : System.FilePath) (imports : String)
+    (scratchOverlays : Std.Mutex (Std.HashMap String String)) :
     EIO ClientError AnalysisOverlay := do
   let serial ← isabelleSerial.atomically do
     let serial ← get
@@ -44,6 +45,9 @@ private def isabelleOverlay (root : System.FilePath) (imports : String) :
   let theory := s!"Rosetta_{← IO.Process.getPID}_{← IO.monoNanosNow}_{serial}"
   let document := root / (theory ++ ".thy")
   if ← document.pathExists then throw (.invalidInput s!"Isabelle scratch theory already exists: {document}")
+  let uri := (System.Uri.pathToUri document : String)
+  scratchOverlays.atomically do
+    modify (·.insert uri theory)
   return {
     document, preamble := s!"theory {theory} imports {imports} begin\n"
     postamble := isabelleTrailer theory }
@@ -142,12 +146,23 @@ private def validateIsabelleSource (text : String) : Except String Unit :=
   validateNoBareCR "Isabelle" text
 
 private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
+    (scratchOverlays : Std.Mutex (Std.HashMap String String))
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticEvidence := do
   let text ← doc.text
   EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
   let source := SourceIndex.ofString text
+  let scratchTheory? ← scratchOverlays.atomically do
+    let map ← get
+    if let some theory := map[doc.uri]? then
+      set (map.erase doc.uri)
+      return some theory
+    for (uri, theory) in map.toArray do
+      if sameDocumentUri doc.uri uri then
+        set (map.erase uri)
+        return some theory
+    return none
   let marker? : Option (Nat × Nat) := do
-    let theory ← (localFileUriPath? doc.uri).bind System.FilePath.fileStem
+    let theory ← scratchTheory?
     let trailer := isabelleTrailer theory
     guard (source.text.endsWith trailer)
     let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
@@ -201,14 +216,16 @@ Isabelle2025-2 retains these theory models after didClose until the server exits
 def isabelleProfile (key : String) (config : IsabelleConfig) : EIO ClientError ContextProfile := do
   let client ← isabelleClientConfig config
   let imports := String.intercalate " " (config.imports.toList.map fun name => "\"" ++ name ++ "\"")
+  let scratchOverlays ← Std.Mutex.new ({} : Std.HashMap String String)
   return {
     key, languageId := "isabelle", client
-    overlay := isabelleOverlay client.root imports
+    overlay := isabelleOverlay client.root imports scratchOverlays
     referenceEnvelope := fun _ =>
       if config.termReferences then ("term \\<open>", "\\<close>") else ("thm ", "")
     validateSource := validateIsabelleSource
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => isabelleEvidence doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc cancel? =>
+      isabelleEvidence doc config.readinessTimeoutMs scratchOverlays cancel? }
 
 /-- High-level Isabelle session settings for running fact (`thm`) and optional
 term (`term \<open>...\<close>`) contexts inside a single `isabelle vscode_server`
