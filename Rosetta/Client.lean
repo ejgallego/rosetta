@@ -251,17 +251,26 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
       doc.requireCallerOwner
       return .borrowed { client, uri, languageId := doc.languageId, version := doc.version }
     let filePath? ← EIO.ofExcept fileIdentity
-    let resourceKey := (filePath?.map (·.toString)).getD uri
-    let isInitialForResource := !s.openedResources.contains resourceKey
+    let uriKey := match localFileUriPath? uri with
+      | some p => "local:" ++ p.toString
+      | none => "uri:" ++ uri
+    let canonicalKey? := filePath?.map fun p => "canon:" ++ p.toString
+    let isInitialForResource :=
+      !s.openedResources.contains uriKey &&
+      canonicalKey?.all (!s.openedResources.contains ·)
     let version := s.nextVersion
     let payload := notification "textDocument/didOpen" <| some <| Json.mkObj [
       ("textDocument", Json.mkObj [("uri", toJson uri), ("languageId", toJson languageId),
         ("version", toJson version), ("text", toJson text)])]
     let s ← enqueue client.config s { payload, deadline }
     let owner := if temporary then OverlayOwner.scoped else OverlayOwner.caller
+    let openedResources := s.openedResources.insert uriKey
+    let openedResources := match canonicalKey? with
+      | some key => openedResources.insert key
+      | none => openedResources
     set { s with
       nextVersion := version + 1
-      openedResources := s.openedResources.insert resourceKey
+      openedResources
       documents := s.documents.insert uri {
         languageId, version, text, filePath?, owner, isInitialForResource } }
     return .opened { client, uri, languageId, version }

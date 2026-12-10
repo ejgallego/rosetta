@@ -2769,10 +2769,18 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
         check ((← IO.monoMsNow) < waitDeadline) "stub did not publish v1 scratch decorations"
         IO.sleep 10
       firstOpen.close
-      let reopened ← client.openDocument ovUri "isabelle"
+      -- Even if a symlink is created at the scratch path (changing its canonical filesystem target)
+      -- and the URI is reopened via an equivalent local URI spelling, isInitialVersion must be false.
+      let symTarget := dir / "sym-target.thy"
+      IO.FS.writeFile symTarget "theory SymTarget imports Main begin\nend\n"
+      let lnScratch ← IO.Process.output { cmd := "ln", args := #["-s", symTarget.toString, ov.document.toString] }
+      check (lnScratch.exitCode == 0) "failed to create symlink at scratch path"
+      let shortOvUri := "file:" ++ (ovUri.drop "file://".length).toString
+      let reopened ← client.openDocument shortOvUri "isabelle"
         (ov.preamble ++ "(* comment, not a lemma *)\n" ++ ov.postamble)
       try
-        check (!(← reopened.toDocument.isInitialVersion)) "reopened URI should report isInitialVersion = false"
+        check (!(← reopened.toDocument.isInitialVersion))
+          "reopened URI after symlink swap should report isInitialVersion = false"
         let ovCollector := ov.collectDiagnostics?.getD factProfile.collectDiagnostics
         let reopenedEv ← ovCollector reopened.toDocument none
         check (reopenedEv.completion.getObjValD "complete" == toJson false &&
