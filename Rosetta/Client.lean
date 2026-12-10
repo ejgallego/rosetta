@@ -7,6 +7,7 @@ module
 
 public import Rosetta.Transport
 public import Std.Sync.CancellationToken
+import Std.Async.Timer
 import Rosetta.FileUri
 import all Rosetta.Process
 import all Rosetta.Transport
@@ -96,21 +97,26 @@ def Client.notify (client : Client) (method : String) (params : Json) : EIO Clie
   checkLifecycleMethod method
   client.notifyCore method (some params)
 
-private def Client.cancel (client : Client) (id : Nat) : EIO ClientError Unit := do
-  let deadline := (← IO.monoMsNow) + client.config.timeoutMs
+private def Client.cancel (client : Client) (id : Nat) (retireActive : Bool := false) : EIO ClientError Unit := do
+  let now ← IO.monoMsNow
+  let deadline := now + client.config.timeoutMs
   let payload := notification "$/cancelRequest" (some (Json.mkObj [("id", toJson id)]))
   client.state.atomically do
     let s ← get
-    unless s.pending.contains id do return ()
+    let some entry := s.pending[id]? | return ()
+    entry.ready.cancel
     modify fun s => { s with pending := s.pending.erase id }
     let s ← get
     if s.closing then return ()
-    if s.active?.any (·.requestId? == some id) then
-      set <| fail s .disconnected
+    if s.active?.any (fun frame => frame.requestId? == some id && (retireActive || now ≥ frame.deadline)) then
+      set (← failState s .disconnected)
       return () -- The tracked watchdog handles termination, never this caller.
-    unless s.stopWriter do
-      try set (← enqueue client.config s { payload, deadline })
-      catch _ => set <| fail s .queueFull
+    -- Requests still waiting in the ordinary queue will be skipped before writing;
+    -- only active or already-sent requests need $/cancelRequest (admitted via cancelQueue
+    -- so a full ordinary queue never retires a healthy session).
+    unless s.stopWriter || s.queue.any (·.requestId? == some id) do
+      set { s with cancelQueue := s.cancelQueue.push { payload, deadline } }
+      s.writeWakeup.notifyOne
 
 private def cancellationRequested (cancel? : Option Std.CancellationToken) : IO Bool :=
   match cancel? with
@@ -128,6 +134,7 @@ private def Client.requestCore (client : Client) (method : String) (params? : Op
     modifyGet fun s => (s.nextId, { s with nextId := s.nextId + 1 })
   let payload := serializeCall (JsonRpc.Message.request (.num (JsonNumber.fromNat id)) method) params?
   if ← cancellationRequested cancel? then throw <| ClientError.cancelled method
+  let ready ← Std.CancellationToken.new
   client.state.atomically do
     if (← IO.monoMsNow) ≥ deadline then throw <| ClientError.deadline method
     let s ← get
@@ -136,7 +143,7 @@ private def Client.requestCore (client : Client) (method : String) (params? : Op
     if s.pending.size ≥ client.config.maxPendingRequests then
       throw ClientError.pendingFull
     let s ← enqueue client.config s { payload, requestId? := some id, deadline }
-    set { s with pending := s.pending.insert id none }
+    set { s with pending := s.pending.insert id { ready, documentUri? := document?.map Prod.fst } }
   try
     repeat
       if ← cancellationRequested cancel? then throw <| ClientError.cancelled method
@@ -145,14 +152,25 @@ private def Client.requestCore (client : Client) (method : String) (params? : Op
         let s ← get
         admit s internal
         checkDocument s document?
-        let response? := s.pending[id]?.join
+        let response? := (s.pending[id]?).bind (·.response?)
         if response?.isSome then modify fun s => { s with pending := s.pending.erase id }
         return response?
       if let some response := response? then return ← EIO.ofExcept response
-      IO.sleep 2
+      let now ← IO.monoMsNow
+      if now ≥ deadline then throw <| ClientError.deadline method
+      let sleeper ← (Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat (deadline - now))).block
+      try
+        let mut cases : Array (Std.Async.Selectable Unit) := #[
+          .case ready.selector fun () => pure (),
+          .case sleeper.selector fun () => pure ()]
+        if let some tok := cancel? then
+          cases := cases.push (.case tok.selector fun () => pure ())
+        discard <| (Std.Async.Selectable.one cases).block
+      finally
+        discard <| sleeper.stop.toBaseIO
     throw <| ClientError.protocol "unreachable request loop"
   catch error =>
-    if cancelOnWire then client.cancel id
+    if cancelOnWire then client.cancel id (retireActive := error matches .deadline _)
     throw error
 
 /-- Workspace/session operation. Document operations (`"textDocument"` params or
@@ -280,6 +298,7 @@ def OwnedDocument.change (document : OwnedDocument) (text : String) : EIO Client
     set { s with
       nextVersion := version + 1
       documents := s.documents.insert document.uri { doc with version, text, diagnostics? := none } }
+    wakePendingForUri s document.uri
     return version
   return { document with version }
 
@@ -300,10 +319,12 @@ private def Client.closeDocument (client : Client) (uri : String) (version : Int
       let now ← IO.monoMsNow
       if retry && now ≥ retryDeadline then
         set { s with documents := s.documents.insert uri { doc with owner := .awaitingClose } }
+        wakePendingForUri s uri
         throw ClientError.queueFull
       try
         let s ← enqueue client.config s { payload, deadline := now + client.config.timeoutMs }
         set { s with documents := s.documents.erase uri }
+        wakePendingForUri s uri
         return true
       catch
       | .queueFull => if releaseScope then return false else throw ClientError.queueFull
@@ -399,13 +420,17 @@ private def Client.pipesStopped (client : Client) : BaseIO Bool := do
 private def Client.closeCore (client : Client) : IO CloseReport := do
   let uris ← client.state.atomically do
     let s ← get
+    wakePending s
     set { s with pending := {}, documents := {} }
     return s.documents.toList.map (·.1)
   for uri in uris do
     discard <| (client.notifyCore "textDocument/didClose" (some (didCloseParams uri)) true).toBaseIO
   discard <| (client.requestCore "shutdown" none 500 none none true).toBaseIO
   discard <| (client.notifyCore "exit" none true).toBaseIO
-  client.state.atomically do modify fun s => { s with stopWriter := true }
+  client.state.atomically do
+    let s ← get
+    set { s with stopWriter := true }
+    s.writeWakeup.notifyOne
   let watchdogJoined ← waitFor watchdogJoinTimeoutMs (IO.hasFinished client.watchdog)
   let (watchdogForced, watchdogErrors) ← if watchdogJoined then IO.wait client.watchdog
     else pure (false, #["termination watchdog exceeded its join deadline"])
@@ -443,6 +468,7 @@ def Client.close (client : Client) : BaseIO CloseReport := do
     let s ← get
     if s.closing then return false
     set { s with closing := true }
+    wakePending s
     return true
   if !owner then return (← IO.wait client.cleanup.result?).getD {}
   let report ← client.closeCore.catchExceptions fun error => pure { errors := #[error.toString] }
@@ -463,12 +489,13 @@ def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken
     toStdioConfig := stdio, cmd := config.command, args := config.args,
     cwd := some config.root, env := config.env, setsid := true }).takeStdin
   let input := IO.FS.Stream.ofHandle inputHandle
-  let state ← Std.Mutex.new ({} : State)
+  let writeWakeup ← Std.Condvar.new
+  let state ← Std.Mutex.new ({ writeWakeup } : State)
   let stderrBytes ← IO.mkRef ByteArray.empty
   let stderrReader ← IO.asTask (drainStderr child.stderr stderrBytes) .dedicated
   let reader ← EIO.asTask
     (receiveLoop config (IO.FS.Stream.ofHandle child.stdout) state) .dedicated
-  let writer ← EIO.asTask (writeLoop input state) .dedicated
+  let writer ← EIO.asTask (writeLoop input state writeWakeup) .dedicated
   let watchdog ← BaseIO.asTask (watchWrites child state) .dedicated
   let cleanup ← IO.Promise.new
   let initializeResult ← IO.mkRef Json.null
@@ -522,7 +549,7 @@ def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken
     try handshake
     catch error =>
       -- Retire the transport before close can send shutdown or exit on an incomplete handshake.
-      state.atomically do modify (fail · error)
+      state.atomically do set (← failState (← get) error)
       throw error
     checkCancelled
     return client

@@ -660,6 +660,117 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
         IO.FS.writeFile release ""
         IO.sleep 50
   let large := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
+  -- Event-driven transport: rapid round-trips avoid the old 2-4ms polling floor.
+  Client.withSession { command := "python3", args := #[server], root := ".", timeoutMs := 5000 } fun fast => do
+    let t0 ← IO.monoMsNow
+    for _ in List.range 40 do
+      check ((← fast.request "test/barrier" .null) == toJson true) "event-driven barrier failed"
+    let fastMs := (← IO.monoMsNow) - t0
+    check (fastMs < 1500) s!"40 barrier RPCs were unexpectedly slow ({fastMs}ms)"
+  -- Deterministic mid-write cancellation with a full ordinary outbound queue (maxQueuedMessages := 1):
+  -- peer reads the header of a 2MB request and pauses before draining its body; we fill the 1-slot
+  -- queue with an unrelated notification, cancel mid-write, release the peer, and verify the peer
+  -- receives the complete frame, the matching $/cancelRequest ID, the queued notification, and a
+  -- follow-up RPC on the same warm client.
+  IO.FS.withTempDir fun dir => do
+    let pauseMock := dir / "pause_cancel_mock.py"
+    let headerSeen := dir / "header_seen"
+    let releaseBody := dir / "release_body"
+    let trafficLog := dir / "traffic.jsonl"
+    IO.FS.writeFile pauseMock <|
+      "import json, os, sys, time\n" ++
+      "header_seen = os.environ['ROSETTA_HEADER_SEEN']\n" ++
+      "release_body = os.environ['ROSETTA_RELEASE_BODY']\n" ++
+      "traffic_log = os.environ['ROSETTA_TRAFFIC_LOG']\n" ++
+      "def read_msg():\n" ++
+      "    h = {}\n" ++
+      "    while True:\n" ++
+      "        l = sys.stdin.buffer.readline()\n" ++
+      "        if not l: return None\n" ++
+      "        if l in (b'\\r\\n', b'\\n'): break\n" ++
+      "        k, v = l.decode().split(':', 1)\n" ++
+      "        h[k.strip().lower()] = v.strip()\n" ++
+      "    n = int(h['content-length'])\n" ++
+      "    if n > 100000:\n" ++
+      "        open(header_seen, 'w').write(str(n))\n" ++
+      "        deadline = time.monotonic() + 5\n" ++
+      "        while not os.path.exists(release_body) and time.monotonic() < deadline:\n" ++
+      "            time.sleep(0.005)\n" ++
+      "    body = bytearray()\n" ++
+      "    while len(body) < n:\n" ++
+      "        chunk = sys.stdin.buffer.read(n - len(body))\n" ++
+      "        if not chunk: return None\n" ++
+      "        body.extend(chunk)\n" ++
+      "    return json.loads(body.decode())\n" ++
+      "def send(m):\n" ++
+      "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
+      "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
+      "    sys.stdout.buffer.flush()\n" ++
+      "while True:\n" ++
+      "    m = read_msg()\n" ++
+      "    if m is None: break\n" ++
+      "    meth = m.get('method')\n" ++
+      "    if meth == 'initialize':\n" ++
+      "        send({'id': m['id'], 'result': {'capabilities': {}}})\n" ++
+      "    elif meth == 'test/large':\n" ++
+      "        open(traffic_log, 'a').write(json.dumps({'method': meth, 'id': m['id'], 'len': len(m.get('params', ''))}) + '\\n')\n" ++
+      "        send({'id': m['id'], 'result': True})\n" ++
+      "    elif meth == '$/cancelRequest':\n" ++
+      "        open(traffic_log, 'a').write(json.dumps({'method': meth, 'id': m['params']['id']}) + '\\n')\n" ++
+      "    elif meth == 'test/note':\n" ++
+      "        open(traffic_log, 'a').write(json.dumps({'method': meth}) + '\\n')\n" ++
+      "    elif meth == 'test/barrier':\n" ++
+      "        open(traffic_log, 'a').write(json.dumps({'method': meth}) + '\\n')\n" ++
+      "        send({'id': m['id'], 'result': True})\n" ++
+      "    elif meth == 'shutdown':\n" ++
+      "        send({'id': m['id'], 'result': None})\n" ++
+      "    elif meth == 'exit':\n" ++
+      "        break\n"
+    Client.withSession {
+      command := "python3", args := #[pauseMock.toString], root := dir
+      maxQueuedMessages := 1, timeoutMs := 5000
+      env := #[("ROSETTA_HEADER_SEEN", some headerSeen.toString),
+               ("ROSETTA_RELEASE_BODY", some releaseBody.toString),
+               ("ROSETTA_TRAFFIC_LOG", some trafficLog.toString)] } fun client => do
+      try
+        let tok ← Std.CancellationToken.new
+        let task ← EIO.asTask (client.request "test/large" (toJson large) 5000 (some tok)) .dedicated
+        let deadline := (← IO.monoMsNow) + 3000
+        while !(← headerSeen.pathExists) && (← IO.monoMsNow) < deadline do
+          IO.sleep 5
+        check (← headerSeen.pathExists) "pause mock never received large frame header"
+        -- Fill the single ordinary outbound queue slot while the large frame is mid-write.
+        client.notify "test/note" .null
+        -- Cancel mid-write; must not fail with queueFull or retire the warm session.
+        tok.cancel
+        let taskRes ← IO.wait task
+        check (taskRes matches .error (.cancelled "test/large"))
+          s!"expected cancelled error for mid-write request, got: {match taskRes with | .ok _ => "ok" | .error e => toString e}"
+        check (← client.isAlive) "mid-write cancellation with full ordinary queue retired a healthy session"
+        IO.FS.writeFile releaseBody "go\n"
+        let noteDeadline := (← IO.monoMsNow) + 3000
+        while (← IO.monoMsNow) < noteDeadline do
+          if ← trafficLog.pathExists then
+            if (← IO.FS.readFile trafficLog).contains "test/note" then break
+          IO.sleep 5
+        check ((← client.request "test/barrier" .null) == toJson true)
+          "warm client failed follow-up barrier after mid-write cancellation"
+      finally
+        discard <| (IO.FS.writeFile releaseBody "go\n").toBaseIO
+    let logText ← IO.FS.readFile trafficLog
+    let entries ← (logText.splitOn "\n" |>.filter (!·.isEmpty)).mapM fun line =>
+      EIO.ofExcept <| (Json.parse line).mapError ClientError.protocol
+    let largeId? := entries.findSome? fun j =>
+      if j.getObjValD "method" == toJson "test/large" && j.getObjValD "len" == toJson large.length then
+        (j.getObjValAs? Nat "id").toOption
+      else none
+    let some largeId := largeId? | throw (.protocol s!"pause mock did not record complete test/large frame: {logText}")
+    let cancelMatched := entries.any fun j =>
+      j.getObjValD "method" == toJson "$/cancelRequest" && (j.getObjValAs? Nat "id").toOption == some largeId
+    let noteSeen := entries.any fun j => j.getObjValD "method" == toJson "test/note"
+    let barrierSeen := entries.any fun j => j.getObjValD "method" == toJson "test/barrier"
+    check (cancelMatched && noteSeen && barrierSeen)
+      s!"mid-write cancel traffic missing cancel({largeId})/note/barrier: {logText}"
   stuckWriteDescendantChecks server large
   let blocked ← Client.start {
     command := "python3", args := #[server], root := ".", timeoutMs := 2000 }
