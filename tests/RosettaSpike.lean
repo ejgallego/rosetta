@@ -3106,6 +3106,15 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "dir", context := "demo", target := .file "sub" none }])
         (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
         "directory excerpt was not rejected"
+      -- Even with an open caller overlay at the directory URI, .file must still reject non-regular targets.
+      let subUri := (System.Uri.pathToUri (← IO.FS.realPath (root / "sub")) : String)
+      let dirOverlay ← client.openDocument subUri "mock" "fake overlay"
+      try
+        check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "dir-ov", context := "demo", target := .file "sub" none }])
+          (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+          "open directory overlay bypassed .file regular-file check"
+      finally
+        dirOverlay.close
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "miss", context := "demo", target := .file "nope.txt" none }])
         (fun err => match err with | .invalidInput msg => msg.contains "file not found" | _ => false))
         "missing file excerpt was not rejected"
@@ -3176,6 +3185,25 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8 &&
           zeroSnap.snapshot.text == "line zero" && zeroSnap.snapshot.range == range 0 0 0 9)
         s!"batched .definition excerpts mismatch: {(toJson okDef).compress}"
+      -- Probe diagnostic filtering: keep diagnostics whose fullRange? covers authored code,
+      -- and suppress an EOF point diagnostic at the final probe when postamble is empty.
+      let probeDiagProfile : ContextProfile := {
+        defProfile with
+        collectDiagnostics := fun doc _ => do
+          let idx := SourceIndex.ofString (← doc.text)
+          let eof := idx.endPosition
+          let probeLine := if eof.line == 0 then 0 else eof.line - 1
+          return {
+            coverage := "mock-probe-diags"
+            diagnostics := #[
+              { range := range probeLine 0 probeLine 4
+                fullRange? := some (range 0 0 probeLine 4)
+                message := "spans authored and probe" },
+              { range := ⟨eof, eof⟩, message := "probe eof point" }] } }
+      let diagBundle ← analyzeWithClient client probeDiagProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 } #[batchEx2]
+      let genMsgs := (diagBundle.contexts[0]?.map (·.generatedDiagnostics.map (·.message))).getD #[]
+      check (genMsgs == #["spans authored and probe"])
+        s!"probe diagnostic filtering mismatch: {repr genMsgs}"
       -- Non-regular FIFO target must fail immediately without blocking in readSource.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])

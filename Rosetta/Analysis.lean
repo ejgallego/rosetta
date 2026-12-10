@@ -231,10 +231,20 @@ private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projec
         else none
       | none => none
     diagnostics := prependFor diagnostics location.uri { diagnostic with range := location.range, fullRange? }
-  let inIgnoredProbe := match ignoreGeneratedRange?, projection.sourceIndex.byteRange? normalized with
-    | some (probeStart, probeEnd), some (diagStart, diagStop) =>
-      mapped.locations.isEmpty && probeStart ≤ diagStart && diagStop ≤ probeEnd && diagStart < probeEnd
-    | _, _ => false
+  let inIgnoredProbe := match ignoreGeneratedRange? with
+    | some (probeStart, probeEnd) =>
+      let textLen := projection.text.utf8ByteSize
+      let isInsideProbe (r : Lsp.Range) : Bool :=
+        match projection.sourceIndex.byteRange? r with
+        | some (s, e) =>
+          if s == e && s == probeEnd then probeEnd == textLen
+          else probeStart ≤ s && e ≤ probeEnd && s < probeEnd
+        | none => false
+      mapped.locations.isEmpty &&
+      isInsideProbe normalized &&
+      fullMapped?.all fun (fullNorm, fullMapped) =>
+        fullMapped.locations.isEmpty && isInsideProbe fullNorm
+    | none => false
   let generatedDiagnostics := if !inIgnoredProbe && (mapped.containsGenerated || mapped.locations.isEmpty) then
     { diagnostic with range := normalized, fullRange? := fullMapped?.map (·.1) } :: result.generatedDiagnostics
   else result.generatedDiagnostics
@@ -490,6 +500,11 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         | .error err => throw <| ClientError.io err
       unless isWithinRoot client.config.root canonical do
         throw <| ClientError.invalidInput s!"source excerpt path escapes workspace root: {relPath}"
+      match ← canonical.metadata.toBaseIO with
+      | .ok m =>
+        unless m.type == .file do
+          throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
+      | .error err => throw <| ClientError.io err
       let uri := (System.Uri.pathToUri canonical : String)
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled

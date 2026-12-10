@@ -773,6 +773,7 @@ private structure EnrichState where
   seenRequests : Std.HashMap String Request := {}
   docKeysByCtx : Std.HashMap String (List String) := {}
   seenExcerpts : Std.HashMap String SourceExcerptRequest := {}
+  docDefExcerptsByCtx : Std.HashMap String (List String) := {}
 
 /-- Resolve compiled authored modules and attach matching request and source-excerpt
 snapshots for offline replay. Also validates per-context request order and membership
@@ -809,7 +810,14 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
       if let some previous := st.seenExcerpts[req.key]? then
         unless previous == req do throw s!"conflicting source excerpt identity: {req.key}"
       else
-        set { st with seenExcerpts := st.seenExcerpts.insert req.key req }
+        let docDefExcerptsByCtx :=
+          if req.target matches .definition .. then
+            let ctxDefs := req.key :: st.docDefExcerptsByCtx[req.context]?.getD []
+            st.docDefExcerptsByCtx.insert req.context ctxDefs
+          else st.docDefExcerptsByCtx
+        set { st with
+          seenExcerpts := st.seenExcerpts.insert req.key req
+          docDefExcerptsByCtx }
       let some excerpt := byExcerptKey[req.key]?
         | throw s!"missing source excerpt for {req.key}"
       unless excerpt.matchesRequest req do throw s!"source excerpt changed: {req.key}"
@@ -820,6 +828,11 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
   for snapshot in bundle.requests do
     let existing := bundleKeysByCtx[snapshot.context]?.getD []
     bundleKeysByCtx := bundleKeysByCtx.insert snapshot.context (snapshot.key :: existing)
+  let mut bundleDefExcerptsByCtx : Std.HashMap String (List String) := {}
+  for excerpt in bundle.excerpts do
+    if excerpt.target matches .definition .. then
+      let existing := bundleDefExcerptsByCtx[excerpt.context]?.getD []
+      bundleDefExcerptsByCtx := bundleDefExcerptsByCtx.insert excerpt.context (excerpt.key :: existing)
   let usedContexts := st.seenRequests.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
     contexts.insert request.context
   let usedContexts := st.seenExcerpts.fold (init := usedContexts) fun contexts _ excerpt =>
@@ -829,6 +842,10 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
     let bundleKeysRev := bundleKeysByCtx[ctx]?.getD []
     unless docKeysRev == bundleKeysRev do
       throw s!"analysis request order or membership changed for context '{ctx}'"
+    let docDefRev := st.docDefExcerptsByCtx[ctx]?.getD []
+    let bundleDefRev := bundleDefExcerptsByCtx[ctx]?.getD []
+    unless docDefRev == bundleDefRev do
+      throw s!"definition excerpt order or membership changed for context '{ctx}'"
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun
     | .other container _ => container.name != ``Block.lspContexts

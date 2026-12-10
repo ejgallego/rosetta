@@ -2186,6 +2186,20 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   check (rejects "analysis request order or membership changed for context 'ext-only'"
       (enrich noResolver staleAuthoredBundle exPart))
     "enrich accepted stale authored requests in an excerpt-only context"
+  -- Reordering or dropping an earlier .definition excerpt in a context must be rejected.
+  let exReq2 : SourceExcerptRequest := {
+    key := requestKey "ext-only" "nat-mul", context := "ext-only", target := .definition "HOL.Nat.mul" 0 }
+  let exSnap2 : SourceExcerptSnapshot := {
+    key := exReq2.key, context := exReq2.context, target := exReq2.target, snapshot := exSourceSnap }
+  let twoDefBundle : Bundle := { exBundle with excerpts := #[exSnap, exSnap2] }
+  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
+      (enrich noResolver twoDefBundle exPart))
+    "enrich accepted a bundle with a dropped .definition excerpt in the same context"
+  let swappedPart : Part Verso.Genre.Manual := {
+    exPart with content := #[.other (Block.lspSource exReq2) #[], .other (Block.lspSource exReq) #[]] }
+  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
+      (enrich noResolver twoDefBundle swappedPart))
+    "enrich accepted reordered .definition excerpts in the same context"
   let enrichedEx ← IO.ofExcept <| enrich noResolver exBundle exPart fun target =>
     if target == exDefTarget then some "https://docs.example/HOL/Nat#add_0" else none
   let exOut := output / "excerpt-replay"
