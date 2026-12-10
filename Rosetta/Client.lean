@@ -65,6 +65,16 @@ def Client.isAlive (client : Client) : BaseIO Bool :=
     let s ← get
     return !s.closing && s.failure?.isNone
 
+/-- Check whether `config` matches this initialized client's configuration after
+canonicalizing `config.root` (since `client.config.root` was canonicalized at
+startup). -/
+def Client.matchesConfig (client : Client) (config : ClientConfig) : EIO ClientError Bool := do
+  unless client.config == { config with root := client.config.root } do return false
+  match ← (IO.FS.realPath config.root).toBaseIO with
+  | .ok actualRoot => return client.config.root == actualRoot
+  | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => return false
+  | .error error => throw <| ClientError.io error
+
 def Client.capabilities (client : Client) : BaseIO Json := do
   return ((← client.initializeResult.get).getObjVal? "capabilities").toOption.getD .null
 

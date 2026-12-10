@@ -487,10 +487,30 @@ spans for live editor integrations and custom Verso extensions.
   re-validating the admitted version at completion.
 - `VersoRosetta` adds `VersoRosetta.Live` (`rosetta.live` option,
   `LiveContextConfig` with atomic `resolve` and `LiveContextConfig.ofProfile`,
-  `registerLiveContext`, `projectLiveRequest`,
+  `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
   `projectLivePendingRequest`, `closeLiveSession`, `closeLiveSessions`
   returning `CloseReport`s) and wires `lspCode` / `lspRef` to project live
   diagnostics and hovers (reusing the cached `EditorSourceIndex`) when both
   `rosetta.live = true` and `Elab.inServer = true` (always inert during batch
   `lake build`). Added runnable example
   [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean).
+
+## Live editor performance and ergonomics polish
+
+- `Rosetta` adds `Client.matchesConfig` (single source of truth for canonical
+  `ClientConfig` comparison), `AnalysisOptions.includeDefinitions` (default
+  `true`), `Hashable RequestKind`, and optional `focusKey?` on
+  `analyzeWithDocument` to restrict feature queries and returned snapshots to a
+  single focused request while still elaborating the full prefix.
+- `VersoRosetta.Editor` prefers projected `Lsp.Diagnostic.fullRange?` when
+  present (preserving multi-line diagnostic spans in Lean's infoview).
+- `VersoRosetta.Manual`'s `lspContexts` HTML aside filters out `information`
+  and `hint` generated diagnostics (eliminating noisy Lean `#check` info lines
+  from batch HTML while keeping errors and warnings).
+- `VersoRosetta.Live` adds `registerLiveProfile`, uses `focusKey?` +
+  `includeDefinitions := false` with a 256-entry single-snapshot prefix cache,
+  replaces polling cancellation bridging with event-driven `IO.CancelToken.onSet`,
+  and latches prover startup failures once per context for the remainder of the
+  elaboration pass (warning once with the failing executable while still
+  recording later blocks; re-registering, editing the registration/first block,
+  or restarting the file retries launch).

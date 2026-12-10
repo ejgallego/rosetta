@@ -75,12 +75,17 @@ private def renderMarkdownCodeSpan (code : String) : String :=
       (code.startsWith " " && code.endsWith " " && code.any (· != ' ')))
   if pad then ticks ++ " " ++ code ++ " " ++ ticks else ticks ++ code ++ ticks
 
-private def renderMarkdownCodeBlock (info : Array MD4Lean.AttrText) (body : String) : String :=
+/-- Format `body` inside a backtick code fence safely longer than any backtick
+run occurring in `body`. -/
+public def Internal.formatFencedCodeBlock (info body : String) : String :=
   let body := if body.endsWith "\n" then (body.dropEnd 1).copy else body
   let fence := String.ofList (List.replicate (max 3 (maxBacktickRun body + 1)) '`')
-  let info := (Internal.attrTextString info).replace "`" "" |>.replace "\n" " " |>.trimAscii.copy
+  let info := info.replace "`" "" |>.replace "\n" " " |>.trimAscii.copy
   let header := if info.isEmpty then fence else fence ++ info
   header ++ "\n" ++ body ++ "\n" ++ fence
+
+private def renderMarkdownCodeBlock (info : Array MD4Lean.AttrText) (body : String) : String :=
+  Internal.formatFencedCodeBlock (Internal.attrTextString info) body
 
 private def prefixLines (firstPrefix restPrefix text : String) : String :=
   match text.splitOn "\n" with

@@ -29,30 +29,31 @@ private def isIdentifierCandidate (segment : String) : Bool :=
   | [] => false
   | first :: rest => isStart first && rest.all (fun character => isStart character || character.isDigit)
 
-private def qualifiedReferenceOffset (isSegment : String → Bool) (reference : String) : Nat := Id.run do
-  let segments := (reference.dropPrefix "::").toString.splitOn "::"
+private def qualifiedReferenceOffset (sep : String) (dropLeading? : Option String)
+    (isSegment : String → Bool) (reference : String) : Nat := Id.run do
+  let stripped := match dropLeading? with
+    | some p => (reference.dropPrefix p).toString
+    | none => reference
+  let segments := stripped.splitOn sep
   if segments.all isSegment then
     if let some last := segments.getLast? then
       return reference.utf8ByteSize - last.utf8ByteSize
   return 0
 
 private def rustReferenceOffset : String → Nat :=
-  qualifiedReferenceOffset fun segment => isIdentifierCandidate (segment.dropPrefix "r#").toString
+  qualifiedReferenceOffset "::" (some "::") fun segment =>
+    isIdentifierCandidate (segment.dropPrefix "r#").toString
 
 private def clangdReferenceOffset : String → Nat :=
-  qualifiedReferenceOffset isIdentifierCandidate
+  qualifiedReferenceOffset "::" (some "::") isIdentifierCandidate
 
 private def isLeanIdentifierSegment (segment : String) : Bool :=
   match segment.toList with
   | [] => false
   | first :: rest => Lean.isIdFirst first && rest.all Lean.isIdRest
 
-private def leanReferenceOffset (reference : String) : Nat := Id.run do
-  let segments := reference.splitOn "."
-  if segments.all isLeanIdentifierSegment then
-    if let some last := segments.getLast? then
-      return reference.utf8ByteSize - last.utf8ByteSize
-  return 0
+private def leanReferenceOffset : String → Nat :=
+  qualifiedReferenceOffset "." none isLeanIdentifierSegment
 
 private def validateNoBareCR (language text : String) : Except String Unit := do
   unless (text.splitOn "\r").drop 1 |>.all (·.startsWith '\n') do
@@ -71,9 +72,10 @@ structure ClangdConfig extends Config where
   backgroundIndex : Bool := false
   preamble : String := ""
 
-/-- Lean 4 server and overlay configuration. Set `document?` to analyze a fixed
-project member, or leave it `none` to open a virtual scratch file under
-`client.root` without writing to disk. -/
+/-- Lean 4 server and overlay configuration. Set `document?` to a fixed project
+member or stable virtual path (e.g. `some "_RosettaLive.lean"`) so persistent
+live sessions reuse one warm Lean file worker via `didChange`. Leave it `none`
+to open a fresh virtual scratch path per analysis without writing to disk. -/
 structure LeanConfig extends Config where
   document? : Option System.FilePath := none
   preamble : String := ""

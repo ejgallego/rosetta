@@ -2760,6 +2760,36 @@ private def leanProfileChecks : EIO ClientError Unit :=
       check (doc2.uri == doc1.uri && doc2.version > doc1.version &&
           b2Step.queries[0]?.any (fun q => q.localTargets == #["defs"]))
         "analyzeWithDocument did not update persistent overlay via didChange"
+      -- Focused query with default includeDefinitions := true preserves LSP definitions while filtering
+      -- bundle-localTargets to snapshots present in the returned bundle (passes Bundle.validate).
+      let bFocusDef ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+        {} (focusKey? := some refStep.key)
+      check (bFocusDef.requests.size == 1 && bFocusDef.requests[0]?.any (fun s =>
+          s.key == refStep.key &&
+          s.queries[0]?.any (fun q =>
+            (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
+            (match q.definitions with | .ok targets => !targets.isEmpty | _ => false) &&
+            q.localTargets.isEmpty)))
+        "focused analyzeWithDocument with default definitions did not preserve definitions / filter localTargets"
+      -- Focused query + includeDefinitions := false returns only the focused snapshot and skips definition RPCs.
+      let bFocus ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+        { includeDefinitions := false } (focusKey? := some refStep.key)
+      check (bFocus.requests.size == 1 && bFocus.requests[0]?.any (fun s =>
+          s.key == refStep.key &&
+          s.queries[0]?.any (fun q =>
+            (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
+            (match q.definitions with | .unsupported => true | _ => false) &&
+            q.localTargets.isEmpty)))
+        "focused analyzeWithDocument with includeDefinitions := false did not restrict snapshot/definitions"
+      check (← failsWith (analyzeWithDocument client persistentProfile #[defs] slot {} (focusKey? := some "missing"))
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "focus key 'missing'"
+          | _ => false))
+        "analyzeWithDocument accepted an unknown focusKey?"
+      -- Client.matchesConfig compares canonicalized root paths and rejects differing configs.
+      check (← client.matchesConfig profile.client) "Client.matchesConfig rejected matching config"
+      check (!(← client.matchesConfig { profile.client with timeoutMs := profile.client.timeoutMs + 1 }))
+        "Client.matchesConfig accepted mismatched timeoutMs"
       -- Wrong-client ownedRef is rejected before sending requests.
       Client.withSession profile.client fun otherClient => do
         check (← otherClient.isAlive) "fresh client should report isAlive = true"
