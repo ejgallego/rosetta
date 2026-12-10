@@ -281,10 +281,13 @@ filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
   (validating against absolute paths, backslashes, `.`/`..` segments, directory
   targets, and symlink escapes outside `client.config.root`).
 - `SourceTarget.definition reference extraLines` probes a reference through the
-  profile's `referenceEnvelope` and `textDocument/definition`, rejects self-hits
-  on the temporary probe overlay, and opens the target file (including external
-  library/toolchain sources) covering full lines
-  `[target.range.start.line, target.range.end.line + extraLines]`.
+  profile's `referenceEnvelope` and `textDocument/definition` inside the
+  context's single composed overlay (sharing chapter-local scope from preceding
+  authored `Request`s while omitting probe-only diagnostics from
+  `generatedDiagnostics`), rejects self-hits on the composed overlay (including
+  canonical symlink aliases), validates the server's returned range, and opens
+  the target file (including external library/toolchain sources) covering full
+  lines `[target.range.start.line, min (target.range.end.line + extraLines) lastLine]`.
 
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
@@ -602,9 +605,11 @@ inspecting bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
 (which also sanitizes `bundle.excerpts`),
 which also sanitize `diagnostic.relatedInformation` messages (preserving their
 structured locations) and re-serialize Markdown hovers as sanitized CommonMark.
-For path-sanitized `<basename>:<1-based line>` display strings (handling Unix,
-`file://`, Windows drive, UNC, and percent-encoded URIs safely before splitting
-separators), use `formatUriLocation?`, `formatDefinitionTarget?`, and
+For path-sanitized `<basename>:<1-based line>` display strings from `file:` URIs
+(ignoring non-`file:` schemes, UTF-8 percent-decoding `%XX` before splitting `/`
+and `\` so Windows `%5C` and UNC paths work across platforms, and rejecting
+empty, `.`, `..`, `:`-containing, and control-character basenames), use
+`formatUriLocation?`, `formatDefinitionTarget?`, and
 `formatSnapshotDefinitionLocation?` (which skips queries with non-empty
 `localTargets` so synthetic scratch overlay paths are never surfaced).
 

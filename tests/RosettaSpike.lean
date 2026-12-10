@@ -2950,7 +2950,7 @@ private def leanProfileChecks : EIO ClientError Unit :=
           natAddSnap.snapshot.range.end.line ≥ natAddSnap.snapshot.range.start.line &&
           (match natAddSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false))
         s!"Lean .definition Nat.add excerpt mismatch: {(toJson natAddSnap).compress}"
-      -- A definition resolving to the temporary probe overlay itself is rejected.
+      -- A definition resolving to the composed overlay itself (preamble or authored lspCode) is rejected.
       let selfProfile ← leanProfile "lean" {
         client := baseClient, readinessTimeoutMs := 60000
         preamble := "def rosetta_probe_self : Nat := 0" }
@@ -2959,9 +2959,33 @@ private def leanProfileChecks : EIO ClientError Unit :=
         target := .definition "rosetta_probe_self" 0 }
       check (← failsWith (analyzeWithClient client selfProfile #[] {} #[exSelf])
         (fun error => match error with
-          | .invalidInput msg => msg.contains "temporary probe overlay"
+          | .invalidInput msg => msg.contains "composed analysis overlay"
           | _ => false))
-        "captureExcerpt allowed a definition resolving to the temporary probe overlay"
+        "captureExcerpt allowed a definition resolving to the composed overlay"
+      -- Composed scope: .definition sees chapter-local `open Nat` from authored lspCode
+      -- while rejecting self-hits to authored declarations and keeping generatedDiagnostics clean.
+      let bareProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000 }
+      let openNatReq := req "open-nat" .code "open Nat\ndef localStep (n : Nat) : Nat := succ n\n"
+      let exScopedAdd : SourceExcerptRequest := {
+        key := "ex-scoped-succ", context := "lean"
+        target := .definition "succ" 1 }
+      let scopedBundle ← analyzeWithClient client bareProfile #[openNatReq]
+        { maxQueriesPerCodeBlock := 0 } #[exScopedAdd]
+      let scopedAddSnap ← EIO.ofExcept <| (scopedBundle.findExcerpt exScopedAdd).mapError ClientError.invalidInput
+      check (scopedAddSnap.snapshot.text.contains "succ" &&
+          scopedBundle.requests.size == 1 &&
+          scopedBundle.contexts[0]?.any (·.generatedDiagnostics.isEmpty))
+        s!"composed-scope .definition excerpt mismatch or leaked probe diagnostic: {(toJson scopedBundle).compress}"
+      let exAuthoredSelf : SourceExcerptRequest := {
+        key := "ex-authored-self", context := "lean"
+        target := .definition "localStep" 0 }
+      check (← failsWith (analyzeWithClient client bareProfile #[openNatReq]
+          { maxQueriesPerCodeBlock := 0 } #[exAuthoredSelf])
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "composed analysis overlay"
+          | _ => false))
+        "composed-scope .definition allowed resolving to an authored lspCode declaration"
       if let some current ← slot.get then
         current.close
         slot.set none
@@ -3110,6 +3134,7 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       ("probe_alias", toJson #[mkLoc probeAliasUri 0 0 0 4]),
       ("oob_line", toJson #[mkLoc threeUri 100 0 100 4]),
       ("near_eof", toJson #[mkLoc threeUri 1 0 1 8]),
+      ("line_zero", toJson #[mkLoc threeUri 0 0 0 9]),
       ("fifo_def", toJson #[mkLoc fifoUri 0 0 0 1])]
     let defProfile : ContextProfile := {
       key := "defctx", languageId := "mock"
@@ -3122,19 +3147,35 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       -- Symlink alias pointing to the active probe file must be rejected as a self-hit.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-alias", context := "defctx", target := .definition "probe_alias" 0 }])
-        (fun err => match err with | .invalidInput msg => msg.contains "temporary probe overlay" | _ => false))
+        (fun err => match err with | .invalidInput msg => msg.contains "composed analysis overlay" | _ => false))
         "symlink alias of probe overlay bypassed self-hit check"
       -- Server returning line 100 of a 3-line file must fail with ClientError.protocol, not save the last line.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-oob", context := "defctx", target := .definition "oob_line" 0 }])
         (fun err => err matches .protocol _))
         "out-of-bounds server definition line was silently clamped instead of rejected"
-      -- Valid definition near EOF clamps extraLines cleanly to EOF.
-      let okDef ← analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
-        #[{ key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }]
-      let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }).mapError ClientError.invalidInput
-      check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8)
-        s!"valid definition with extraLines near EOF mismatch: {(toJson eofSnap).compress}"
+      -- Multiple .definition excerpts plus an authored request batch into ONE overlay open.
+      let probeUri := (System.Uri.pathToUri (← IO.FS.realPath probeReal) : String)
+      let beforeState ← client.request "test/analysis-state" .null
+      let beforeOpens := ((beforeState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]).filter
+        (fun ev => ev == #["textDocument/didOpen", probeUri]) |>.size
+      let authoredReq : Request := {
+        key := "a-req", context := "defctx", kind := .code, text := "def x\n"
+        origins := #[⟨"authored:///a", 0, 0⟩, ⟨"authored:///a", 1, 0⟩] }
+      let batchEx1 : SourceExcerptRequest := { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }
+      let batchEx2 : SourceExcerptRequest := { key := "d-z", context := "defctx", target := .definition "line_zero" 0 }
+      let okDef ← analyzeWithClient client defProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 }
+        #[batchEx1, batchEx2]
+      let afterState ← client.request "test/analysis-state" .null
+      let afterOpens := ((afterState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]).filter
+        (fun ev => ev == #["textDocument/didOpen", probeUri]) |>.size
+      check (afterOpens - beforeOpens == 1)
+        s!"batched .definition excerpts opened the overlay {afterOpens - beforeOpens} times instead of once"
+      let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx1).mapError ClientError.invalidInput
+      let zeroSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx2).mapError ClientError.invalidInput
+      check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8 &&
+          zeroSnap.snapshot.text == "line zero" && zeroSnap.snapshot.range == range 0 0 0 9)
+        s!"batched .definition excerpts mismatch: {(toJson okDef).compress}"
       -- Non-regular FIFO target must fail immediately without blocking in readSource.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])

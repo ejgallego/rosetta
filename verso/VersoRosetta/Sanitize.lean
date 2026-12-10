@@ -264,10 +264,11 @@ public def sanitizeBundle (bundle : Bundle) : Bundle :=
     excerpts := bundle.excerpts.map fun excerpt =>
       { excerpt with snapshot := sanitizeSourceSnapshot excerpt.snapshot } }
 
-/-- Format a URI or filesystem path and 0-based LSP line number as a path-sanitized
-`<basename>:<1-based line>` display string, returning `none` if no safe basename exists. -/
+/-- Format a `file:` URI and 0-based LSP line number as a path-sanitized
+`<basename>:<1-based line>` display string, returning `none` for non-`file:` URIs
+or when no safe basename exists. -/
 public def formatUriLocation? (uri : String) (line0 : Nat) : Option String :=
-  (Internal.sanitizedUriBasename? uri).map fun base => s!"{base}:{line0 + 1}"
+  (Internal.sanitizedFileUriBasename? uri).map fun base => s!"{base}:{line0 + 1}"
 
 /-- Format a `DefinitionTarget` as a path-sanitized `<basename>:<1-based line>` string
 using its `selectionRange` start line. -/

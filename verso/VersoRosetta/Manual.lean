@@ -522,8 +522,8 @@ def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax)
 
 /-- Build a relocatable `SourceExcerptRequest` targeting an existing workspace or
 external library symbol, file slice, or definition without starting a prover. -/
-def pendingSourceExcerpt (context : String) (target : SourceTarget)
-    (key? : Option String := none) : DocElabM SourceExcerptRequest := do
+def pendingSourceExcerpt [Monad m] [MonadError m] (context : String) (target : SourceTarget)
+    (key? : Option String := none) : m SourceExcerptRequest := do
   if let .error msg := target.validate then
     throwError msg
   let key := match key? with
@@ -590,40 +590,51 @@ def lspRef : RoleExpanderOf CodeConfig
 
 /-- Transform extension children as well as ordinary blocks. Other extensions'
 opaque JSON is left alone; nested document data requires its own explicit hook. -/
-private partial def mapPartM [Monad m] [MonadExceptOf String m] (f : Payload → m Payload)
-    (part : Part Manual) (onExcerpt : SourceExcerptPayload → m SourceExcerptPayload := pure) :
+private partial def mapPartM [Monad m] [MonadExceptOf String m]
+    (part : Part Manual)
+    (onPayload? : Option (Payload → m Payload) := none)
+    (onExcerpt? : Option (SourceExcerptPayload → m SourceExcerptPayload) := none) :
     m (Part Manual) := do
   let onInline := fun (recurse : Verso.Doc.Inline Manual → m (Verso.Doc.Inline Manual))
       (container : Verso.Genre.Manual.Inline) (children : Array (Verso.Doc.Inline Manual)) => do
-    let container ← if container.name == ``Inline.lspReference then
-        let payload ← match fromJson? (α := Payload) container.data with
-          | .ok payload => pure payload
-          | .error message => throw message
-        let payload ← f payload
-        pure { container with data := toJson payload }
-      else pure container
+    let container ← match onPayload? with
+      | some f =>
+        if container.name == ``Inline.lspReference then
+          let payload ← match fromJson? (α := Payload) container.data with
+            | .ok payload => pure payload
+            | .error message => throw message
+          let payload ← f payload
+          pure { container with data := toJson payload }
+        else pure container
+      | none => pure container
     return Verso.Doc.Inline.other container (← children.mapM recurse)
   let onBlock := fun (_ : Verso.Doc.Inline Manual → m (Verso.Doc.Inline Manual))
       (recurse : Verso.Doc.Block Manual → m (Verso.Doc.Block Manual))
       (container : Verso.Genre.Manual.Block) (children : Array (Verso.Doc.Block Manual)) => do
     let container ← if container.name == ``Block.lspCode then
-        let payload ← match fromJson? (α := Payload) container.data with
-          | .ok payload => pure payload
-          | .error message => throw message
-        let payload ← f payload
-        pure { container with data := toJson payload }
+        match onPayload? with
+        | some f =>
+          let payload ← match fromJson? (α := Payload) container.data with
+            | .ok payload => pure payload
+            | .error message => throw message
+          let payload ← f payload
+          pure { container with data := toJson payload }
+        | none => pure container
       else if container.name == ``Block.lspSource then
-        let payload ← match fromJson? (α := SourceExcerptPayload) container.data with
-          | .ok payload => pure payload
-          | .error message => throw message
-        let payload ← onExcerpt payload
-        pure { container with data := toJson payload }
+        match onExcerpt? with
+        | some g =>
+          let payload ← match fromJson? (α := SourceExcerptPayload) container.data with
+            | .ok payload => pure payload
+            | .error message => throw message
+          let payload ← g payload
+          pure { container with data := toJson payload }
+        | none => pure container
       else pure container
     return Verso.Doc.Block.other container (← children.mapM recurse)
   return { part with
     title := ← part.title.mapM (·.rewriteOtherM onInline)
     content := ← part.content.mapM (·.rewriteOtherM onInline onBlock)
-    subParts := ← part.subParts.mapM (mapPartM f · onExcerpt) }
+    subParts := ← part.subParts.mapM (mapPartM · onPayload? onExcerpt?) }
 
 private def canonicalSourcePath (path : System.FilePath) : ExceptT String IO System.FilePath := do
   match ← (IO.FS.realPath path).toBaseIO with
@@ -658,18 +669,19 @@ canonicalizes it, and verifies that its on-disk content matches the compiled has
 The returned resolver performs no filesystem IO. -/
 def resolveModuleSourcesWith (locate : AuthoredSource → ExceptT String IO System.FilePath)
     (part : Part Manual) : ExceptT String IO SourceResolver := do
-  let action := mapPartM (m := StateT (Std.HashMap Name AuthoredSource) (Except String)) (fun payload => do
-    if let some src := payload.intent.source? then
-      validateAuthoredSource src
-      let recorded ← get
-      if let some expected := recorded[src.module]? then
-        if expected.contentHash != src.contentHash then
-          throw s!"conflicting authored source hash for {src.module}"
-        unless expected == src do
-          throw s!"conflicting authored source metadata for {src.module}"
-      else
-        set (recorded.insert src.module src)
-    return payload) part
+  let action := mapPartM (m := StateT (Std.HashMap Name AuthoredSource) (Except String)) part
+    (onPayload? := some fun payload => do
+      if let some src := payload.intent.source? then
+        validateAuthoredSource src
+        let recorded ← get
+        if let some expected := recorded[src.module]? then
+          if expected.contentHash != src.contentHash then
+            throw s!"conflicting authored source hash for {src.module}"
+          unless expected == src do
+            throw s!"conflicting authored source metadata for {src.module}"
+        else
+          set (recorded.insert src.module src)
+      return payload)
   let (_, expectedSources) ← action.run {}
   let mut sources : Std.HashMap Name String := {}
   for (mod, src) in expectedSources.toArray do
@@ -730,16 +742,17 @@ def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual)
 
 /-- Resolve compiled authored modules using the current source lookup. -/
 def collect (resolveSource : SourceResolver) (part : Part Manual) : Except String (Array Request) := do
-  let action := mapPartM (m := StateT (Array Request) (Except String)) (fun payload => do
-    let request ← payload.toRequest resolveSource
-    modify (·.push request)
-    return payload) part
+  let action := mapPartM (m := StateT (Array Request) (Except String)) part
+    (onPayload? := some fun payload => do
+      let request ← payload.toRequest resolveSource
+      modify (·.push request)
+      return payload)
   return (← action.run #[]).2
 
 /-- Collect all compiled `Block.lspSource` excerpt requests from a Manual part in document order. -/
 def collectExcerpts (part : Part Manual) : Except String (Array SourceExcerptRequest) := do
-  let action := mapPartM (m := StateT (Array SourceExcerptRequest) (Except String)) pure part
-    (onExcerpt := fun payload => do
+  let action := mapPartM (m := StateT (Array SourceExcerptRequest) (Except String)) part
+    (onExcerpt? := some fun payload => do
       let req := payload.intent
       req.target.validate
       modify (·.push req)
@@ -773,8 +786,8 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
     fun map snapshot => map.insert snapshot.key snapshot
   let byExcerptKey := bundle.excerpts.foldl (init := ({} : Std.HashMap String SourceExcerptSnapshot))
     fun map excerpt => map.insert excerpt.key excerpt
-  let action := mapPartM (m := StateT EnrichState (Except String))
-    (fun payload => do
+  let action := mapPartM (m := StateT EnrichState (Except String)) part
+    (onPayload? := some fun payload => do
       let request ← payload.toRequest resolveSource
       let st ← get
       if let some previous := st.seenRequests[request.key]? then
@@ -789,8 +802,7 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
       unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
       let links := resolveQueryExternalLinks snapshot.queries externalLink
       return Payload.analyzed payload.intent snapshot links)
-    part
-    (onExcerpt := fun payload => do
+    (onExcerpt? := some fun payload => do
       let req := payload.intent
       req.target.validate
       let st ← get

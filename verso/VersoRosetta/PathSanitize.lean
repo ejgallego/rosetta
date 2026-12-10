@@ -309,22 +309,6 @@ private def percentDecodeUtf8? (text : String) : Option String := Id.run do
     i := i + 1
   return String.fromUTF8? out
 
-private def uriSchemeEnd? (raw : String) : Option String.Pos.Raw := Id.run do
-  let some (first, next) := peek? raw 0 | return none
-  if !first.isAlpha then return none
-  let mut j := next
-  let mut len := 1
-  while !j.atEnd raw do
-    let c := j.get raw
-    if c.isAlpha || c.isDigit || c == '+' || c == '.' || c == '-' then
-      j := j.next raw
-      len := len + 1
-    else break
-  if len < 2 then return none
-  match peek? raw j with
-  | some (':', afterColon) => return some afterColon
-  | _ => return none
-
 private def stripUriQueryFragment (text : String) : String := Id.run do
   let mut p : String.Pos.Raw := 0
   while !p.atEnd text do
@@ -334,23 +318,22 @@ private def stripUriQueryFragment (text : String) : String := Id.run do
     p := p.next text
   return text
 
-/-- Extract a safe, path-sanitized filename from a URI or filesystem path.
-For URIs (RFC 3986 schemes of length ≥ 2), strips query/fragment and scheme/authority,
-and UTF-8 percent-decodes `%XX` sequences *before* splitting on `/` and `\` so encoded
-path separators cannot smuggle host directory segments. Rejects empty segments, `.`, `..`,
-bare Windows drive letters, and control characters. -/
-public def sanitizedUriBasename? (raw : String) : Option String := do
-  let decoded ← match uriSchemeEnd? raw with
-    | some afterScheme =>
-      let rest := stripUriQueryFragment (String.Pos.Raw.extract raw afterScheme raw.rawEndPos)
-      let uriPath ← if let some afterSlashes := rest.dropPrefix? "//" then
-          -- Skip authority (`//host/path` or `///path`); an authority with no path yields none.
-          let tail := afterSlashes.dropWhile (fun c => c != '/' && c != '\\')
-          guard (!tail.isEmpty)
-          pure tail.copy
-        else pure rest
-      percentDecodeUtf8? uriPath
-    | none => pure raw
+/-- Extract a safe, path-sanitized filename from a `file:` URI (ignoring non-`file:`
+schemes and raw non-URI strings). Strips query/fragment and authority (`//host`),
+UTF-8 percent-decodes `%XX` sequences *before* splitting on `/` and `\` so encoded
+separators (including Windows `%5C` paths on Linux) cannot smuggle host directory
+segments, and rejects empty, `.`, `..`, `:`-containing basenames, invalid UTF-8, and
+C0/DEL/C1 control characters. -/
+public def sanitizedFileUriBasename? (raw : String) : Option String := do
+  guard ((raw.take 5).copy.toLower == "file:")
+  let rest := stripUriQueryFragment (raw.drop 5).copy
+  let uriPath ← if let some afterSlashes := rest.dropPrefix? "//" then
+      -- Skip authority (`//host/path` or `///path`); an authority with no path yields none.
+      let tail := afterSlashes.dropWhile (fun c => c != '/' && c != '\\')
+      guard (!tail.isEmpty)
+      pure tail.copy
+    else pure rest
+  let decoded ← percentDecodeUtf8? uriPath
   if decoded.isEmpty then failure
   let lastChar := (decoded.rawEndPos.prev decoded).get decoded
   if lastChar == '/' || lastChar == '\\' then failure
@@ -360,13 +343,8 @@ public def sanitizedUriBasename? (raw : String) : Option String := do
     let c := prev.get decoded
     if c == '/' || c == '\\' then break
     basePos := prev
-  let mut base := String.Pos.Raw.extract decoded basePos decoded.rawEndPos
-  -- Strip any leading Windows drive prefix (`C:` or `C:foo.lean`).
-  if let some (c0, p1) := peek? base 0 then
-    if let some (c1, p2) := peek? base p1 then
-      if c0.isAlpha && c1 == ':' then
-        base := String.Pos.Raw.extract base p2 base.rawEndPos
-  guard (!base.isEmpty && base != "." && base != "..")
+  let base := String.Pos.Raw.extract decoded basePos decoded.rawEndPos
+  guard (!base.isEmpty && base != "." && base != ".." && !base.contains ':')
   guard (!base.any fun c => c.toNat < 0x20 || (0x7f ≤ c.toNat && c.toNat ≤ 0x9f))
   return base
 

@@ -544,5 +544,6 @@ spans for live editor integrations and custom Verso extensions.
   `sanitizeBundle`.
 - `VersoRosetta.Sanitize` adds `formatUriLocation?`, `formatDefinitionTarget?`,
   and `formatSnapshotDefinitionLocation?` for safe `<basename>:<line>` provenance
-  display (percent-decoding URIs before separator splitting and suppressing
-  synthetic scratch overlay targets when `localTargets` is non-empty).
+  display from `file:` URIs (ignoring non-`file:` schemes, percent-decoding before
+  separator splitting, rejecting `:` and control characters in basenames, and
+  suppressing synthetic scratch overlay targets when `localTargets` is non-empty).

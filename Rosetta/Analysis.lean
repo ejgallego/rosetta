@@ -84,14 +84,22 @@ private structure Placement where
   request : Request
   reference? : Option (Lsp.Position × Lsp.Range)
 
+private structure ProbePlacement where
+  excerpt : SourceExcerptRequest
+  reference : String
+  position : Lsp.Position
+
 private structure PreparedContext where
   profile : ContextProfile
   document : System.FilePath
   projection : Projection
   placements : Array Placement
+  probes : Array ProbePlacement := #[]
+  probeRegion? : Option (Nat × Nat) := none
 
 private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
-    (requests : Array Request) : Except String PreparedContext := do
+    (requests : Array Request) (defExcerpts : Array SourceExcerptRequest := #[]) :
+    Except String PreparedContext := do
   let mut pieces := #[.generated overlay.preamble]
   let mut offset := overlay.preamble.utf8ByteSize
   let mut pending : Array (Request × Option (Nat × Lsp.Range)) := #[]
@@ -118,6 +126,26 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
       uri := request.key, source := sourceIndex, range })
     pieces := pieces.push (.generated (suffix ++ "\n"))
     offset := offset + request.text.utf8ByteSize + suffix.utf8ByteSize + 1
+  let probesStart := offset
+  let mut pendingProbes : Array (SourceExcerptRequest × String × Nat) := #[]
+  for excerpt in defExcerpts do
+    excerpt.target.validate
+    let .definition reference _ := excerpt.target
+      | throw "internal error: expected definition source excerpt"
+    profile.validateSource reference
+    let (beforeText, suffix) := profile.referenceEnvelope referenceIndex
+    referenceIndex := referenceIndex + 1
+    let bodyOffset := profile.referenceQueryOffset reference
+    unless bodyOffset < reference.utf8ByteSize do
+      throw "reference query offset is outside its text"
+    unless (reference.pos? ⟨bodyOffset⟩).isSome do
+      throw "reference query offset is inside a UTF-8 character"
+    let probeOffset := offset + beforeText.utf8ByteSize + bodyOffset
+    let probeText := beforeText ++ reference ++ suffix ++ "\n"
+    pieces := pieces.push (.generated probeText)
+    offset := offset + probeText.utf8ByteSize
+    pendingProbes := pendingProbes.push (excerpt, reference, probeOffset)
+  let probeRegion? := if pendingProbes.isEmpty then none else some (probesStart, offset)
   let projection ← compose (pieces.push (.generated overlay.postamble))
   let placements ← pending.mapM fun (request, reference?) => do
     let reference? ← reference?.mapM fun (offset, range) => do
@@ -125,12 +153,17 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
         | throw "reference query offset is not an LSP character boundary"
       pure (position, range)
     return { request, reference? }
-  return { profile, document := overlay.document, projection, placements }
+  let probes ← pendingProbes.mapM fun (excerpt, reference, probeOffset) => do
+    let some position := projection.position? probeOffset
+      | throw "reference query offset is not an LSP character boundary"
+    return { excerpt, reference, position }
+  return { profile, document := overlay.document, projection, placements, probes, probeRegion? }
 
-private def prepareContext (profile : ContextProfile) (requests : Array Request) :
+private def prepareContext (profile : ContextProfile) (requests : Array Request)
+    (defExcerpts : Array SourceExcerptRequest := #[]) :
     EIO ClientError PreparedContext := do
   let overlay ← profile.overlay
-  EIO.ofExcept <| (prepare profile overlay requests).mapError ClientError.invalidInput
+  EIO.ofExcept <| (prepare profile overlay requests defExcerpts).mapError ClientError.invalidInput
 
 private def attempt (action : EIO ClientError α) : EIO ClientError (Outcome α) := do
   try return .ok (← action)
@@ -183,7 +216,8 @@ private structure ProjectedEvidence where
   spans : Std.HashMap String (List (SemanticSpan × Lsp.Position)) := {}
 
 private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projection : Projection)
-    (diagnostic : Lsp.Diagnostic) : Except String ProjectedEvidence := do
+    (diagnostic : Lsp.Diagnostic) (ignoreGeneratedRange? : Option (Nat × Nat) := none) :
+    Except String ProjectedEvidence := do
   let (normalized, mapped) ← projection.mapServerRange diagnostic.range
   let fullMapped? ← diagnostic.fullRange?.mapM projection.mapServerRange
   let mut diagnostics := result.diagnostics
@@ -197,7 +231,11 @@ private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projec
         else none
       | none => none
     diagnostics := prependFor diagnostics location.uri { diagnostic with range := location.range, fullRange? }
-  let generatedDiagnostics := if mapped.containsGenerated || mapped.locations.isEmpty then
+  let inIgnoredProbe := match ignoreGeneratedRange?, projection.sourceIndex.byteRange? normalized with
+    | some (probeStart, probeEnd), some (diagStart, diagStop) =>
+      mapped.locations.isEmpty && probeStart ≤ diagStart && diagStop ≤ probeEnd && diagStart < probeEnd
+    | _, _ => false
+  let generatedDiagnostics := if !inIgnoredProbe && (mapped.containsGenerated || mapped.locations.isEmpty) then
     { diagnostic with range := normalized, fullRange? := fullMapped?.map (·.1) } :: result.generatedDiagnostics
   else result.generatedDiagnostics
   return { result with diagnostics, generatedDiagnostics }
@@ -232,12 +270,14 @@ private def collectTokens (document : Document) (index : SourceIndex) (options :
       (sourceIndex? := some index)
 
 private def projectEvidence (projection : Projection) (tokens : Outcome (Array SemanticSpan))
-    (diagnostics : Array Lsp.Diagnostic) (options : AnalysisOptions) (clip? : Option Lsp.Range := none) :
+    (diagnostics : Array Lsp.Diagnostic) (options : AnalysisOptions) (clip? : Option Lsp.Range := none)
+    (ignoreGeneratedRange? : Option (Nat × Nat) := none) :
     EIO ClientError ProjectedEvidence := do
   let mut projected : ProjectedEvidence := {}
   for diagnostic in diagnostics do
     options.checkCancelled
-    projected ← EIO.ofExcept <| (projected.addDiagnostic projection diagnostic).mapError ClientError.protocol
+    projected ← EIO.ofExcept <|
+      (projected.addDiagnostic projection diagnostic ignoreGeneratedRange?).mapError ClientError.protocol
   if let .ok spans := tokens then
     for span in spans do
       options.checkCancelled
@@ -273,13 +313,15 @@ private def queryTokens (document : Document) (caps : Json) (projection? : Optio
 private def analyzePreparedDocument (client : Client) (document : Document)
     (prepared : PreparedContext) (options : AnalysisOptions)
     (focusKey? : Option String := none) :
-    EIO ClientError (Array RequestSnapshot × ContextObservation) := do
-  let ⟨profile, _, projection, placements⟩ := prepared
+    EIO ClientError (Array RequestSnapshot × ContextObservation × Std.HashMap String DefinitionTarget) := do
+  let ⟨profile, _, projection, placements, probes, probeRegion?⟩ := prepared
   options.checkCancelled
   let evidence ← profile.collectDiagnostics document options.cancel?
   let caps ← client.capabilities
-  let tokens ← collectTokens document projection.sourceIndex options (some evidence)
+  let tokens ← if placements.isEmpty then pure (.ok #[])
+    else collectTokens document projection.sourceIndex options (some evidence)
   let projected ← projectEvidence projection tokens evidence.diagnostics options
+    (ignoreGeneratedRange? := probeRegion?)
   let mut snapshots := #[]
   for placement in placements do
     options.checkCancelled
@@ -294,6 +336,26 @@ private def analyzePreparedDocument (client : Client) (document : Document)
       key := request.key, context := request.context, kind := request.kind, text := request.text
       languageId := document.languageId, tokens := projectedTokens tokens spans, queries
       diagnostics := projected.diagnosticsFor request.key }
+  let mut resolvedDefs : Std.HashMap String DefinitionTarget := {}
+  if !probes.isEmpty then
+    unless supports caps "definitionProvider" do
+      throw <| ClientError.unsupported "textDocument/definition"
+    let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
+    for probe in probes do
+      options.checkCancelled
+      let targets ← document.definitions probe.position timeoutMs options.cancel?
+      let #[target] := targets
+        | throw <| ClientError.invalidInput
+            s!"expected unique definition for '{probe.reference}', got {targets.size}"
+      let isOverlaySelf ← if sameDocumentUri target.uri document.uri then
+          pure true
+        else do
+          let targetDoc? ← client.document? target.uri
+          pure (targetDoc?.any fun d => d.uri == document.uri && d.version == document.version)
+      if isOverlaySelf then
+        throw <| ClientError.invalidInput
+          s!"definition for '{probe.reference}' resolved to composed analysis overlay"
+      resolvedDefs := resolvedDefs.insert probe.excerpt.key target
   options.checkCancelled
   -- Verify the document version is still admitted (guards against concurrent edits/closes
   -- when collectDiagnostics supplied tokens directly and no later document RPC ran).
@@ -301,11 +363,12 @@ private def analyzePreparedDocument (client : Client) (document : Document)
   return (snapshots, {
     key := profile.key, languageId := profile.languageId,
     diagnosticCoverage := evidence.coverage, completion := evidence.completion,
-    provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray })
+    provenance := profile.provenance, generatedDiagnostics := projected.generatedDiagnostics.reverse.toArray },
+    resolvedDefs)
 
 private def analyzeContext (client : Client) (prepared : PreparedContext) (options : AnalysisOptions) :
-    EIO ClientError (Array RequestSnapshot × ContextObservation) := do
-  let ⟨profile, path, projection, _⟩ := prepared
+    EIO ClientError (Array RequestSnapshot × ContextObservation × Std.HashMap String DefinitionTarget) := do
+  let ⟨profile, path, projection, _, _, _⟩ := prepared
   options.checkCancelled
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
@@ -376,57 +439,43 @@ def snapshotSymbol (client : Client) (languageId name : String) (container? : Op
   let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
   return (symbol, ← snapshotLocation client languageId symbol options collectDiagnostics?)
 
-private def uniqueRequests (requests : Array Request) (options : AnalysisOptions) :
-    EIO ClientError (Array Request) := do
+private def uniqueByKey [BEq α] (items : Array α) (keyOf : α → String) (label : String)
+    (validate : α → Except String Unit) (options : AnalysisOptions) : EIO ClientError (Array α) := do
   let mut unique := #[]
-  let mut seen : Std.HashMap String Request := {}
-  for request in requests do
+  let mut seen : Std.HashMap String α := {}
+  for item in items do
     options.checkCancelled
-    if let some previous := seen[request.key]? then
-      unless previous == request do throw <| ClientError.invalidInput s!"conflicting request identity: {request.key}"
+    EIO.ofExcept <| (validate item).mapError ClientError.invalidInput
+    let key := keyOf item
+    if let some previous := seen[key]? then
+      unless previous == item do throw <| ClientError.invalidInput s!"conflicting {label} identity: {key}"
     else
-      seen := seen.insert request.key request
-      unique := unique.push request
+      seen := seen.insert key item
+      unique := unique.push item
   return unique
+
+private def uniqueRequests (requests : Array Request) (options : AnalysisOptions) :
+    EIO ClientError (Array Request) :=
+  uniqueByKey requests (·.key) "request" (fun _ => pure ()) options
 
 private def uniqueExcerpts (excerpts : Array SourceExcerptRequest) (options : AnalysisOptions) :
-    EIO ClientError (Array SourceExcerptRequest) := do
-  let mut unique := #[]
-  let mut seen : Std.HashMap String SourceExcerptRequest := {}
-  for excerpt in excerpts do
-    options.checkCancelled
-    EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
-    if let some previous := seen[excerpt.key]? then
-      unless previous == excerpt do
-        throw <| ClientError.invalidInput s!"conflicting source excerpt identity: {excerpt.key}"
-    else
-      seen := seen.insert excerpt.key excerpt
-      unique := unique.push excerpt
-  return unique
-
-private def validateExcerptForProfile (profile : ContextProfile) (excerpt : SourceExcerptRequest) :
-    EIO ClientError Unit := do
-  EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
-  match excerpt.target with
-  | .definition reference _ =>
-    EIO.ofExcept <| (profile.validateSource reference).mapError ClientError.invalidInput
-    let bodyOffset := profile.referenceQueryOffset reference
-    unless bodyOffset < reference.utf8ByteSize do
-      throw <| ClientError.invalidInput "reference query offset is outside its text"
-    unless (reference.pos? ⟨bodyOffset⟩).isSome do
-      throw <| ClientError.invalidInput "reference query offset is inside a UTF-8 character"
-  | _ => pure ()
+    EIO ClientError (Array SourceExcerptRequest) :=
+  uniqueByKey excerpts (·.key) "source excerpt" (·.target.validate) options
 
 private def isWithinRoot (root file : System.FilePath) : Bool :=
   let parts := root.components
   let parts := if parts.getLast? == some "" then parts.dropLast else parts
   parts.isPrefixOf file.components
 
+private def isDefinitionExcerpt (excerpt : SourceExcerptRequest) : Bool :=
+  excerpt.target matches .definition ..
+
 private def captureExcerpt (client : Client) (profile : ContextProfile)
-    (excerpt : SourceExcerptRequest) (options : AnalysisOptions) :
+    (excerpt : SourceExcerptRequest) (resolvedDefs : Std.HashMap String DefinitionTarget)
+    (options : AnalysisOptions) :
     EIO ClientError SourceExcerptSnapshot := do
   options.checkCancelled
-  validateExcerptForProfile profile excerpt
+  EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
   let collect? := profile.collectSourceDiagnostics?
   let snapshot ← match excerpt.target with
     | .symbol name container? =>
@@ -441,11 +490,6 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         | .error err => throw <| ClientError.io err
       unless isWithinRoot client.config.root canonical do
         throw <| ClientError.invalidInput s!"source excerpt path escapes workspace root: {relPath}"
-      match ← canonical.metadata.toBaseIO with
-      | .ok m =>
-        unless m.type == .file do
-          throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
-      | .error err => throw <| ClientError.io err
       let uri := (System.Uri.pathToUri canonical : String)
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled
@@ -453,40 +497,9 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         match range? with
         | some r => snapshotRange doc r options evidence?
         | none => snapshotDocument doc options evidence?
-    | .definition reference extraLines =>
-      let probeReq : Request := {
-        key := excerpt.key, context := profile.key, kind := .reference, text := reference
-        origins := #[⟨"excerpt:///probe", 0, 0⟩] }
-      let prepared ← prepareContext profile #[probeReq]
-      let some placement := prepared.placements[0]?
-        | throw <| ClientError.protocol "missing probe placement"
-      let some (position, _) := placement.reference?
-        | throw <| ClientError.protocol "missing probe reference position"
-      let path := if prepared.document.isAbsolute then prepared.document
-        else client.config.root / prepared.document
-      let probeUri := (System.Uri.pathToUri path : String)
-      let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
-      let target ← client.withDocument probeUri profile.languageId prepared.projection.text fun doc => do
-        options.checkCancelled
-        discard <| profile.collectDiagnostics doc options.cancel?
-        options.checkCancelled
-        let caps ← client.capabilities
-        unless supports caps "definitionProvider" do
-          throw <| ClientError.unsupported "textDocument/definition"
-        let targets ← doc.definitions position timeoutMs options.cancel?
-        let #[target] := targets
-          | throw <| ClientError.invalidInput
-              s!"expected unique definition for '{reference}', got {targets.size}"
-        let isProbeSelf ← if sameDocumentUri target.uri doc.uri then
-            pure true
-          else do
-            let targetDoc? ← client.document? target.uri
-            pure (targetDoc?.any fun d => d.uri == doc.uri && d.version == doc.version)
-        if isProbeSelf then
-          throw <| ClientError.invalidInput
-            s!"definition for '{reference}' resolved to temporary probe overlay"
-        return target
-      options.checkCancelled
+    | .definition _ extraLines =>
+      let some target := resolvedDefs[excerpt.key]?
+        | throw <| ClientError.protocol s!"missing resolved definition target for excerpt: {excerpt.key}"
       client.withSourceDocument target.uri profile.languageId fun doc => do
         options.checkCancelled
         let docIndex := SourceIndex.ofString (← doc.text)
@@ -531,24 +544,24 @@ private def prepareFullPlan (profiles : Array ContextProfile) (requests : Array 
       | throw <| ClientError.invalidInput s!"expected one profile for context {context}"
     let ctxReqs := (reqGroups[context]?.getD []).reverse.toArray
     let ctxExcerpts := (excerptGroups[context]?.getD []).reverse.toArray
-    for excerpt in ctxExcerpts do
-      validateExcerptForProfile profile excerpt
-    let prepared? ← if ctxReqs.isEmpty then pure none else pure (some (← prepareContext profile ctxReqs))
+    let defExcerpts := ctxExcerpts.filter isDefinitionExcerpt
+    let prepared? ← if ctxReqs.isEmpty && defExcerpts.isEmpty then pure none
+      else pure (some (← prepareContext profile ctxReqs defExcerpts))
     plan := plan.push { profile, prepared?, excerpts := ctxExcerpts }
   return plan
 
 private def runContextPlan (client : Client) (plan : ContextPlan) (options : AnalysisOptions) :
     EIO ClientError (Array RequestSnapshot × ContextObservation × Array SourceExcerptSnapshot) := do
-  let (snapshots, observation) ← match plan.prepared? with
+  let (snapshots, observation, resolvedDefs) ← match plan.prepared? with
     | some prepared => analyzeContext client prepared options
     | none =>
       pure (#[], {
         key := plan.profile.key, languageId := plan.profile.languageId
         diagnosticCoverage := "workspace source excerpts", completion := .null
-        provenance := plan.profile.provenance, generatedDiagnostics := #[] })
+        provenance := plan.profile.provenance, generatedDiagnostics := #[] }, {})
   let mut captured := #[]
   for excerpt in plan.excerpts do
-    captured := captured.push (← captureExcerpt client plan.profile excerpt options)
+    captured := captured.push (← captureExcerpt client plan.profile excerpt resolvedDefs options)
   return (snapshots, observation, captured)
 
 private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO ClientError Bundle := do
@@ -571,7 +584,8 @@ private def sameClientConfig (expected actual : ClientConfig) : EIO ClientError 
 
 private def prepareSessionContext (client : Client) (profile : ContextProfile)
     (requests : Array Request) (options : AnalysisOptions)
-    (focusKey? : Option String := none) : EIO ClientError (Option PreparedContext) := do
+    (focusKey? : Option String := none) (defExcerpts : Array SourceExcerptRequest := #[]) :
+    EIO ClientError (Option PreparedContext) := do
   options.checkCancelled
   unless ← client.matchesConfig profile.client do
     throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
@@ -581,8 +595,8 @@ private def prepareSessionContext (client : Client) (profile : ContextProfile)
   if let some focusKey := focusKey? then
     unless unique.any (·.key == focusKey) do
       throw <| ClientError.invalidInput s!"focus key '{focusKey}' is not present in analysis requests"
-  if unique.isEmpty then return none
-  return some (← prepareContext profile unique)
+  if unique.isEmpty && defExcerpts.isEmpty then return none
+  return some (← prepareContext profile unique defExcerpts)
 
 /-- Analyze one context in a caller-owned initialized session. The profile
 configuration must match the client's, after canonicalizing the root, and all
@@ -593,12 +607,14 @@ The diagnostic callback receives the analysis token and owns its waits. -/
 def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
     EIO ClientError Bundle := do
-  let prepared? ← prepareSessionContext client profile requests options
+  options.checkCancelled
+  unless ← client.matchesConfig profile.client do
+    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
   let uniqueEx ← uniqueExcerpts excerpts options
   unless uniqueEx.all (·.context == profile.key) do
     throw <| ClientError.invalidInput "source excerpts must match the session profile context"
-  for excerpt in uniqueEx do
-    validateExcerptForProfile profile excerpt
+  let defExcerpts := uniqueEx.filter isDefinitionExcerpt
+  let prepared? ← prepareSessionContext client profile requests options (defExcerpts := defExcerpts)
   if prepared?.isNone && uniqueEx.isEmpty then
     return ← checkedBundle { requests := #[], contexts := #[] } options
   let (snapshots, observation, captured) ← runContextPlan client { profile, prepared?, excerpts := uniqueEx } options
@@ -619,7 +635,7 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
     EIO ClientError Bundle := do
   let some prepared ← prepareSessionContext client profile requests options focusKey?
     | return ← checkedBundle { requests := #[], contexts := #[] } options
-  let ⟨_, path, projection, _⟩ := prepared
+  let ⟨_, path, projection, _, _, _⟩ := prepared
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
   let openFresh : EIO ClientError OwnedDocument := do
@@ -648,7 +664,7 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
         ownedRef.set none
         openFresh
     | none => openFresh
-  let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options focusKey?
+  let (snapshots, observation, _) ← analyzePreparedDocument client owned.toDocument prepared options focusKey?
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
 /-- Analyze a complete plan once at the generator boundary. Duplicate identical

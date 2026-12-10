@@ -1728,7 +1728,7 @@ private def sanitizationChecks : IO Unit := do
         | .ok (some h) => h.text == "defined in `sample.rs:1`"
         | _ => false)
     "sanitizeBundle did not sanitize bundle.excerpts"
-  -- Path-sanitized URI/definition location formatters.
+  -- Path-sanitized file: URI / definition location formatters.
   for (uri, line0, expected) in #[
       ("file:///home/alice/work/Nat.thy", 0, some "Nat.thy:1"),
       ("file://localhost/home/alice/Foo.lean", 41, some "Foo.lean:42"),
@@ -1739,25 +1739,29 @@ private def sanitizationChecks : IO Unit := do
       ("file:///home/alice/100%25.lean", 0, some "100%.lean:1"),
       ("file:///C:/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
       ("file:///C%3A/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
-      ("C:\\Users\\alice\\Foo.lean", 3, some "Foo.lean:4"),
-      ("C:Foo.lean", 0, some "Foo.lean:1"),
-      ("\\\\server\\share\\dir\\Foo.thy", 11, some "Foo.thy:12"),
+      ("file:///C:%5CUsers%5Calice%5CHOL.thy", 0, some "HOL.thy:1"),
       ("file://server/share/Foo.thy", 11, some "Foo.thy:12"),
       ("file://例/Foo.lean", 0, some "Foo.lean:1"),
-      ("/home/alice/Lib.lean", 5, some "Lib.lean:6"),
       ("file:///home/alice/dir/", 0, none),
       ("file:///home/alice/foo%2F", 0, none),
       ("file:///home/alice/dir%2F..", 0, none),
       ("file:///home/alice/.", 0, none),
       ("file:///C%3A", 0, none),
-      ("C:", 0, none),
+      ("file:///C:Foo.lean", 0, none),
+      ("file:///home/alice/a:b.lean", 0, none),
       ("file://server", 0, none),
       ("file:///home/alice/%FF.lean", 0, none),
       ("file:///home/alice/bad%00.lean", 0, none),
       ("file:///home/alice/bad%0A.lean", 0, none),
       ("file:///home/alice/bad%C2%85.lean", 0, none),
-      ("/home/alice/bad\u0085.lean", 0, none),
-      ("/home/alice/bad\u009f.lean", 0, none),
+      ("file:///home/alice/bad\u0085.lean", 0, none),
+      ("file:///home/alice/bad\u009f.lean", 0, none),
+      ("authored:///<input>", 0, none),
+      ("untitled:Scratch.lean", 0, none),
+      ("https://example.com/a/b.lean", 0, none),
+      ("/home/alice/Lib.lean", 5, none),
+      ("C:\\Users\\alice\\Foo.lean", 3, none),
+      ("\\\\server\\share\\dir\\Foo.thy", 11, none),
       ("", 0, none)] do
     let actual := formatUriLocation? uri line0
     check (actual == expected)
