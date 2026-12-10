@@ -291,10 +291,9 @@ filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
 
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
-Set `ContextProfile.collectSourceDiagnostics?` when the profile's diagnostic
-collector applies to existing workspace/library documents (enabled on the Rust,
-Rocq, clangd, and Lean profiles; `none` on Isabelle because Isabelle's
-scratch-theory trailer is absent from existing `.thy` files). Captured excerpts
+Source excerpt capture calls `profile.collectDiagnostics` on the opened target
+document (including PIDE decoration readiness and tokens for existing Isabelle
+`.thy` files without a generated scratch trailer). Captured excerpts
 are validated by `Bundle.validate` (including checking `.file` range matches),
 serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
 bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note

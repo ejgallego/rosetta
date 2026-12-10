@@ -77,7 +77,20 @@ private def decodeDecorations (params : Json) (state : Decorations) :
     state := state.insert key items
   return state
 
-private def waitForIsabelle (doc : Document) (source : SourceIndex) (markerStart markerStop : Nat)
+private def isabelleTokenType (key : String) : Option String :=
+  match key with
+  | "text_keyword1" | "text_keyword2" | "text_keyword3" | "text_quasi_keyword" => some "keyword"
+  | "text_operator" => some "operator"
+  | "text_tfree" | "text_tvar" => some "typeParameter"
+  | "text_free" | "text_bound" | "text_skolem" | "text_var" => some "variable"
+  | "text_class_parameter" => some "parameter"
+  | "text_inner_numeral" => some "number"
+  | "text_inner_quoted" | "text_inner_cartouche" => some "string"
+  | "text_comment1" | "text_comment2" | "text_comment3" => some "comment"
+  | _ => none
+
+private def waitForIsabelle (doc : Document) (source : SourceIndex)
+    (marker? : Option (Nat × Nat))
     (timeoutMs : Nat) (cancel? : Option Std.CancellationToken) : EIO ClientError Decorations := do
   let deadline := (← IO.monoMsNow) + timeoutMs
   let mut state : Decorations := {}
@@ -98,27 +111,22 @@ private def waitForIsabelle (doc : Document) (source : SourceIndex) (markerStart
       state ← EIO.ofExcept <| (decodeDecorations params state).mapError ClientError.protocol
     cursor? := some (dropped + messages.size)
     -- Each entry replaces a whole class. Empty idle classes alone can arrive
-    -- before Isabelle has processed any commands in this overlay.
+    -- before Isabelle has processed any commands in this document.
+    let processed := match marker? with
+      | some (markerStart, markerStop) =>
+        (state["text_free"]?.getD #[]).any fun item =>
+          (decorationRange item).toOption.bind source.byteRange? == some (markerStart, markerStop)
+      | none =>
+        source.text.trimAscii.isEmpty ||
+          decorationClasses.any fun key =>
+            (isabelleTokenType key).isSome && !(state[key]?.getD #[]).isEmpty
     if decorationClasses.all state.contains &&
         idleClasses.all (fun key => state[key]?.any (·.isEmpty)) &&
-        (state["text_free"]?.getD #[]).any (fun item =>
-          (decorationRange item).toOption.bind source.byteRange? == some (markerStart, markerStop)) then
+        processed then
       return state
     if (← IO.monoMsNow) ≥ deadline then throw (.deadline decorationMethod)
     IO.sleep 20
   throw (.protocol "unreachable Isabelle decoration wait")
-
-private def isabelleTokenType (key : String) : Option String :=
-  match key with
-  | "text_keyword1" | "text_keyword2" | "text_keyword3" | "text_quasi_keyword" => some "keyword"
-  | "text_operator" => some "operator"
-  | "text_tfree" | "text_tvar" => some "typeParameter"
-  | "text_free" | "text_bound" | "text_skolem" | "text_var" => some "variable"
-  | "text_class_parameter" => some "parameter"
-  | "text_inner_numeral" => some "number"
-  | "text_inner_quoted" | "text_inner_cartouche" => some "string"
-  | "text_comment1" | "text_comment2" | "text_comment3" => some "comment"
-  | _ => none
 
 private def isabelleSpans (source : SourceIndex) (decorations : Decorations) :
     Except String (Array SemanticSpan) := do
@@ -140,27 +148,34 @@ private def isabelleSpans (source : SourceIndex) (decorations : Decorations) :
 
 private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticEvidence := do
-  let some theory := (localFileUriPath? doc.uri).bind System.FilePath.fileStem
-    | throw (.invalidInput "expected an Isabelle scratch theory")
   let source := SourceIndex.ofString (← doc.text)
-  let trailer := isabelleTrailer theory
-  unless source.text.endsWith trailer do throw (.invalidInput "missing Isabelle analysis trailer")
-  let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
-  let stop := start + (isabelleMarker theory).utf8ByteSize
+  let marker? : Option (Nat × Nat) := do
+    let theory ← (localFileUriPath? doc.uri).bind System.FilePath.fileStem
+    let trailer := isabelleTrailer theory
+    guard (source.text.endsWith trailer)
+    let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
+    let stop := start + (isabelleMarker theory).utf8ByteSize
+    return (start, stop)
   let (complete, tokens) ← try
-    let state ← waitForIsabelle doc source start stop timeoutMs cancel?
+    let state ← waitForIsabelle doc source marker? timeoutMs cancel?
     let spans ← EIO.ofExcept <| (isabelleSpans source state).mapError ClientError.protocol
     pure (true, Outcome.ok spans)
   catch
     | error@(.deadline _) =>
-      -- A header or parser error can prevent execution of the trailer.
+      -- A header or parser error can prevent execution of the trailer or theory body.
       if (← doc.diagnostics).any (fun snapshot => !snapshot.diagnostics.isEmpty) then
-        pure (false, Outcome.failed "Isabelle did not reach the analysis trailer")
+        let msg := if marker?.isSome then "Isabelle did not reach the analysis trailer"
+          else "Isabelle did not finish decorating source theory"
+        pure (false, Outcome.failed msg)
       else throw error
     | error => throw error
+  let coverage := match marker?.isSome, complete with
+    | true, true => "Isabelle PIDE through the generated trailer"
+    | true, false => "Isabelle diagnostics before the analysis trailer"
+    | false, true => "Isabelle PIDE source theory decorations"
+    | false, false => "Isabelle source theory diagnostics before decoration completion"
   return {
-    coverage := if complete then "Isabelle PIDE through the generated trailer"
-      else "Isabelle diagnostics before the analysis trailer"
+    coverage
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson complete)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some tokens }

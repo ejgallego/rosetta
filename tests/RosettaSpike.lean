@@ -2651,9 +2651,13 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "    elif m == 'textDocument/didOpen':\n" ++
       "        doc = msg['params']['textDocument']\n" ++
       "        lines = doc['text'].splitlines()\n" ++
-      "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2])\n" ++
-      "        span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
-      "        entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else [])} for c in DECORATION_CLASSES]\n" ++
+      "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2]) if len(lines) >= 2 else None\n" ++
+      "        if marker is not None:\n" ++
+      "            span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
+      "            entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else [])} for c in DECORATION_CLASSES]\n" ++
+      "        else:\n" ++
+      "            kw_spans = [{'range': [1, 0, 1, 5]}] if len(lines) > 1 and lines[1].startswith('lemma') else []\n" ++
+      "            entries = [{'type': c, 'content': (kw_spans if c == 'text_keyword1' else [])} for c in DECORATION_CLASSES]\n" ++
       "        entries += [{'type': c, 'content': []} for c in IDLE_CLASSES]\n" ++
       "        send({'method': 'PIDE/decoration', 'params': {'uri': doc['uri'], 'entries': entries}})\n" ++
       "    elif m == 'textDocument/hover':\n" ++
@@ -2679,15 +2683,27 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
         | .invalidInput msg => msg.contains "incompatible client configurations"
         | _ => false))
       "analyzeSharedSession did not reject incompatible client configurations before launch"
+    let sampleThy := dir / "Sample.thy"
+    IO.FS.writeFile sampleThy "theory Sample imports Main begin\nlemma add_0: True by simp\nend\n"
+    let thyExcerpt : SourceExcerptRequest := {
+      key := "ex-sample-thy", context := "isabelle"
+      target := .file "Sample.thy" (some (range 1 0 1 25)) }
     let factCode := req "isabelle" "fact-code" .code "typedecl ready"
     let bundle ← analyzeIsabelleRequests #[
       factCode,
       factCode,
       req "isabelle" "fact-ref" .reference "HOL.refl",
       req "isabelle-terms" "term-ref" .reference "True"] stubCfg { maxQueriesPerCodeBlock := 0 }
+      (excerpts := #[thyExcerpt])
     check (bundle.contexts.map (·.key) == #["isabelle", "isabelle-terms"] &&
         bundle.requests.map (·.key) == #["fact-code", "fact-ref", "term-ref"])
       "single-session Isabelle runner did not deduplicate and merge both contexts in order"
+    let thySnap ← EIO.ofExcept <| (bundle.findExcerpt thyExcerpt).mapError ClientError.invalidInput
+    check (thySnap.snapshot.text == "lemma add_0: True by simp" &&
+        (match thySnap.snapshot.tokens with
+          | .ok #[span] => span.tokenType == "keyword" && span.range == range 0 0 0 5
+          | _ => false))
+      s!"Isabelle source theory excerpt did not preserve PIDE keyword tokens: {(toJson thySnap).compress}"
     let launchCount := (← IO.FS.readFile launchesFile).splitOn "\n" |>.filter (!·.isEmpty) |>.length
     check (launchCount == 1) s!"expected 1 Isabelle server launch for both contexts, got {launchCount}"
   IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"

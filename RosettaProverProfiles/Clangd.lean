@@ -65,7 +65,6 @@ def clangdProfile (key : String) (config : ClangdConfig) : EIO ClientError Conte
       (s!"__attribute__((__unused__)) static void rosetta_reference_{index}(void) \{ (void)(", "); }")
     referenceQueryOffset := clangdReferenceOffset
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => clangdDiagnostics doc config.readinessTimeoutMs cancel?
-    collectSourceDiagnostics? := some fun doc cancel? => clangdDiagnostics doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc cancel? => clangdDiagnostics doc config.readinessTimeoutMs cancel? }
 
 end Rosetta.ProverProfiles

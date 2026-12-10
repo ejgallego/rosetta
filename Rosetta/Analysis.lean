@@ -51,9 +51,6 @@ structure ContextProfile where
   validateSource : String → Except String Unit := fun _ => pure ()
   /-- Collect profile-specific evidence, observing the analysis token during waits. -/
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
-  /-- Optional diagnostic collector suitable for existing workspace/library documents
-  (without Rosetta's generated overlay trailer). Defaults to `none`. -/
-  collectSourceDiagnostics? : Option (Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence) := none
 
 /-- Semantic token types eligible for eager hover and definition queries. -/
 def defaultQueryTokenTypes : Array String := #[
@@ -486,10 +483,10 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
     EIO ClientError SourceExcerptSnapshot := do
   options.checkCancelled
   EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
-  let collect? := profile.collectSourceDiagnostics?
+  let collect := profile.collectDiagnostics
   let snapshot ← match excerpt.target with
     | .symbol name container? =>
-      let (_, snap) ← snapshotSymbol client profile.languageId name container? options collect?
+      let (_, snap) ← snapshotSymbol client profile.languageId name container? options (some collect)
       pure snap
     | .file relPath range? =>
       let candidate := client.config.root / relPath
@@ -508,10 +505,10 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
       let uri := (System.Uri.pathToUri canonical : String)
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled
-        let evidence? ← collect?.mapM fun collect => collect doc options.cancel?
+        let evidence ← collect doc options.cancel?
         match range? with
-        | some r => snapshotRange doc r options evidence?
-        | none => snapshotDocument doc options evidence?
+        | some r => snapshotRange doc r options (some evidence)
+        | none => snapshotDocument doc options (some evidence)
     | .definition _ extraLines =>
       let some target := resolvedDefs[excerpt.key]?
         | throw <| ClientError.protocol s!"missing resolved definition target for excerpt: {excerpt.key}"
@@ -527,8 +524,8 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         let fullLineRange : Lsp.Range := ⟨⟨startLine, 0⟩, ⟨endLine, endCol⟩⟩
         let some (clampedRange, _, _) := docIndex.clampedByteRange? fullLineRange
           | throw (.protocol "invalid source range")
-        let evidence? ← collect?.mapM fun collect => collect doc options.cancel?
-        snapshotSource doc (some clampedRange) options evidence? (docIndex? := some docIndex)
+        let evidence ← collect doc options.cancel?
+        snapshotSource doc (some clampedRange) options (some evidence) (docIndex? := some docIndex)
   return { key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
 
 private structure ContextPlan where

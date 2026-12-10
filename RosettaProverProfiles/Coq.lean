@@ -45,7 +45,6 @@ def coqProfile (key : String) (config : CoqConfig) : EIO ClientError ContextProf
     overlay := AnalysisOverlay.static config.document
     referenceEnvelope := fun _ => ("Check ", ".")
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => coqDiagnostics doc config.readinessTimeoutMs cancel?
-    collectSourceDiagnostics? := some fun doc cancel? => coqDiagnostics doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc cancel? => coqDiagnostics doc config.readinessTimeoutMs cancel? }
 
 end Rosetta.ProverProfiles
