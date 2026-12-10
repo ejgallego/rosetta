@@ -2685,27 +2685,72 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "analyzeSharedSession did not reject incompatible client configurations before launch"
     let sampleThy := dir / "Sample.thy"
     IO.FS.writeFile sampleThy "theory Sample imports Main begin\nlemma add_0: True by simp\nend\n"
+    let crlfThy := dir / "Crlf.thy"
+    IO.FS.writeFile crlfThy "theory Crlf imports Main begin\r\nlemma ok: True by simp\r\nend\r\n"
+    let bareCrThy := dir / "BareCR.thy"
+    IO.FS.writeFile bareCrThy "theory BareCR imports Main begin\rlemma bad: True by simp\nend\n"
     let thyExcerpt : SourceExcerptRequest := {
       key := "ex-sample-thy", context := "isabelle"
       target := .file "Sample.thy" (some (range 1 0 1 25)) }
+    let crlfExcerpt : SourceExcerptRequest := {
+      key := "ex-crlf-thy", context := "isabelle"
+      target := .file "Crlf.thy" (some (range 1 0 1 22)) }
     let factCode := req "isabelle" "fact-code" .code "typedecl ready"
     let bundle ← analyzeIsabelleRequests #[
       factCode,
       factCode,
       req "isabelle" "fact-ref" .reference "HOL.refl",
       req "isabelle-terms" "term-ref" .reference "True"] stubCfg { maxQueriesPerCodeBlock := 0 }
-      (excerpts := #[thyExcerpt])
+      (excerpts := #[thyExcerpt, crlfExcerpt])
     check (bundle.contexts.map (·.key) == #["isabelle", "isabelle-terms"] &&
         bundle.requests.map (·.key) == #["fact-code", "fact-ref", "term-ref"])
       "single-session Isabelle runner did not deduplicate and merge both contexts in order"
     let thySnap ← EIO.ofExcept <| (bundle.findExcerpt thyExcerpt).mapError ClientError.invalidInput
     check (thySnap.snapshot.text == "lemma add_0: True by simp" &&
-        (match thySnap.snapshot.tokens with
-          | .ok #[span] => span.tokenType == "keyword" && span.range == range 0 0 0 5
-          | _ => false))
-      s!"Isabelle source theory excerpt did not preserve PIDE keyword tokens: {(toJson thySnap).compress}"
+        (thySnap.snapshot.tokens matches .unsupported))
+      s!"Isabelle source theory excerpt without trailer did not report unsupported tokens: {(toJson thySnap).compress}"
+    let crlfSnap ← EIO.ofExcept <| (bundle.findExcerpt crlfExcerpt).mapError ClientError.invalidInput
+    check (crlfSnap.snapshot.text == "lemma ok: True by simp" &&
+        (crlfSnap.snapshot.tokens matches .unsupported))
+      s!"Isabelle CRLF source theory excerpt mismatch: {(toJson crlfSnap).compress}"
     let launchCount := (← IO.FS.readFile launchesFile).splitOn "\n" |>.filter (!·.isEmpty) |>.length
     check (launchCount == 1) s!"expected 1 Isabelle server launch for both contexts, got {launchCount}"
+    -- Existing-theory capture must reject bare CR (including on borrowed overlays) and never
+    -- inherit stale version-1 decorations across edits to the same URI.
+    let stubProfiles ← stubCfg.toProfiles
+    let some factProfile := stubProfiles[0]? | throw (.invalidInput "missing Isabelle fact profile")
+    Client.withSession factProfile.client fun client => do
+      let bareCrExcerpt : SourceExcerptRequest := {
+        key := "ex-bare-cr", context := "isabelle"
+        target := .file "BareCR.thy" (some (range 0 0 0 10)) }
+      check (← failsWith (analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[bareCrExcerpt])
+        (fun err => match err with | .invalidInput msg => msg.contains "bare CR" | _ => false))
+        "Isabelle existing-theory excerpt did not reject bare CR on disk"
+      let sampleUri := (System.Uri.pathToUri (← IO.FS.realPath sampleThy) : String)
+      let ownedRef ← IO.mkRef (← client.openDocument sampleUri "isabelle"
+        "theory Sample imports Main begin\nlemma add_0: True by simp\nend\n")
+      try
+        let v1Ev ← factProfile.collectDiagnostics (← ownedRef.get).toDocument none
+        check (v1Ev.completion.getObjValD "complete" == toJson false &&
+            (v1Ev.tokens? matches some .unsupported))
+          "Isabelle existing-theory collectDiagnostics did not mark unverified decorations incomplete"
+        -- Edit to a comment without the peer sending new decorations: v2 must not inherit v1's keyword token.
+        ownedRef.set (← (← ownedRef.get).change "theory Sample imports Main begin\n(* comment, not a lemma *)\nend\n")
+        let commentExcerpt : SourceExcerptRequest := {
+          key := "ex-sample-v2", context := "isabelle"
+          target := .file "Sample.thy" (some (range 1 0 1 26)) }
+        let v2Bundle ← analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[commentExcerpt]
+        let v2Snap ← EIO.ofExcept <| (v2Bundle.findExcerpt commentExcerpt).mapError ClientError.invalidInput
+        check (v2Snap.snapshot.text == "(* comment, not a lemma *)" &&
+            (v2Snap.snapshot.tokens matches .unsupported))
+          s!"edited Isabelle theory inherited stale tokens from v1: {(toJson v2Snap).compress}"
+        -- Borrowed overlay with bare CR must also be rejected.
+        ownedRef.set (← (← ownedRef.get).change "theory Sample imports Main begin\rlemma bad: True by simp\nend\n")
+        check (← failsWith (analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[thyExcerpt])
+          (fun err => match err with | .invalidInput msg => msg.contains "bare CR" | _ => false))
+          "Isabelle borrowed overlay with bare CR was not rejected"
+      finally
+        (← ownedRef.get).close
   IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"
 
 private def leanProfileChecks : EIO ClientError Unit :=

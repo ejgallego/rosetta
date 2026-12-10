@@ -292,8 +292,11 @@ filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
 Source excerpt capture calls `profile.collectDiagnostics` on the opened target
-document (including PIDE decoration readiness and tokens for existing Isabelle
-`.thy` files without a generated scratch trailer). Captured excerpts
+document (for existing Isabelle `.thy` files without Rosetta's generated
+analysis trailer, `isabelleProfile` validates line endings against bare CR and
+returns `completion.complete := false` with `tokens := .unsupported` because
+Isabelle's unversioned `PIDE/decoration` notifications cannot certify freshness
+across edits without the trailer marker). Captured excerpts
 are validated by `Bundle.validate` (including checking `.file` range matches),
 serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
 bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note

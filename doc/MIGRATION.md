@@ -536,8 +536,10 @@ spans for live editor integrations and custom Verso extensions.
   rev-3 JSON, validated in `Bundle.validate`), `Bundle.findExcerpt`, and optional
   `excerpts : Array SourceExcerptRequest := #[]` on `analyze`,
   `analyzeSharedSession`, `analyzeWithClient`, and `analyzeIsabelleRequests`
-  (using `profile.collectDiagnostics` directly, with `isabelleProfile` handling
-  existing `.thy` source theories without a generated scratch trailer).
+  (using `profile.collectDiagnostics` directly; for existing Isabelle `.thy`
+  files without a generated trailer, `isabelleProfile` enforces bare-CR
+  validation and explicitly reports `complete := false` with
+  `tokens := .unsupported`).
 - `VersoRosetta` adds `pendingReferenceRequest` (parallel to
   `pendingCodeRequest`), `pendingSourceExcerpt`, `SourceExcerptPayload`,
   `Block.lspSource`, and `collectExcerpts`, wired into `VersoRosetta.enrich` and
