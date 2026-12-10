@@ -49,6 +49,7 @@ private inductive OverlayOwner where
 private structure Overlay extends OpenDocument where
   filePath? : Option System.FilePath
   owner : OverlayOwner
+  isInitialForResource : Bool := true
 
 private def Overlay.requireCallerOwner (overlay : Overlay) : EIO ClientError Unit := do
   unless overlay.owner == .caller do
@@ -64,6 +65,7 @@ private structure State where
   nextVersion : Int := 1
   pending : Std.HashMap Nat PendingEntry := {}
   documents : Std.HashMap String Overlay := {}
+  openedResources : Std.HashSet String := {}
   queue : Array Outbound := #[]
   cancelQueue : Array Outbound := #[]
   queuedBytes : Nat := 0

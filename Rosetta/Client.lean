@@ -251,6 +251,8 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
       doc.requireCallerOwner
       return .borrowed { client, uri, languageId := doc.languageId, version := doc.version }
     let filePath? ← EIO.ofExcept fileIdentity
+    let resourceKey := (filePath?.map (·.toString)).getD uri
+    let isInitialForResource := !s.openedResources.contains resourceKey
     let version := s.nextVersion
     let payload := notification "textDocument/didOpen" <| some <| Json.mkObj [
       ("textDocument", Json.mkObj [("uri", toJson uri), ("languageId", toJson languageId),
@@ -259,7 +261,9 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
     let owner := if temporary then OverlayOwner.scoped else OverlayOwner.caller
     set { s with
       nextVersion := version + 1
-      documents := s.documents.insert uri { languageId, version, text, filePath?, owner } }
+      openedResources := s.openedResources.insert resourceKey
+      documents := s.documents.insert uri {
+        languageId, version, text, filePath?, owner, isInitialForResource } }
     return .opened { client, uri, languageId, version }
 
 /-- Open a document using the supplied wire URI. Reject an already open local alias. -/
@@ -297,7 +301,8 @@ def OwnedDocument.change (document : OwnedDocument) (text : String) : EIO Client
     let s ← enqueue client.config s { payload, deadline }
     set { s with
       nextVersion := version + 1
-      documents := s.documents.insert document.uri { doc with version, text, diagnostics? := none } }
+      documents := s.documents.insert document.uri {
+        doc with version, text, diagnostics? := none, isInitialForResource := false } }
     wakePendingForUri s document.uri
     return version
   return { document with version }
@@ -341,6 +346,11 @@ def OwnedDocument.close (document : OwnedDocument) : EIO ClientError Unit :=
 /-- The exact text belonging to this admitted document version. -/
 def Document.text (document : Document) : EIO ClientError String := do
   return (← document.snapshot).text
+
+/-- Return `true` when this admitted handle is the first open of its canonical resource
+in this session and has not been modified by `didChange` or reopened after a prior open. -/
+def Document.isInitialVersion (document : Document) : EIO ClientError Bool := do
+  return (← document.snapshot).isInitialForResource
 
 /-- Find the currently admitted version for a URI or local file alias.
 The query handle uses the URI supplied when the document was opened. A path

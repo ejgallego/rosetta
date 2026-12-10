@@ -133,6 +133,7 @@ def main():
              "#check Rosetta.analyzeSharedSession\n"
              "#check Rosetta.analyzeWithDocument\n"
              "#check Rosetta.Document.belongsTo\n"
+             "#check Rosetta.Document.isInitialVersion\n"
              "#check Rosetta.Client.isAlive\n"
              "#check Rosetta.Client.matchesConfig\n"
              "#check Rosetta.AnalysisOptions.includeDefinitions\n"

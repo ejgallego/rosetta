@@ -2754,6 +2754,32 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
           "Isabelle borrowed overlay with bare CR was not rejected"
       finally
         (← ownedRef.get).close
+      -- Close-before-collection + reopen of an allocated scratch URI must NOT consume v1's marker/tokens.
+      let ov ← factProfile.overlay
+      let ovUri := (System.Uri.pathToUri ov.document : String)
+      let firstOpen ← client.openDocument ovUri "isabelle"
+        (ov.preamble ++ "lemma add_0: True by simp\n" ++ ov.postamble)
+      check (← firstOpen.toDocument.isInitialVersion) "first open should report isInitialVersion = true"
+      -- Wait for the peer's PIDE/decoration notification to land before closing without collecting.
+      let waitDeadline := (← IO.monoMsNow) + 2000
+      repeat
+        let (notifs, _) ← client.notifications
+        if notifs.any (fun n => n.getObjValD "method" == toJson "PIDE/decoration" &&
+            (n.getObjValD "params").getObjValD "uri" == toJson ovUri) then break
+        check ((← IO.monoMsNow) < waitDeadline) "stub did not publish v1 scratch decorations"
+        IO.sleep 10
+      firstOpen.close
+      let reopened ← client.openDocument ovUri "isabelle"
+        (ov.preamble ++ "(* comment, not a lemma *)\n" ++ ov.postamble)
+      try
+        check (!(← reopened.toDocument.isInitialVersion)) "reopened URI should report isInitialVersion = false"
+        let ovCollector := ov.collectDiagnostics?.getD factProfile.collectDiagnostics
+        let reopenedEv ← ovCollector reopened.toDocument none
+        check (reopenedEv.completion.getObjValD "complete" == toJson false &&
+            (reopenedEv.tokens? matches some .unsupported))
+          s!"reopened scratch URI consumed previous document's marker/tokens: {reopenedEv.completion.compress}"
+      finally
+        reopened.close
   IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"
 
 private def leanProfileChecks : EIO ClientError Unit :=

@@ -35,23 +35,6 @@ private def isabelleMarker (theory : String) : String := theory.toLower ++ "_com
 private def isabelleTrailer (theory : String) : String :=
   s!"term \"{isabelleMarker theory} :: prop\"\nend\n"
 
-private def isabelleOverlay (root : System.FilePath) (imports : String)
-    (scratchOverlays : Std.Mutex (Std.HashMap String String)) :
-    EIO ClientError AnalysisOverlay := do
-  let serial ← isabelleSerial.atomically do
-    let serial ← get
-    set (serial + 1)
-    return serial
-  let theory := s!"Rosetta_{← IO.Process.getPID}_{← IO.monoNanosNow}_{serial}"
-  let document := root / (theory ++ ".thy")
-  if ← document.pathExists then throw (.invalidInput s!"Isabelle scratch theory already exists: {document}")
-  let uri := (System.Uri.pathToUri document : String)
-  scratchOverlays.atomically do
-    modify (·.insert uri theory)
-  return {
-    document, preamble := s!"theory {theory} imports {imports} begin\n"
-    postamble := isabelleTrailer theory }
-
 private def decorationMethod : String := "PIDE/decoration"
 
 private def decorationClasses : Array String := #[
@@ -145,35 +128,26 @@ private def isabelleSpans (source : SourceIndex) (decorations : Decorations) :
 private def validateIsabelleSource (text : String) : Except String Unit :=
   validateNoBareCR "Isabelle" text
 
-private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
-    (scratchOverlays : Std.Mutex (Std.HashMap String String))
+private def isabelleSourceEvidence (doc : Document) : EIO ClientError DiagnosticEvidence := do
+  let text ← doc.text
+  EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
+  return {
+    coverage := "Isabelle source theory without generated analysis trailer (decorations unverified)"
+    completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson false)]
+    diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
+    tokens? := some .unsupported }
+
+private def isabelleScratchEvidence (doc : Document) (expectedUri theory : String) (timeoutMs : Nat)
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticEvidence := do
   let text ← doc.text
   EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
   let source := SourceIndex.ofString text
-  let scratchTheory? ← scratchOverlays.atomically do
-    let map ← get
-    if let some theory := map[doc.uri]? then
-      set (map.erase doc.uri)
-      return some theory
-    for (uri, theory) in map.toArray do
-      if sameDocumentUri doc.uri uri then
-        set (map.erase uri)
-        return some theory
-    return none
-  let marker? : Option (Nat × Nat) := do
-    let theory ← scratchTheory?
-    let trailer := isabelleTrailer theory
-    guard (source.text.endsWith trailer)
-    let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
-    let stop := start + (isabelleMarker theory).utf8ByteSize
-    return (start, stop)
-  let some (start, stop) := marker?
-    | return {
-        coverage := "Isabelle source theory without generated analysis trailer (decorations unverified)"
-        completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson false)]
-        diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
-        tokens? := some .unsupported }
+  let trailer := isabelleTrailer theory
+  unless sameDocumentUri doc.uri expectedUri && (← doc.isInitialVersion) &&
+      source.text.endsWith trailer do
+    return ← isabelleSourceEvidence doc
+  let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
+  let stop := start + (isabelleMarker theory).utf8ByteSize
   let (complete, tokens) ← try
     let state ← waitForIsabelle doc source start stop timeoutMs cancel?
     let spans ← EIO.ofExcept <| (isabelleSpans source state).mapError ClientError.protocol
@@ -191,6 +165,22 @@ private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson complete)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some tokens }
+
+private def isabelleOverlay (root : System.FilePath) (imports : String) (readinessTimeoutMs : Nat) :
+    EIO ClientError AnalysisOverlay := do
+  let serial ← isabelleSerial.atomically do
+    let serial ← get
+    set (serial + 1)
+    return serial
+  let theory := s!"Rosetta_{← IO.Process.getPID}_{← IO.monoNanosNow}_{serial}"
+  let document := root / (theory ++ ".thy")
+  if ← document.pathExists then throw (.invalidInput s!"Isabelle scratch theory already exists: {document}")
+  let uri := (System.Uri.pathToUri document : String)
+  return {
+    document, preamble := s!"theory {theory} imports {imports} begin\n"
+    postamble := isabelleTrailer theory
+    collectDiagnostics? := some fun doc cancel? =>
+      isabelleScratchEvidence doc uri theory readinessTimeoutMs cancel? }
 
 /-- Configure Isabelle's vscode_server for the requested session and project. -/
 def isabelleClientConfig (config : IsabelleConfig) : EIO ClientError ClientConfig := do
@@ -216,16 +206,14 @@ Isabelle2025-2 retains these theory models after didClose until the server exits
 def isabelleProfile (key : String) (config : IsabelleConfig) : EIO ClientError ContextProfile := do
   let client ← isabelleClientConfig config
   let imports := String.intercalate " " (config.imports.toList.map fun name => "\"" ++ name ++ "\"")
-  let scratchOverlays ← Std.Mutex.new ({} : Std.HashMap String String)
   return {
     key, languageId := "isabelle", client
-    overlay := isabelleOverlay client.root imports scratchOverlays
+    overlay := isabelleOverlay client.root imports config.readinessTimeoutMs
     referenceEnvelope := fun _ =>
       if config.termReferences then ("term \\<open>", "\\<close>") else ("thm ", "")
     validateSource := validateIsabelleSource
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? =>
-      isabelleEvidence doc config.readinessTimeoutMs scratchOverlays cancel? }
+    collectDiagnostics := fun doc _ => isabelleSourceEvidence doc }
 
 /-- High-level Isabelle session settings for running fact (`thm`) and optional
 term (`term \<open>...\<close>`) contexts inside a single `isabelle vscode_server`

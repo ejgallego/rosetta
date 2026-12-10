@@ -26,6 +26,10 @@ structure AnalysisOverlay where
   document : System.FilePath
   preamble : String := ""
   postamble : String := ""
+  /-- Optional collector bound to this allocated overlay (for example, Isabelle's
+  marker-verified PIDE wait for a fresh scratch theory). Defaults to
+  `ContextProfile.collectDiagnostics`. -/
+  collectDiagnostics? : Option (Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence) := none
 
 /-- Reuse a fixed document path and optional generated envelope. -/
 def AnalysisOverlay.static (document : System.FilePath) (preamble postamble : String := "") :
@@ -91,6 +95,7 @@ private structure PreparedContext where
   document : System.FilePath
   projection : Projection
   placements : Array Placement
+  collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
   probes : Array ProbePlacement := #[]
   probeRegion? : Option (Nat × Nat) := none
 
@@ -154,7 +159,10 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay)
     let some position := projection.position? probeOffset
       | throw "reference query offset is not an LSP character boundary"
     return { excerpt, reference, position }
-  return { profile, document := overlay.document, projection, placements, probes, probeRegion? }
+  return {
+    profile, document := overlay.document, projection, placements
+    collectDiagnostics := overlay.collectDiagnostics?.getD profile.collectDiagnostics
+    probes, probeRegion? }
 
 private def prepareContext (profile : ContextProfile) (requests : Array Request)
     (defExcerpts : Array SourceExcerptRequest := #[]) :
@@ -321,9 +329,9 @@ private def analyzePreparedDocument (client : Client) (document : Document)
     (prepared : PreparedContext) (options : AnalysisOptions)
     (focusKey? : Option String := none) :
     EIO ClientError (Array RequestSnapshot × ContextObservation × Std.HashMap String DefinitionTarget) := do
-  let ⟨profile, _, projection, placements, probes, probeRegion?⟩ := prepared
+  let ⟨profile, _, projection, placements, collectDiag, probes, probeRegion?⟩ := prepared
   options.checkCancelled
-  let evidence ← profile.collectDiagnostics document options.cancel?
+  let evidence ← collectDiag document options.cancel?
   let caps ← client.capabilities
   let tokens ← if placements.isEmpty then pure (.ok #[])
     else collectTokens document projection.sourceIndex options (some evidence)
@@ -375,7 +383,7 @@ private def analyzePreparedDocument (client : Client) (document : Document)
 
 private def analyzeContext (client : Client) (prepared : PreparedContext) (options : AnalysisOptions) :
     EIO ClientError (Array RequestSnapshot × ContextObservation × Std.HashMap String DefinitionTarget) := do
-  let ⟨profile, path, projection, _, _, _⟩ := prepared
+  let ⟨profile, path, projection, _, _, _, _⟩ := prepared
   options.checkCancelled
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
@@ -647,7 +655,7 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
     EIO ClientError Bundle := do
   let some prepared ← prepareSessionContext client profile requests options focusKey?
     | return ← checkedBundle { requests := #[], contexts := #[] } options
-  let ⟨_, path, projection, _, _, _⟩ := prepared
+  let ⟨_, path, projection, _, _, _, _⟩ := prepared
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
   let openFresh : EIO ClientError OwnedDocument := do
