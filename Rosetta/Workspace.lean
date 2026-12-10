@@ -127,6 +127,11 @@ def Client.waitForNotification (client : Client) (method : String) (accept : Jso
 private def readSource (uri : String) : EIO ClientError String := do
   let some file := localFileUriPath? uri
     | throw <| ClientError.unsupported s!"reading source without a local file path: {uri}"
+  match ← file.metadata.toBaseIO with
+  | .ok m =>
+    unless m.type == .file do
+      throw <| ClientError.invalidInput s!"source document is not a regular file: {file}"
+  | .error err => throw <| ClientError.io err
   IO.FS.readFile file
 
 /-- Use a live overlay when available; only unopened files are read from disk. -/

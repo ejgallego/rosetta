@@ -3025,6 +3025,24 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
     "Bundle.validate accepted invalid excerpt target"
   check (!({ goodBundle with excerpts := #[{ exSnap with snapshot := { validSnap with text := "wrong length" } }] }).validate.isOk)
     "Bundle.validate accepted mismatched excerpt snapshot range"
+  -- .file range mismatches must be rejected by both Bundle.validate and Bundle.findExcerpt.
+  let wrongRangeReq : SourceExcerptRequest := {
+    key := "ex-wrong-range", context := "demo", target := .file "a.txt" (some (range 19 0 19 5)) }
+  let wrongRangeSnap : SourceExcerptSnapshot := {
+    key := wrongRangeReq.key, context := "demo", target := wrongRangeReq.target, snapshot := validSnap }
+  let wrongRangeBundle : Bundle := { requests := #[], contexts := #[ctx], excerpts := #[wrongRangeSnap] }
+  check (!wrongRangeBundle.validate.isOk)
+    "Bundle.validate accepted a .file excerpt whose snapshot range differed from its target range"
+  check (!(wrongRangeBundle.findExcerpt wrongRangeReq).isOk)
+    "Bundle.findExcerpt accepted a .file excerpt whose snapshot range differed from its target range"
+  let shiftedWholeSnap : SourceSnapshot := {
+    validSnap with range := range 1 0 1 5 }
+  let badWholeReq : SourceExcerptRequest := { key := "ex-whole", context := "demo", target := .file "a.txt" none }
+  let badWholeBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := badWholeReq.key, context := "demo", target := badWholeReq.target, snapshot := shiftedWholeSnap }] }
+  check (!badWholeBundle.validate.isOk && !(badWholeBundle.findExcerpt badWholeReq).isOk)
+    "whole-file .file excerpt starting past (0,0) was not rejected"
   -- 4. Mock server end-to-end: .file capture, dedup, conflict, symlink escape, directory, missing file.
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun dir => do
@@ -3070,6 +3088,61 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ fullReq with context := "other" }])
         (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
         "analyzeWithClient accepted excerpt for another context"
+    -- 5. Regression tests for .definition probe symlink alias, out-of-bounds server line, EOF clamping, and FIFO guard.
+    let probeReal := root / "probe.txt"
+    let probeAlias := root / "probe-alias.txt"
+    let threeLine := root / "three.txt"
+    let fifoPath := root / "pipe.fifo"
+    IO.FS.writeFile probeReal "disk probe content\n"
+    IO.FS.writeFile threeLine "line zero\nline one\nline two"
+    let lnProbe ← IO.Process.output { cmd := "ln", args := #["-s", probeReal.toString, probeAlias.toString] }
+    check (lnProbe.exitCode == 0) "failed to create probe symlink alias"
+    let mkFifo ← IO.Process.output { cmd := "mkfifo", args := #[fifoPath.toString] }
+    check (mkFifo.exitCode == 0) "failed to create test FIFO"
+    let probeAliasUri := (System.Uri.pathToUri probeAlias : String)
+    let threeUri := (System.Uri.pathToUri (← IO.FS.realPath threeLine) : String)
+    let fifoUri := (System.Uri.pathToUri fifoPath : String)
+    let mkLoc (uri : String) (sLine sCol eLine eCol : Nat) : Json :=
+      Json.mkObj [
+        ("uri", toJson uri),
+        ("range", toJson (range sLine sCol eLine eCol))]
+    let defTargets := Json.mkObj [
+      ("probe_alias", toJson #[mkLoc probeAliasUri 0 0 0 4]),
+      ("oob_line", toJson #[mkLoc threeUri 100 0 100 4]),
+      ("near_eof", toJson #[mkLoc threeUri 1 0 1 8]),
+      ("fifo_def", toJson #[mkLoc fifoUri 0 0 0 1])]
+    let defProfile : ContextProfile := {
+      key := "defctx", languageId := "mock"
+      client := {
+        command := "python3", args := #[server.toString], root
+        initializationOptions := Json.mkObj [("mode", "analysis"), ("definitionTargets", defTargets)] }
+      overlay := AnalysisOverlay.static "probe.txt"
+      collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[] } }
+    Client.withSession defProfile.client fun client => do
+      -- Symlink alias pointing to the active probe file must be rejected as a self-hit.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-alias", context := "defctx", target := .definition "probe_alias" 0 }])
+        (fun err => match err with | .invalidInput msg => msg.contains "temporary probe overlay" | _ => false))
+        "symlink alias of probe overlay bypassed self-hit check"
+      -- Server returning line 100 of a 3-line file must fail with ClientError.protocol, not save the last line.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-oob", context := "defctx", target := .definition "oob_line" 0 }])
+        (fun err => err matches .protocol _))
+        "out-of-bounds server definition line was silently clamped instead of rejected"
+      -- Valid definition near EOF clamps extraLines cleanly to EOF.
+      let okDef ← analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+        #[{ key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }]
+      let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }).mapError ClientError.invalidInput
+      check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8)
+        s!"valid definition with extraLines near EOF mismatch: {(toJson eofSnap).compress}"
+      -- Non-regular FIFO target must fail immediately without blocking in readSource.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "FIFO definition target was not rejected before reading"
+      check (← failsWith (snapshotLocation client "mock" { uri := fifoUri, range := range 0 0 0 1 } { maxQueriesPerCodeBlock := 0 })
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "snapshotLocation did not reject FIFO target before reading"
   IO.println "Source excerpt validation and capture checks passed"
 
 def main (args : List String) : IO Unit := do

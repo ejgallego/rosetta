@@ -477,7 +477,12 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         let #[target] := targets
           | throw <| ClientError.invalidInput
               s!"expected unique definition for '{reference}', got {targets.size}"
-        if sameDocumentUri target.uri doc.uri then
+        let isProbeSelf ← if sameDocumentUri target.uri doc.uri then
+            pure true
+          else do
+            let targetDoc? ← client.document? target.uri
+            pure (targetDoc?.any fun d => d.uri == doc.uri && d.version == doc.version)
+        if isProbeSelf then
           throw <| ClientError.invalidInput
             s!"definition for '{reference}' resolved to temporary probe overlay"
         return target
@@ -485,9 +490,11 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
       client.withSourceDocument target.uri profile.languageId fun doc => do
         options.checkCancelled
         let docIndex := SourceIndex.ofString (← doc.text)
+        let some (validRange, _, _) := docIndex.clampedByteRange? target.range
+          | throw (.protocol "invalid source range")
         let lastLine := if docIndex.lineCount == 0 then 0 else docIndex.lineCount - 1
-        let startLine := min target.range.start.line lastLine
-        let endLine := min (max startLine (target.range.end.line + extraLines)) lastLine
+        let startLine := validRange.start.line
+        let endLine := min (validRange.end.line + extraLines) lastLine
         let endCol := (docIndex.lineLength? endLine).getD 0
         let fullLineRange : Lsp.Range := ⟨⟨startLine, 0⟩, ⟨endLine, endCol⟩⟩
         let some (clampedRange, _, _) := docIndex.clampedByteRange? fullLineRange

@@ -498,9 +498,9 @@ def pendingCodeRequest (config : CodeConfig) (contents : Lean.Doc.VersoCodeBlock
   pendingRequest config .code text lineStarts
 
 /-- Build a compiled `PendingRequest` for a single-line inline reference from raw text
-and its authored syntax node without starting a prover. When `stx` is a quoted string
-literal directly wrapping `text` (`"<text>"`), the recorded authored origin points at the
-first character inside the quotes. -/
+and its authored syntax node without starting a prover. Requires `stx`'s raw source to
+match either `text` directly or the unescaped quoted string literal `"<text>"` (in which
+case the recorded authored origin points at the first character inside the quotes). -/
 def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax) :
     DocElabM PendingRequest := do
   if text.trimAscii.isEmpty || text.any (fun c => c == '\n' || c == '\r') then
@@ -508,7 +508,13 @@ def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax)
   let some range := stx.getRange? | throwErrorAt stx "reference request requires source positions"
   let fileMap ← getFileMap
   let raw := range.start.extract fileMap.source range.stop
-  let startByte := if raw == "\"" ++ text ++ "\"" then range.start.byteIdx + 1 else range.start.byteIdx
+  let startByte ←
+    if raw == text then
+      pure range.start.byteIdx
+    else if raw == "\"" ++ text ++ "\"" then
+      pure (range.start.byteIdx + 1)
+    else
+      throwErrorAt stx "reference request text must match its authored source exactly"
   let (editorIndex, _) ← getAuthoredSourceCache fileMap.source
   let some position := editorIndex.index.position? startByte
     | throwErrorAt stx "invalid authored reference offset"
@@ -802,14 +808,15 @@ def enrich (resolveSource : SourceResolver) (bundle : Bundle) (part : Part Manua
   for snapshot in bundle.requests do
     let existing := bundleKeysByCtx[snapshot.context]?.getD []
     bundleKeysByCtx := bundleKeysByCtx.insert snapshot.context (snapshot.key :: existing)
-  for (ctx, docKeysRev) in st.docKeysByCtx.toArray do
-    let bundleKeysRev := bundleKeysByCtx[ctx]?.getD []
-    unless docKeysRev == bundleKeysRev do
-      throw s!"analysis request order or membership changed for context '{ctx}'"
   let usedContexts := st.seenRequests.fold (init := ({} : Std.HashSet String)) fun contexts _ request =>
     contexts.insert request.context
   let usedContexts := st.seenExcerpts.fold (init := usedContexts) fun contexts _ excerpt =>
     contexts.insert excerpt.context
+  for ctx in usedContexts.toArray do
+    let docKeysRev := st.docKeysByCtx[ctx]?.getD []
+    let bundleKeysRev := bundleKeysByCtx[ctx]?.getD []
+    unless docKeysRev == bundleKeysRev do
+      throw s!"analysis request order or membership changed for context '{ctx}'"
   let contexts := bundle.contexts.filter fun context => usedContexts.contains context.key
   let content := part.content.filter fun
     | .other container _ => container.name != ``Block.lspContexts

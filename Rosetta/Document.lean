@@ -197,6 +197,17 @@ def Bundle.find (bundle : Bundle) (request : Request) : Except String RequestSna
   unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
   return snapshot
 
+private def validateExcerptRange (key : String) (target : SourceTarget)
+    (snapshot : SourceSnapshot) : Except String Unit :=
+  match target with
+  | .file _ (some expectedRange) =>
+    unless snapshot.range == expectedRange do
+      throw s!"source excerpt range does not match target: {key}"
+  | .file _ none =>
+    unless snapshot.range.start == ⟨0, 0⟩ do
+      throw s!"whole-file source excerpt must start at line 0, character 0: {key}"
+  | _ => pure ()
+
 /-- Find the saved workspace source excerpt matching `request` after validating its target. -/
 def Bundle.findExcerpt (bundle : Bundle) (request : SourceExcerptRequest) :
     Except String SourceExcerptSnapshot := do
@@ -204,6 +215,7 @@ def Bundle.findExcerpt (bundle : Bundle) (request : SourceExcerptRequest) :
   let some excerpt := bundle.excerpts.find? (·.key == request.key)
     | throw s!"missing source excerpt for {request.key}"
   unless excerpt.matchesRequest request do throw s!"source excerpt changed: {request.key}"
+  validateExcerptRange excerpt.key excerpt.target excerpt.snapshot
   return excerpt
 
 /-- Map each involved text line independently, retaining deindentation gaps. -/
@@ -294,6 +306,7 @@ def Bundle.validate (bundle : Bundle) : Except String Unit := do
     unless contextKeys.contains excerpt.context do throw s!"missing context: {excerpt.context}"
     excerpt.target.validate
     excerpt.snapshot.validate
+    validateExcerptRange excerpt.key excerpt.target excerpt.snapshot
     excerptKeys := excerptKeys.insert excerpt.key
 
 /-- Decode and validate a saved analysis bundle. -/

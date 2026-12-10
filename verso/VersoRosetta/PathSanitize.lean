@@ -345,8 +345,7 @@ public def sanitizedUriBasename? (raw : String) : Option String := do
       let rest := stripUriQueryFragment (String.Pos.Raw.extract raw afterScheme raw.rawEndPos)
       let uriPath ← if let some afterSlashes := rest.dropPrefix? "//" then
           -- Skip authority (`//host/path` or `///path`); an authority with no path yields none.
-          let authority := afterSlashes.takeWhile (fun c => c != '/' && c != '\\')
-          let tail := afterSlashes.drop authority.utf8ByteSize
+          let tail := afterSlashes.dropWhile (fun c => c != '/' && c != '\\')
           guard (!tail.isEmpty)
           pure tail.copy
         else pure rest
@@ -368,7 +367,7 @@ public def sanitizedUriBasename? (raw : String) : Option String := do
       if c0.isAlpha && c1 == ':' then
         base := String.Pos.Raw.extract base p2 base.rawEndPos
   guard (!base.isEmpty && base != "." && base != "..")
-  guard (!base.any fun c => c.toNat < 0x20 || c.toNat == 0x7f)
+  guard (!base.any fun c => c.toNat < 0x20 || (0x7f ≤ c.toNat && c.toNat ≤ 0x9f))
   return base
 
 end Internal

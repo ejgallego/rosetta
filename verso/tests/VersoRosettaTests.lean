@@ -118,6 +118,22 @@ def quotedRef : RoleExpander
   let (_, qMsgs) ← Lean.Elab.process quoteSource ((← Lean.getEnv).setMainModule `QuotedRefExt) (← Lean.getOptions)
   for message in qMsgs.toList do
     if message.severity == .error then Lean.logError message.data
+  -- Verify escaped string literal whose raw source does not match decoded text is rejected.
+  let escapedSource := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta
+@[role_expander escapedRef]
+def escapedRef : RoleExpander
+  | args, _ => do
+    let #[.anon (.str s)] := args | Lean.throwError "expected one string argument"
+    let req ← pendingReferenceRequest { key? := some "e", context := "demo" } s.getString s.raw
+    return #[← ``(Inline.other (Inline.lspReference $(Lean.quote req)) #[])]
+#docs (Genre.Manual) escDoc "Escaped ref" :=
+:::::::
+{escapedRef "Nat.\x61dd"}[x]
+:::::::
+"#
+  let (_, escMsgs) ← Lean.Elab.process escapedSource ((← Lean.getEnv).setMainModule `EscRefExt) (← Lean.getOptions)
+  unless ← escMsgs.toList.anyM (fun m => do return m.severity == .error && (← m.data.toString).contains "must match its authored source exactly") do
+    Lean.logError "pendingReferenceRequest did not reject escaped string literal"
   let badExcerptSource := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta Rosetta
 @[directive]
 def badSource : DirectiveExpanderOf Unit
@@ -1727,6 +1743,7 @@ private def sanitizationChecks : IO Unit := do
       ("C:Foo.lean", 0, some "Foo.lean:1"),
       ("\\\\server\\share\\dir\\Foo.thy", 11, some "Foo.thy:12"),
       ("file://server/share/Foo.thy", 11, some "Foo.thy:12"),
+      ("file://例/Foo.lean", 0, some "Foo.lean:1"),
       ("/home/alice/Lib.lean", 5, some "Lib.lean:6"),
       ("file:///home/alice/dir/", 0, none),
       ("file:///home/alice/foo%2F", 0, none),
@@ -1738,6 +1755,9 @@ private def sanitizationChecks : IO Unit := do
       ("file:///home/alice/%FF.lean", 0, none),
       ("file:///home/alice/bad%00.lean", 0, none),
       ("file:///home/alice/bad%0A.lean", 0, none),
+      ("file:///home/alice/bad%C2%85.lean", 0, none),
+      ("/home/alice/bad\u0085.lean", 0, none),
+      ("/home/alice/bad\u009f.lean", 0, none),
       ("", 0, none)] do
     let actual := formatUriLocation? uri line0
     check (actual == expected)
@@ -2153,6 +2173,15 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   check (rejects s!"conflicting source excerpt identity: {exReq.key}"
       (enrich noResolver exBundle conflictingExPart))
     "enrich did not reject conflicting source excerpt identities"
+  -- Removing the last authored request in a context that still has an excerpt must reject stale bundle requests.
+  let staleAuthoredBundle : Bundle := {
+    exBundle with
+    requests := #[{
+      key := "removed-authored", context := "ext-only", kind := .code, text := "stale"
+      languageId := "isabelle", tokens := .ok #[], diagnostics := #[], queries := #[] }] }
+  check (rejects "analysis request order or membership changed for context 'ext-only'"
+      (enrich noResolver staleAuthoredBundle exPart))
+    "enrich accepted stale authored requests in an excerpt-only context"
   let enrichedEx ← IO.ofExcept <| enrich noResolver exBundle exPart fun target =>
     if target == exDefTarget then some "https://docs.example/HOL/Nat#add_0" else none
   let exOut := output / "excerpt-replay"

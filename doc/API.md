@@ -292,9 +292,19 @@ Set `ContextProfile.collectSourceDiagnostics?` when the profile's diagnostic
 collector applies to existing workspace/library documents (enabled on the Rust,
 Rocq, clangd, and Lean profiles; `none` on Isabelle because Isabelle's
 scratch-theory trailer is absent from existing `.thy` files). Captured excerpts
-are validated by `Bundle.validate`, serialized in `Bundle.excerpts` (optional
-in rev-3 JSON for compatibility with bundles containing no excerpts), and
-looked up via `Bundle.findExcerpt`.
+are validated by `Bundle.validate` (including checking `.file` range matches),
+serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
+bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note
+that while `SourceTarget` / `SourceExcerptRequest` selectors are relocatable and
+replay works offline without a prover, the captured `SourceSnapshot.uri` (and
+structured `DefinitionTarget.uri` fields) retain the capture machine's absolute
+file URI—including after `sanitizeBundle`, which sanitizes display text while
+preserving structured URIs for `externalLink` matching. Render display locations
+through `formatUriLocation?` / `formatDefinitionTarget?` /
+`formatSnapshotDefinitionLocation?` (used automatically for `Block.lspSource`'s
+`data-rosetta-location` attribute); callers publishing bundles to public
+repositories should rewrite structured `uri` fields if host paths must not
+appear in the JSON artifact itself.
 
 In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
 `VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,
@@ -477,10 +487,12 @@ source-directory moves.
 Custom Verso code-block and reference extensions can call
 `VersoRosetta.pendingCodeRequest` (for code blocks) or
 `VersoRosetta.pendingReferenceRequest config text stx` (for single-line inline
-references, adjusting the authored origin inside quoted string literals when
-`stx` wraps `text`) to build a `PendingRequest` using the same authored source
-hash, line-start encoding, and automatic key rules as `lspCode` / `lspRef`, and
-convert it into a `Request` via `PendingRequest.toRequest`.
+references; requires `stx`'s raw source to match `text` directly or the
+unescaped quoted literal `"<text>"`, rejecting escaped literals whose source
+positions cannot map to a single line start) to build a `PendingRequest` using
+the same authored source hash, line-start encoding, and automatic key rules as
+`lspCode` / `lspRef`, and convert it into a `Request` via
+`PendingRequest.toRequest`.
 
 ### Editor projection primitive
 

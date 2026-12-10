@@ -212,13 +212,14 @@ class AnalysisPeer:
                 "hold-definition": "textDocument/definition"}
     identifier = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
-    def __init__(self, token_mode, hold_first_diagnostic, push_diagnostics):
+    def __init__(self, token_mode, hold_first_diagnostic, push_diagnostics, definition_targets=None):
         self.token_mode = token_mode
         self.documents = {}
         self.document_events = []
         self.requests = []
         self.hold_next_diagnostic = hold_first_diagnostic
         self.push_diagnostics = push_diagnostics
+        self.definition_targets = definition_targets or {}
 
     def tokens(self, text):
         data = []
@@ -258,6 +259,9 @@ class AnalysisPeer:
                     if match.start() <= position < match.end())
         if method == "textDocument/hover":
             reply(request_id, {"contents": "mock hover " + word})
+            return
+        if word in self.definition_targets:
+            reply(request_id, self.definition_targets[word])
             return
         first = next(match for match in self.identifier.finditer(text) if match.group() == word)
         before = text[:first.start()]
@@ -340,7 +344,8 @@ while True:
         options = params.get("initializationOptions") or {}
         if options.get("mode") == "analysis":
             analysis_peer = AnalysisPeer(options.get("tokenMode"), options.get("holdFirstDiagnostic", False),
-                                         options.get("pushDiagnostics", False))
+                                         options.get("pushDiagnostics", False),
+                                         options.get("definitionTargets"))
     if analysis_peer is not None and analysis_peer.handle(method, request_id, params):
         continue
     if method == "initialize":
