@@ -528,3 +528,25 @@ spans for live editor integrations and custom Verso extensions.
 - `RosettaProverProfiles.lean` is split into focused per-prover submodules under
   `RosettaProverProfiles/` (`Common`, `Rust`, `Coq`, `Clangd`, `Lean`,
   `Isabelle`) and re-exported unchanged from `RosettaProverProfiles`.
+
+## Source-excerpt bundle replay, reference request helper, and sanitized location formatters
+
+- `Rosetta` adds relocatable `SourceTarget` (`.symbol`, `.file`, `.definition`),
+  `SourceExcerptRequest`, `SourceExcerptSnapshot`, `Bundle.excerpts` (optional in
+  rev-3 JSON, validated in `Bundle.validate`), `Bundle.findExcerpt`, optional
+  `AnalysisOverlay.collectDiagnostics?`, `Document.isInitialVersion`, and optional
+  `excerpts : Array SourceExcerptRequest := #[]` on `analyze`,
+  `analyzeSharedSession`, `analyzeWithClient`, and `analyzeIsabelleRequests`.
+  Excerpt capture runs in requested order and calls `profile.collectDiagnostics`
+  directly (for existing Isabelle `.thy` files without a generated trailer,
+  `isabelleProfile` enforces bare-CR validation and explicitly reports
+  `complete := false` with `tokens := .unsupported`).
+- `VersoRosetta` adds `pendingReferenceRequest` (parallel to
+  `pendingCodeRequest`), `pendingSourceExcerpt`, `SourceExcerptPayload`,
+  `Block.lspSource`, and `collectExcerpts`, wired into `VersoRosetta.enrich` and
+  `sanitizeBundle`.
+- `VersoRosetta.Sanitize` adds `formatUriLocation?`, `formatDefinitionTarget?`,
+  and `formatSnapshotDefinitionLocation?` for safe `<basename>:<line>` provenance
+  display from `file:` URIs (ignoring non-`file:` schemes, percent-decoding before
+  separator splitting, rejecting `:` and control characters in basenames, and
+  suppressing synthetic scratch overlay targets when `localTargets` is non-empty).

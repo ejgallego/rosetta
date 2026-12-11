@@ -35,19 +35,6 @@ private def isabelleMarker (theory : String) : String := theory.toLower ++ "_com
 private def isabelleTrailer (theory : String) : String :=
   s!"term \"{isabelleMarker theory} :: prop\"\nend\n"
 
-private def isabelleOverlay (root : System.FilePath) (imports : String) :
-    EIO ClientError AnalysisOverlay := do
-  let serial ← isabelleSerial.atomically do
-    let serial ← get
-    set (serial + 1)
-    return serial
-  let theory := s!"Rosetta_{← IO.Process.getPID}_{← IO.monoNanosNow}_{serial}"
-  let document := root / (theory ++ ".thy")
-  if ← document.pathExists then throw (.invalidInput s!"Isabelle scratch theory already exists: {document}")
-  return {
-    document, preamble := s!"theory {theory} imports {imports} begin\n"
-    postamble := isabelleTrailer theory }
-
 private def decorationMethod : String := "PIDE/decoration"
 
 private def decorationClasses : Array String := #[
@@ -138,13 +125,27 @@ private def isabelleSpans (source : SourceIndex) (decorations : Decorations) :
   source.validateSemanticSpans sorted
   return sorted
 
-private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
+private def validateIsabelleSource (text : String) : Except String Unit :=
+  validateNoBareCR "Isabelle" text
+
+private def isabelleSourceEvidence (doc : Document) : EIO ClientError DiagnosticEvidence := do
+  let text ← doc.text
+  EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
+  return {
+    coverage := "Isabelle source theory without generated analysis trailer (decorations unverified)"
+    completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson false)]
+    diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
+    tokens? := some .unsupported }
+
+private def isabelleScratchEvidence (doc : Document) (expectedUri theory : String) (timeoutMs : Nat)
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticEvidence := do
-  let some theory := (localFileUriPath? doc.uri).bind System.FilePath.fileStem
-    | throw (.invalidInput "expected an Isabelle scratch theory")
-  let source := SourceIndex.ofString (← doc.text)
+  let text ← doc.text
+  EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
+  let source := SourceIndex.ofString text
   let trailer := isabelleTrailer theory
-  unless source.text.endsWith trailer do throw (.invalidInput "missing Isabelle analysis trailer")
+  unless sameDocumentUri doc.uri expectedUri && (← doc.isInitialVersion) &&
+      source.text.endsWith trailer do
+    return ← isabelleSourceEvidence doc
   let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
   let stop := start + (isabelleMarker theory).utf8ByteSize
   let (complete, tokens) ← try
@@ -165,8 +166,21 @@ private def isabelleEvidence (doc : Document) (timeoutMs : Nat)
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some tokens }
 
-private def validateIsabelleSource (text : String) : Except String Unit :=
-  validateNoBareCR "Isabelle" text
+private def isabelleOverlay (root : System.FilePath) (imports : String) (readinessTimeoutMs : Nat) :
+    EIO ClientError AnalysisOverlay := do
+  let serial ← isabelleSerial.atomically do
+    let serial ← get
+    set (serial + 1)
+    return serial
+  let theory := s!"Rosetta_{← IO.Process.getPID}_{← IO.monoNanosNow}_{serial}"
+  let document := root / (theory ++ ".thy")
+  if ← document.pathExists then throw (.invalidInput s!"Isabelle scratch theory already exists: {document}")
+  let uri := (System.Uri.pathToUri document : String)
+  return {
+    document, preamble := s!"theory {theory} imports {imports} begin\n"
+    postamble := isabelleTrailer theory
+    collectDiagnostics? := some fun doc cancel? =>
+      isabelleScratchEvidence doc uri theory readinessTimeoutMs cancel? }
 
 /-- Configure Isabelle's vscode_server for the requested session and project. -/
 def isabelleClientConfig (config : IsabelleConfig) : EIO ClientError ClientConfig := do
@@ -194,12 +208,12 @@ def isabelleProfile (key : String) (config : IsabelleConfig) : EIO ClientError C
   let imports := String.intercalate " " (config.imports.toList.map fun name => "\"" ++ name ++ "\"")
   return {
     key, languageId := "isabelle", client
-    overlay := isabelleOverlay client.root imports
+    overlay := isabelleOverlay client.root imports config.readinessTimeoutMs
     referenceEnvelope := fun _ =>
       if config.termReferences then ("term \\<open>", "\\<close>") else ("thm ", "")
     validateSource := validateIsabelleSource
     provenance := config.provenance
-    collectDiagnostics := fun doc cancel? => isabelleEvidence doc config.readinessTimeoutMs cancel? }
+    collectDiagnostics := fun doc _ => isabelleSourceEvidence doc }
 
 /-- High-level Isabelle session settings for running fact (`thm`) and optional
 term (`term \<open>...\<close>`) contexts inside a single `isabelle vscode_server`
@@ -322,21 +336,24 @@ and reference query offsets before starting any server via `Rosetta.analyzeShare
 def analyzeIsabelleRequests (requests : Array Request)
     (cfg : IsabelleSessionConfig := {})
     (options : AnalysisOptions := {})
-    (workspaceRoot? : Option System.FilePath := none) :
+    (workspaceRoot? : Option System.FilePath := none)
+    (excerpts : Array SourceExcerptRequest := #[]) :
     EIO ClientError Bundle := do
   if let some token := options.cancel? then
     if ← token.isCancelled then
       throw (.cancelled "analysis")
   let (factCtx, termCtx?) ← EIO.ofExcept <| cfg.validateContexts.mapError ClientError.invalidInput
-  for req in requests do
-    unless req.context == factCtx || termCtx? == some req.context do
+  let checkCtx (ctx : String) : EIO ClientError Unit := do
+    unless ctx == factCtx || termCtx? == some ctx do
       let expectedDesc := match termCtx? with
         | some termCtx => s!"'{factCtx}' or '{termCtx}'"
         | none => s!"'{factCtx}'"
-      throw (.invalidInput s!"unexpected Rosetta context '{req.context}' (expected {expectedDesc})")
-  if requests.isEmpty then
-    return { requests := #[], contexts := #[] }
+      throw (.invalidInput s!"unexpected Rosetta context '{ctx}' (expected {expectedDesc})")
+  for req in requests do checkCtx req.context
+  for ex in excerpts do checkCtx ex.context
+  if requests.isEmpty && excerpts.isEmpty then
+    return { requests := #[], contexts := #[], excerpts := #[] }
   let profiles ← cfg.toProfiles workspaceRoot?
-  Rosetta.analyzeSharedSession profiles requests options
+  Rosetta.analyzeSharedSession profiles requests options excerpts
 
 end Rosetta.ProverProfiles

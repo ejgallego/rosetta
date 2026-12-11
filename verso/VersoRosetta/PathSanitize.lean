@@ -288,6 +288,66 @@ private def applyTextEdits (text : String) (edits : Array TextEdit) : String := 
     copyStart := edit.stop
   return out ++ String.Pos.Raw.extract text ⟨copyStart⟩ text.rawEndPos
 
+private def hexNibble? (b : UInt8) : Option UInt8 :=
+  if 0x30 ≤ b && b ≤ 0x39 then some (b - 0x30)
+  else if 0x41 ≤ b && b ≤ 0x46 then some (b - 0x41 + 10)
+  else if 0x61 ≤ b && b ≤ 0x66 then some (b - 0x61 + 10)
+  else none
+
+private def percentDecodeUtf8? (text : String) : Option String := Id.run do
+  let bytes := text.toUTF8
+  let mut out := ByteArray.emptyWithCapacity bytes.size
+  let mut i := 0
+  while i < bytes.size do
+    let b := bytes[i]!
+    if b == 0x25 && i + 2 < bytes.size then
+      if let (some hi, some lo) := (hexNibble? bytes[i + 1]!, hexNibble? bytes[i + 2]!) then
+        out := out.push ((hi <<< 4) ||| lo)
+        i := i + 3
+        continue
+    out := out.push b
+    i := i + 1
+  return String.fromUTF8? out
+
+private def stripUriQueryFragment (text : String) : String := Id.run do
+  let mut p : String.Pos.Raw := 0
+  while !p.atEnd text do
+    let c := p.get text
+    if c == '?' || c == '#' then
+      return String.Pos.Raw.extract text 0 p
+    p := p.next text
+  return text
+
+/-- Extract a safe, path-sanitized filename from a `file:` URI (ignoring non-`file:`
+schemes and raw non-URI strings). Strips query/fragment and authority (`//host`),
+UTF-8 percent-decodes `%XX` sequences *before* splitting on `/` and `\` so encoded
+separators (including Windows `%5C` paths on Linux) cannot smuggle host directory
+segments, and rejects empty, `.`, `..`, `:`-containing basenames, invalid UTF-8, and
+C0/DEL/C1 control characters. -/
+public def sanitizedFileUriBasename? (raw : String) : Option String := do
+  guard ((raw.take 5).copy.toLower == "file:")
+  let rest := stripUriQueryFragment (raw.drop 5).copy
+  let uriPath ← if let some afterSlashes := rest.dropPrefix? "//" then
+      -- Skip authority (`//host/path` or `///path`); an authority with no path yields none.
+      let tail := afterSlashes.dropWhile (fun c => c != '/' && c != '\\')
+      guard (!tail.isEmpty)
+      pure tail.copy
+    else pure rest
+  let decoded ← percentDecodeUtf8? uriPath
+  if decoded.isEmpty then failure
+  let lastChar := (decoded.rawEndPos.prev decoded).get decoded
+  if lastChar == '/' || lastChar == '\\' then failure
+  let mut basePos := decoded.rawEndPos
+  while basePos.byteIdx > 0 do
+    let prev := basePos.prev decoded
+    let c := prev.get decoded
+    if c == '/' || c == '\\' then break
+    basePos := prev
+  let base := String.Pos.Raw.extract decoded basePos decoded.rawEndPos
+  guard (!base.isEmpty && base != "." && base != ".." && !base.contains ':')
+  guard (!base.any fun c => c.toNat < 0x20 || (0x7f ≤ c.toNat && c.toNat ≤ 0x9f))
+  return base
+
 end Internal
 
 /-- Strip host filesystem paths (`file:` URIs, multi-segment Unix absolute paths,

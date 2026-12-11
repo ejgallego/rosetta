@@ -2651,9 +2651,13 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "    elif m == 'textDocument/didOpen':\n" ++
       "        doc = msg['params']['textDocument']\n" ++
       "        lines = doc['text'].splitlines()\n" ++
-      "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2])\n" ++
-      "        span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
-      "        entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else [])} for c in DECORATION_CLASSES]\n" ++
+      "        marker = re.fullmatch(r'term \"([a-z0-9_]+) :: prop\"', lines[-2]) if len(lines) >= 2 else None\n" ++
+      "        kw_spans = [{'range': [1, 0, 1, 5]}] if len(lines) > 1 and lines[1].startswith('lemma') else []\n" ++
+      "        if marker is not None:\n" ++
+      "            span = [len(lines) - 2, marker.start(1), len(lines) - 2, marker.end(1)]\n" ++
+      "            entries = [{'type': c, 'content': ([{'range': span}] if c == 'text_free' else (kw_spans if c == 'text_keyword1' else []))} for c in DECORATION_CLASSES]\n" ++
+      "        else:\n" ++
+      "            entries = [{'type': c, 'content': (kw_spans if c == 'text_keyword1' else [])} for c in DECORATION_CLASSES]\n" ++
       "        entries += [{'type': c, 'content': []} for c in IDLE_CLASSES]\n" ++
       "        send({'method': 'PIDE/decoration', 'params': {'uri': doc['uri'], 'entries': entries}})\n" ++
       "    elif m == 'textDocument/hover':\n" ++
@@ -2679,17 +2683,111 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
         | .invalidInput msg => msg.contains "incompatible client configurations"
         | _ => false))
       "analyzeSharedSession did not reject incompatible client configurations before launch"
+    let sampleThy := dir / "Sample.thy"
+    IO.FS.writeFile sampleThy
+      "theory Sample imports Main begin\nlemma add_0: True by simp\nterm \"sample_complete :: prop\"\nend\n"
+    let crlfThy := dir / "Crlf.thy"
+    IO.FS.writeFile crlfThy "theory Crlf imports Main begin\r\nlemma ok: True by simp\r\nend\r\n"
+    let bareCrThy := dir / "BareCR.thy"
+    IO.FS.writeFile bareCrThy "theory BareCR imports Main begin\rlemma bad: True by simp\nend\n"
+    let thyExcerpt : SourceExcerptRequest := {
+      key := "ex-sample-thy", context := "isabelle"
+      target := .file "Sample.thy" (some (range 1 0 1 25)) }
+    let crlfExcerpt : SourceExcerptRequest := {
+      key := "ex-crlf-thy", context := "isabelle"
+      target := .file "Crlf.thy" (some (range 1 0 1 22)) }
     let factCode := req "isabelle" "fact-code" .code "typedecl ready"
     let bundle ← analyzeIsabelleRequests #[
       factCode,
       factCode,
       req "isabelle" "fact-ref" .reference "HOL.refl",
       req "isabelle-terms" "term-ref" .reference "True"] stubCfg { maxQueriesPerCodeBlock := 0 }
+      (excerpts := #[thyExcerpt, crlfExcerpt])
     check (bundle.contexts.map (·.key) == #["isabelle", "isabelle-terms"] &&
         bundle.requests.map (·.key) == #["fact-code", "fact-ref", "term-ref"])
       "single-session Isabelle runner did not deduplicate and merge both contexts in order"
+    let thySnap ← EIO.ofExcept <| (bundle.findExcerpt thyExcerpt).mapError ClientError.invalidInput
+    check (thySnap.snapshot.text == "lemma add_0: True by simp" &&
+        (thySnap.snapshot.tokens matches .unsupported))
+      s!"Isabelle source theory excerpt without trailer did not report unsupported tokens: {(toJson thySnap).compress}"
+    let crlfSnap ← EIO.ofExcept <| (bundle.findExcerpt crlfExcerpt).mapError ClientError.invalidInput
+    check (crlfSnap.snapshot.text == "lemma ok: True by simp" &&
+        (crlfSnap.snapshot.tokens matches .unsupported))
+      s!"Isabelle CRLF source theory excerpt mismatch: {(toJson crlfSnap).compress}"
     let launchCount := (← IO.FS.readFile launchesFile).splitOn "\n" |>.filter (!·.isEmpty) |>.length
     check (launchCount == 1) s!"expected 1 Isabelle server launch for both contexts, got {launchCount}"
+    -- Existing-theory capture must reject bare CR (including on borrowed overlays) and never
+    -- inherit stale version-1 decorations across edits to the same URI.
+    let stubProfiles ← stubCfg.toProfiles
+    let some factProfile := stubProfiles[0]? | throw (.invalidInput "missing Isabelle fact profile")
+    Client.withSession factProfile.client fun client => do
+      let bareCrExcerpt : SourceExcerptRequest := {
+        key := "ex-bare-cr", context := "isabelle"
+        target := .file "BareCR.thy" (some (range 0 0 0 10)) }
+      check (← failsWith (analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[bareCrExcerpt])
+        (fun err => match err with | .invalidInput msg => msg.contains "bare CR" | _ => false))
+        "Isabelle existing-theory excerpt did not reject bare CR on disk"
+      let sampleUri := (System.Uri.pathToUri (← IO.FS.realPath sampleThy) : String)
+      let ownedRef ← IO.mkRef (← client.openDocument sampleUri "isabelle"
+        "theory Sample imports Main begin\nlemma add_0: True by simp\nterm \"sample_complete :: prop\"\nend\n")
+      try
+        let v1Ev ← factProfile.collectDiagnostics (← ownedRef.get).toDocument none
+        check (v1Ev.completion.getObjValD "complete" == toJson false &&
+            (v1Ev.tokens? matches some .unsupported))
+          "Isabelle existing-theory collectDiagnostics mistook matching trailer text for a fresh scratch overlay"
+        -- Edit to a comment while keeping the matching trailer text, without the peer sending new decorations:
+        -- v2 must still take the incomplete/.unsupported path and never inherit v1's keyword token.
+        ownedRef.set (← (← ownedRef.get).change
+          "theory Sample imports Main begin\n(* comment, not a lemma *)\nterm \"sample_complete :: prop\"\nend\n")
+        let commentExcerpt : SourceExcerptRequest := {
+          key := "ex-sample-v2", context := "isabelle"
+          target := .file "Sample.thy" (some (range 1 0 1 26)) }
+        let v2Bundle ← analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[commentExcerpt]
+        let v2Snap ← EIO.ofExcept <| (v2Bundle.findExcerpt commentExcerpt).mapError ClientError.invalidInput
+        check (v2Snap.snapshot.text == "(* comment, not a lemma *)" &&
+            (v2Snap.snapshot.tokens matches .unsupported))
+          s!"edited Isabelle theory inherited stale tokens from v1: {(toJson v2Snap).compress}"
+        -- Borrowed overlay with bare CR must also be rejected.
+        ownedRef.set (← (← ownedRef.get).change "theory Sample imports Main begin\rlemma bad: True by simp\nend\n")
+        check (← failsWith (analyzeWithClient client factProfile #[] { maxQueriesPerCodeBlock := 0 } #[thyExcerpt])
+          (fun err => match err with | .invalidInput msg => msg.contains "bare CR" | _ => false))
+          "Isabelle borrowed overlay with bare CR was not rejected"
+      finally
+        (← ownedRef.get).close
+      -- Close-before-collection + reopen of an allocated scratch URI must NOT consume v1's marker/tokens.
+      let ov ← factProfile.overlay
+      let ovUri := (System.Uri.pathToUri ov.document : String)
+      let firstOpen ← client.openDocument ovUri "isabelle"
+        (ov.preamble ++ "lemma add_0: True by simp\n" ++ ov.postamble)
+      check (← firstOpen.toDocument.isInitialVersion) "first open should report isInitialVersion = true"
+      -- Wait for the peer's PIDE/decoration notification to land before closing without collecting.
+      let waitDeadline := (← IO.monoMsNow) + 2000
+      repeat
+        let (notifs, _) ← client.notifications
+        if notifs.any (fun n => n.getObjValD "method" == toJson "PIDE/decoration" &&
+            (n.getObjValD "params").getObjValD "uri" == toJson ovUri) then break
+        check ((← IO.monoMsNow) < waitDeadline) "stub did not publish v1 scratch decorations"
+        IO.sleep 10
+      firstOpen.close
+      -- Even if a symlink is created at the scratch path (changing its canonical filesystem target)
+      -- and the URI is reopened via an equivalent local URI spelling, isInitialVersion must be false.
+      let symTarget := dir / "sym-target.thy"
+      IO.FS.writeFile symTarget "theory SymTarget imports Main begin\nend\n"
+      let lnScratch ← IO.Process.output { cmd := "ln", args := #["-s", symTarget.toString, ov.document.toString] }
+      check (lnScratch.exitCode == 0) "failed to create symlink at scratch path"
+      let shortOvUri := "file:" ++ (ovUri.drop "file://".length).toString
+      let reopened ← client.openDocument shortOvUri "isabelle"
+        (ov.preamble ++ "(* comment, not a lemma *)\n" ++ ov.postamble)
+      try
+        check (!(← reopened.toDocument.isInitialVersion))
+          "reopened URI after symlink swap should report isInitialVersion = false"
+        let ovCollector := ov.collectDiagnostics?.getD factProfile.collectDiagnostics
+        let reopenedEv ← ovCollector reopened.toDocument none
+        check (reopenedEv.completion.getObjValD "complete" == toJson false &&
+            (reopenedEv.tokens? matches some .unsupported))
+          s!"reopened scratch URI consumed previous document's marker/tokens: {reopenedEv.completion.compress}"
+      finally
+        reopened.close
   IO.println "IsabelleSessionConfig and single-session analyzeIsabelleRequests passed"
 
 private def leanProfileChecks : EIO ClientError Unit :=
@@ -2923,6 +3021,45 @@ private def leanProfileChecks : EIO ClientError Unit :=
       check (← failsWith (analyzeWithDocument client supersedingProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
         (fun error => error matches .staleDocument _ _ _))
         "analyzeWithDocument returned a bundle for a superseded document version"
+      -- 8. Workspace & external library source excerpts via live lean --server.
+      let helperPath := dir / "Helper.lean"
+      let helperText := "def helperVal : Nat := 42\ndef helperNext : Nat := helperVal + 1\n"
+      IO.FS.writeFile helperPath helperText
+      let exFile : SourceExcerptRequest := {
+        key := "ex-helper", context := "lean"
+        target := .file "Helper.lean" (some (range 0 0 0 25)) }
+      let exDef : SourceExcerptRequest := {
+        key := "ex-nat-add", context := "lean"
+        target := .definition "Nat.add" 2 }
+      let exBundle ← analyzeWithClient client profile #[] { maxQueriesPerCodeBlock := 2 } #[exFile, exDef]
+      check (exBundle.requests.isEmpty && exBundle.excerpts.size == 2 && exBundle.contexts.size == 1)
+        "excerpt-only analyzeWithClient produced unexpected bundle counts"
+      let exJson ← EIO.ofExcept <| exBundle.toJsonString.mapError ClientError.invalidInput
+      let exParsed ← EIO.ofExcept <| (Bundle.parseJson exJson).mapError ClientError.invalidInput
+      let helperSnap ← EIO.ofExcept <| (exParsed.findExcerpt exFile).mapError ClientError.invalidInput
+      check (helperSnap.snapshot.text == "def helperVal : Nat := 42" &&
+          helperSnap.snapshot.languageId == "lean4" &&
+          (match helperSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false) &&
+          helperSnap.snapshot.diagnostics.isEmpty)
+        s!"Lean .file source excerpt mismatch: {(toJson helperSnap).compress}"
+      let natAddSnap ← EIO.ofExcept <| (exParsed.findExcerpt exDef).mapError ClientError.invalidInput
+      check (natAddSnap.snapshot.text.contains "add" &&
+          natAddSnap.snapshot.languageId == "lean4" &&
+          natAddSnap.snapshot.range.end.line ≥ natAddSnap.snapshot.range.start.line &&
+          (match natAddSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false))
+        s!"Lean .definition Nat.add excerpt mismatch: {(toJson natAddSnap).compress}"
+      -- A definition resolving to the analysis overlay itself is rejected.
+      let selfProfile ← leanProfile "lean" {
+        client := baseClient, readinessTimeoutMs := 60000
+        preamble := "def rosetta_probe_self : Nat := 0" }
+      let exSelf : SourceExcerptRequest := {
+        key := "ex-self", context := "lean"
+        target := .definition "rosetta_probe_self" 0 }
+      check (← failsWith (analyzeWithClient client selfProfile #[] {} #[exSelf])
+        (fun error => match error with
+          | .invalidInput msg => msg.contains "analysis overlay"
+          | _ => false))
+        "captureExcerpt allowed a definition resolving to the analysis overlay"
       if let some current ← slot.get then
         current.close
         slot.set none
@@ -2933,6 +3070,200 @@ private def leanProfileChecks : EIO ClientError Unit :=
       c.isAlive))) "closed client still reported isAlive = true"
   IO.println "Lean 4 profile (validation, live lean --server, errors, fatal import, cancellation) passed"
 
+private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
+  -- 1. Pure SourceTarget.validate checks.
+  for valid in #[
+      SourceTarget.symbol "foo" none,
+      SourceTarget.symbol "foo" (some "Mod"),
+      SourceTarget.file "src/lib.rs" none,
+      SourceTarget.file "Foo.lean" (some (range 0 0 0 3)),
+      SourceTarget.definition "Nat.add" 2] do
+    check valid.validate.isOk s!"SourceTarget.validate rejected valid target: {(toJson valid).compress}"
+  for invalid in #[
+      SourceTarget.symbol "" none,
+      SourceTarget.symbol "   " none,
+      SourceTarget.symbol "a\x00b" none,
+      SourceTarget.symbol "a" (some ""),
+      SourceTarget.symbol "a" (some "b\x00c"),
+      SourceTarget.file "" none,
+      SourceTarget.file "/etc/passwd" none,
+      SourceTarget.file "a/../b.rs" none,
+      SourceTarget.file "./a.rs" none,
+      SourceTarget.file "a//b.rs" none,
+      SourceTarget.file "a\\b.rs" none,
+      SourceTarget.file "C:foo.rs" none,
+      SourceTarget.file "a\x00b.rs" none,
+      SourceTarget.file "a.rs" (some (range 2 0 1 0)),
+      SourceTarget.definition "" 0,
+      SourceTarget.definition "  " 0,
+      SourceTarget.definition "a\nb" 0,
+      SourceTarget.definition "a\rb" 0,
+      SourceTarget.definition "a\x00b" 0] do
+    check (!invalid.validate.isOk) s!"SourceTarget.validate accepted invalid target: {(toJson invalid).compress}"
+  -- 2. Rev-3 JSON without "excerpts" key still parses with empty excerpts.
+  let legacyJson := "{\"formatRevision\":3,\"requests\":[],\"contexts\":[]}"
+  let legacyBundle ← EIO.ofExcept <| (Bundle.parseJson legacyJson).mapError ClientError.invalidInput
+  check legacyBundle.excerpts.isEmpty "rev-3 JSON without excerpts did not default to empty"
+  -- 3. Bundle.validate / findExcerpt rejection paths.
+  let validSnap : SourceSnapshot := {
+    uri := "file:///ws/a.txt", range := range 0 0 0 5, text := "hello", languageId := "mock"
+    tokens := .ok #[], diagnostics := #[], queries := #[] }
+  let exReq : SourceExcerptRequest := { key := "ex1", context := "demo", target := .file "a.txt" none }
+  let exSnap : SourceExcerptSnapshot := { key := "ex1", context := "demo", target := .file "a.txt" none, snapshot := validSnap }
+  let ctx : ContextObservation := {
+    key := "demo", languageId := "mock", diagnosticCoverage := "test", completion := .null, generatedDiagnostics := #[] }
+  let goodBundle : Bundle := { requests := #[], contexts := #[ctx], excerpts := #[exSnap] }
+  check goodBundle.validate.isOk "valid excerpt bundle failed validation"
+  check (goodBundle.findExcerpt exReq).isOk "findExcerpt missed valid excerpt"
+  check (!(goodBundle.findExcerpt { exReq with key := "missing" }).isOk) "findExcerpt accepted missing key"
+  check (!(goodBundle.findExcerpt { exReq with target := .file "b.txt" none }).isOk) "findExcerpt accepted changed target"
+  check (!({ goodBundle with excerpts := #[exSnap, exSnap] }).validate.isOk) "Bundle.validate accepted duplicate excerpt key"
+  check (!({ goodBundle with contexts := #[] }).validate.isOk) "Bundle.validate accepted excerpt with missing context"
+  check (!({ goodBundle with excerpts := #[{ exSnap with target := .file "../bad" none }] }).validate.isOk)
+    "Bundle.validate accepted invalid excerpt target"
+  check (!({ goodBundle with excerpts := #[{ exSnap with snapshot := { validSnap with text := "wrong length" } }] }).validate.isOk)
+    "Bundle.validate accepted mismatched excerpt snapshot range"
+  -- .file range mismatches must be rejected by both Bundle.validate and Bundle.findExcerpt.
+  let wrongRangeReq : SourceExcerptRequest := {
+    key := "ex-wrong-range", context := "demo", target := .file "a.txt" (some (range 19 0 19 5)) }
+  let wrongRangeSnap : SourceExcerptSnapshot := {
+    key := wrongRangeReq.key, context := "demo", target := wrongRangeReq.target, snapshot := validSnap }
+  let wrongRangeBundle : Bundle := { requests := #[], contexts := #[ctx], excerpts := #[wrongRangeSnap] }
+  check (!wrongRangeBundle.validate.isOk)
+    "Bundle.validate accepted a .file excerpt whose snapshot range differed from its target range"
+  check (!(wrongRangeBundle.findExcerpt wrongRangeReq).isOk)
+    "Bundle.findExcerpt accepted a .file excerpt whose snapshot range differed from its target range"
+  let shiftedWholeSnap : SourceSnapshot := {
+    validSnap with range := range 1 0 1 5 }
+  let badWholeReq : SourceExcerptRequest := { key := "ex-whole", context := "demo", target := .file "a.txt" none }
+  let badWholeBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := badWholeReq.key, context := "demo", target := badWholeReq.target, snapshot := shiftedWholeSnap }] }
+  check (!badWholeBundle.validate.isOk && !(badWholeBundle.findExcerpt badWholeReq).isOk)
+    "whole-file .file excerpt starting past (0,0) was not rejected"
+  -- 4. Mock server end-to-end: .file capture, dedup, conflict, symlink escape, directory, missing file.
+  let server ← IO.FS.realPath server
+  IO.FS.withTempDir fun dir => do
+    let root := dir / "ws"
+    let outside := dir / "outside"
+    IO.FS.createDirAll (root / "sub")
+    IO.FS.createDirAll outside
+    IO.FS.writeFile (root / "sample.txt") "alpha beta\ngamma\n"
+    IO.FS.writeFile (outside / "secret.txt") "secret\n"
+    let ln ← IO.Process.output { cmd := "ln", args := #["-s", (outside / "secret.txt").toString, (root / "escape.txt").toString] }
+    check (ln.exitCode == 0) "failed to create escape symlink"
+    let profile : ContextProfile := {
+      key := "demo", languageId := "mock"
+      client := { command := "python3", args := #[server.toString], root }
+      overlay := AnalysisOverlay.static "overlay.txt"
+      collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[] } }
+    let fullReq : SourceExcerptRequest := { key := "full", context := "demo", target := .file "sample.txt" none }
+    let sliceReq : SourceExcerptRequest := { key := "slice", context := "demo", target := .file "sample.txt" (some (range 0 0 0 5)) }
+    -- Duplicate identical excerpts deduplicate cleanly; analyzeSharedSession captures excerpts too.
+    let bundle ← analyzeSharedSession #[profile] #[] { maxQueriesPerCodeBlock := 0 } #[fullReq, fullReq, sliceReq]
+    check (bundle.excerpts.size == 2 && bundle.requests.isEmpty && bundle.contexts.size == 1)
+      "analyzeSharedSession did not deduplicate or capture excerpts"
+    let fullFound ← EIO.ofExcept <| (bundle.findExcerpt fullReq).mapError ClientError.invalidInput
+    let sliceFound ← EIO.ofExcept <| (bundle.findExcerpt sliceReq).mapError ClientError.invalidInput
+    check (fullFound.snapshot.text == "alpha beta\ngamma\n" && sliceFound.snapshot.text == "alpha")
+      "mock .file excerpt captured unexpected text"
+    -- Conflicting excerpt identity and invalid .definition query offsets fail before launching server.
+    let unlaunched : ContextProfile := { profile with client := { profile.client with command := (dir / "missing-exe").toString } }
+    check (← failsWith (analyze #[unlaunched] #[] {} #[fullReq, { fullReq with target := sliceReq.target }])
+      (fun err => match err with | .invalidInput msg => msg.contains "conflicting source excerpt identity" | _ => false))
+      "conflicting excerpt identity was not rejected before server startup"
+    let badOffsetProfile : ContextProfile := { unlaunched with referenceQueryOffset := fun _ => 1 }
+    check (← failsWith (analyzeSharedSession #[badOffsetProfile] #[] {}
+        #[{ key := "bad-def-offset", context := "demo", target := .definition "😀x" 0 }])
+      (fun err => match err with | .invalidInput msg => msg.contains "UTF-8 character" | _ => false))
+      "invalid .definition referenceQueryOffset was not rejected before server startup"
+    -- Symlink escape, directory target, missing file, and wrong-context analyzeWithClient are rejected.
+    Client.withSession profile.client fun client => do
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "esc", context := "demo", target := .file "escape.txt" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "escapes workspace root" | _ => false))
+        "symlink escape excerpt was not rejected"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "dir", context := "demo", target := .file "sub" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "directory excerpt was not rejected"
+      -- Even with an open caller overlay at the directory URI, .file must still reject non-regular targets.
+      let subUri := (System.Uri.pathToUri (← IO.FS.realPath (root / "sub")) : String)
+      let dirOverlay ← client.openDocument subUri "mock" "fake overlay"
+      try
+        check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "dir-ov", context := "demo", target := .file "sub" none }])
+          (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+          "open directory overlay bypassed .file regular-file check"
+      finally
+        dirOverlay.close
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "miss", context := "demo", target := .file "nope.txt" none }])
+        (fun err => match err with | .invalidInput msg => msg.contains "file not found" | _ => false))
+        "missing file excerpt was not rejected"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ fullReq with context := "other" }])
+        (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
+        "analyzeWithClient accepted excerpt for another context"
+    -- 5. Regression tests for .definition probe symlink alias, out-of-bounds server line, EOF clamping, and FIFO guard.
+    let probeReal := root / "probe.txt"
+    let probeAlias := root / "probe-alias.txt"
+    let threeLine := root / "three.txt"
+    let fifoPath := root / "pipe.fifo"
+    IO.FS.writeFile probeReal "disk probe content\n"
+    IO.FS.writeFile threeLine "line zero\nline one\nline two"
+    let lnProbe ← IO.Process.output { cmd := "ln", args := #["-s", probeReal.toString, probeAlias.toString] }
+    check (lnProbe.exitCode == 0) "failed to create probe symlink alias"
+    let mkFifo ← IO.Process.output { cmd := "mkfifo", args := #[fifoPath.toString] }
+    check (mkFifo.exitCode == 0) "failed to create test FIFO"
+    let probeAliasUri := (System.Uri.pathToUri probeAlias : String)
+    let threeUri := (System.Uri.pathToUri (← IO.FS.realPath threeLine) : String)
+    let fifoUri := (System.Uri.pathToUri fifoPath : String)
+    let mkLoc (uri : String) (sLine sCol eLine eCol : Nat) : Json :=
+      Json.mkObj [
+        ("uri", toJson uri),
+        ("range", toJson (range sLine sCol eLine eCol))]
+    let defTargets := Json.mkObj [
+      ("probe_alias", toJson #[mkLoc probeAliasUri 0 0 0 4]),
+      ("oob_line", toJson #[mkLoc threeUri 100 0 100 4]),
+      ("near_eof", toJson #[mkLoc threeUri 1 0 1 8]),
+      ("line_zero", toJson #[mkLoc threeUri 0 0 0 9]),
+      ("fifo_def", toJson #[mkLoc fifoUri 0 0 0 1])]
+    let defProfile : ContextProfile := {
+      key := "defctx", languageId := "mock"
+      client := {
+        command := "python3", args := #[server.toString], root
+        initializationOptions := Json.mkObj [("mode", "analysis"), ("definitionTargets", defTargets)] }
+      overlay := AnalysisOverlay.static "probe.txt"
+      collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[] } }
+    Client.withSession defProfile.client fun client => do
+      -- Symlink alias pointing to the active probe file must be rejected as a self-hit.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-alias", context := "defctx", target := .definition "probe_alias" 0 }])
+        (fun err => match err with | .invalidInput msg => msg.contains "analysis overlay" | _ => false))
+        "symlink alias of probe overlay bypassed self-hit check"
+      -- Server returning line 100 of a 3-line file must fail with ClientError.protocol, not save the last line.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-oob", context := "defctx", target := .definition "oob_line" 0 }])
+        (fun err => err matches .protocol _))
+        "out-of-bounds server definition line was silently clamped instead of rejected"
+      -- Multiple .definition excerpts capture full lines and clamp extraLines at EOF while preserving order.
+      let batchEx1 : SourceExcerptRequest := { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }
+      let batchEx2 : SourceExcerptRequest := { key := "d-z", context := "defctx", target := .definition "line_zero" 0 }
+      let okDef ← analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+        #[batchEx1, batchEx2]
+      check (okDef.excerpts.map (·.key) == #[batchEx1.key, batchEx2.key])
+        s!"excerpt capture did not preserve original excerpt order: {repr (okDef.excerpts.map (·.key))}"
+      let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx1).mapError ClientError.invalidInput
+      let zeroSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx2).mapError ClientError.invalidInput
+      check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8 &&
+          zeroSnap.snapshot.text == "line zero" && zeroSnap.snapshot.range == range 0 0 0 9)
+        s!"standalone .definition excerpts mismatch: {(toJson okDef).compress}"
+      -- Non-regular FIFO target must fail immediately without blocking in readSource.
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "FIFO definition target was not rejected before reading"
+      check (← failsWith (snapshotLocation client "mock" { uri := fifoUri, range := range 0 0 0 1 } { maxQueriesPerCodeBlock := 0 })
+        (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
+        "snapshotLocation did not reject FIFO target before reading"
+  IO.println "Source excerpt validation and capture checks passed"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
@@ -2941,6 +3272,6 @@ def main (args : List String) : IO Unit := do
     sourceSnapshotChecks
     (profileChecks *> directProfileChecks server *> clangdProfileChecks server *> localDefinitionChecks server *> mockChecks server *> scopeChecks server *>
       analysisFailureChecks server *> analysisChecks server *> isabelleDecorationChecks server *>
-      isabelleSessionRunnerChecks *> leanProfileChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
+      isabelleSessionRunnerChecks *> sourceExcerptChecks server *> leanProfileChecks *> snapshotRangeChecks server *> workspaceChecks server).toIO (IO.userError ∘ toString)
   | ["probe", language, command, root] => (probe language command root).toIO (IO.userError ∘ toString)
   | _ => throw <| IO.userError "usage: rosetta-spike mock SERVER.py | probe LANGUAGE COMMAND ROOT"

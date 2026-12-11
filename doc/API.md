@@ -118,6 +118,7 @@ no filesystem resolution or dot-segment normalization.
 | `owner.change text` | Admit an edit and return the owner for the new version |
 | `document.diagnostics` | Read the snapshot through a current handle |
 | `owner.close` | Close the owned version |
+| `document.isInitialVersion` | Return `true` when this admitted handle is the first open of its URI and canonical path in this session and has not been modified via `didChange` |
 | `client.retryDocumentClose uri version` | Retry release of a temporary scope whose close could not enter the writer queue |
 | `client.close` | Return a shared `CloseReport` in `BaseIO`, including incomplete cleanup |
 
@@ -269,6 +270,61 @@ names and containers without parsing language-specific syntax.
 `VersoRosetta.snapshotHtml snapshot` renders a standalone panel using the same
 styles and hover table as Manual replay and displays diagnostics with
 one-based workspace line numbers.
+
+### Persisting workspace and library excerpts in bundles
+
+To capture and replay `SourceSnapshot` excerpts from existing workspace or
+external library files alongside authored snippets without embedding host
+filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
+
+- `SourceTarget.symbol name container?` resolves via `snapshotSymbol`.
+- `SourceTarget.file path range?` resolves a workspace-relative POSIX file path
+  (validating against absolute paths, backslashes, `.`/`..` segments, directory
+  targets, and symlink escapes outside `client.config.root`).
+- `SourceTarget.definition reference extraLines` probes a standalone reference
+  using the profile's overlay preamble, `referenceEnvelope`, and
+  `textDocument/definition`, rejects self-hits on the analysis overlay
+  (including canonical symlink aliases), validates the server's returned range,
+  and opens the target file (including external library/toolchain sources)
+  covering full lines
+  `[target.range.start.line, min (target.range.end.line + extraLines) lastLine]`.
+
+Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
+`analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
+Source excerpt capture processes excerpts in requested order and calls
+`profile.collectDiagnostics` on the opened target document
+(for composed overlays, a profile may also attach an overlay-scoped
+`AnalysisOverlay.collectDiagnostics?` collector; `isabelleProfile` uses that
+together with `Document.isInitialVersion` so marker-verified PIDE readiness runs
+only on the initial open of its generated scratch theory, while existing `.thy`
+files validate against bare CR and return `completion.complete := false` with
+`tokens := .unsupported` because Isabelle's unversioned `PIDE/decoration`
+notifications cannot certify freshness across edits without the trailer marker).
+Captured excerpts
+are validated by `Bundle.validate` (including checking `.file` range matches),
+serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
+bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note
+that while `SourceTarget` / `SourceExcerptRequest` selectors are relocatable and
+replay works offline without a prover, the captured `SourceSnapshot.uri`,
+structured `DefinitionTarget.uri`, and machine-facing `ContextObservation`
+`completion`/`provenance` JSON retain the capture machine's coordinates—including
+after `sanitizeBundle`, which sanitizes display text while preserving structured
+URIs and machine metadata for `externalLink` matching and auditing. Render
+display locations
+through `formatUriLocation?` / `formatDefinitionTarget?` /
+`formatSnapshotDefinitionLocation?` (used automatically for `Block.lspSource`'s
+`data-rosetta-location` attribute; un-enriched `Block.lspSource` placeholders
+carry `data-rosetta-pending="true"`); callers publishing bundles to public
+repositories should rewrite structured `uri`, `completion`, and `provenance`
+fields if host paths must not appear in the JSON artifact itself.
+
+In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
+`VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,
+collect them across a Manual with `VersoRosetta.collectExcerpts part`, and
+attach their saved snapshots offline via `VersoRosetta.enrich` (which validates
+excerpt identities, resolves `externalLink`s on excerpt queries, includes
+excerpt-only contexts in `Block.lspContexts`, and renders `data-rosetta-location`
+using `formatUriLocation?`).
 
 ## Error contract
 
@@ -440,10 +496,15 @@ local path. Encode whitespace and control characters with percent escapes. Lake'
 artifact cache can reuse the compiled Manual across checkouts and
 source-directory moves.
 
-Custom Verso code-block extensions can call `VersoRosetta.pendingCodeRequest`
-to build a `PendingRequest` using the same deindentation line map, authored
-source hash, and automatic key rules as `lspCode`, and convert it into a
-`Request` via `PendingRequest.toRequest`.
+Custom Verso code-block and reference extensions can call
+`VersoRosetta.pendingCodeRequest` (for code blocks) or
+`VersoRosetta.pendingReferenceRequest config text stx` (for single-line inline
+references; requires `stx`'s raw source to match `text` directly or the
+unescaped quoted literal `"<text>"`, rejecting escaped literals whose source
+positions cannot map to a single line start) to build a `PendingRequest` using
+the same authored source hash, line-start encoding, and automatic key rules as
+`lspCode` / `lspRef`, and convert it into a `Request` via
+`PendingRequest.toRequest`.
 
 ### Editor projection primitive
 
@@ -549,9 +610,17 @@ link/image destinations) and sanitized across inline formatting, entity, and
 code boundaries via `parseSanitizedMarkdown?`. `VersoRosetta.enrich` leaves
 stored snapshots unchanged; callers that want sanitized data before writing or
 inspecting bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
-`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`,
+`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`
+(which also sanitizes `bundle.excerpts`),
 which also sanitize `diagnostic.relatedInformation` messages (preserving their
 structured locations) and re-serialize Markdown hovers as sanitized CommonMark.
+For path-sanitized `<basename>:<1-based line>` display strings from `file:` URIs
+(ignoring non-`file:` schemes, UTF-8 percent-decoding `%XX` before splitting `/`
+and `\` so Windows `%5C` and UNC paths work across platforms, and rejecting
+empty, `.`, `..`, `:`-containing, and control-character basenames), use
+`formatUriLocation?`, `formatDefinitionTarget?`, and
+`formatSnapshotDefinitionLocation?` (which skips queries with non-empty
+`localTargets` so synthetic scratch overlay paths are never surfaced).
 
 For Manual syntax, write `lspCode (context := "rust")` on a code fence or
 `` {lspRef (context := "rust")}[`step`] `` in prose. Both accept an optional

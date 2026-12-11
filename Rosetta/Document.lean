@@ -85,6 +85,66 @@ structure SourceSnapshot where
   queries : Array QuerySnapshot
 deriving ToJson, FromJson
 
+/-- Relocatable selector for capturing a `SourceSnapshot` from an existing
+workspace or external library document without embedding host filesystem paths. -/
+inductive SourceTarget where
+  /-- Resolve via `workspace/symbol` (`snapshotSymbol`). -/
+  | symbol (name : String) (container? : Option String := none)
+  /-- Resolve via a workspace-relative POSIX file path and optional LSP range. -/
+  | file (path : String) (range? : Option Lsp.Range := none)
+  /-- Resolve via a reference probe (`profile.referenceEnvelope` + `textDocument/definition`),
+  capturing full lines `[target.range.start.line, target.range.end.line + extraLines]`. -/
+  | definition (reference : String) (extraLines : Nat := 0)
+deriving BEq, Inhabited, ToJson, FromJson
+
+/-- Validate that a `SourceTarget` is well-formed and contains no absolute or
+escaping host filesystem paths. -/
+def SourceTarget.validate : SourceTarget → Except String Unit
+  | .symbol name container? => do
+    if name.trimAscii.isEmpty || name.contains '\x00' then
+      throw "source excerpt symbol name must be nonempty without NUL"
+    if let some container := container? then
+      if container.isEmpty || container.contains '\x00' then
+        throw "source excerpt container name must be nonempty without NUL"
+  | .file path range? => do
+    if path.isEmpty || path.contains '\x00' || path.contains '\\' then
+      throw s!"source excerpt path must be a nonempty relative POSIX path: {repr path}"
+    if path.startsWith "/" then
+      throw s!"source excerpt path must be workspace-relative: {repr path}"
+    if let drive :: ':' :: _ := path.toList then
+      if drive.isAlpha then
+        throw s!"source excerpt path must be workspace-relative: {repr path}"
+    let segments := path.splitOn "/"
+    unless segments.all (fun seg => !seg.isEmpty && seg != "." && seg != "..") do
+      throw s!"source excerpt path must not contain empty, '.', or '..' segments: {repr path}"
+    if let some range := range? then
+      if compare range.start range.end == .gt then
+        throw "source excerpt file range is reversed"
+  | .definition reference _ => do
+    if reference.trimAscii.isEmpty || reference.contains '\x00' ||
+        reference.any (fun c => c == '\n' || c == '\r') then
+      throw "source excerpt definition reference must be a nonempty single-line string without NUL"
+
+/-- Relocatable compiled intent for capturing an external/workspace declaration excerpt. -/
+structure SourceExcerptRequest where
+  key : String
+  context : String
+  target : SourceTarget
+deriving BEq, Inhabited, ToJson, FromJson
+
+/-- Saved external/workspace declaration excerpt stored inside a `Bundle`. -/
+structure SourceExcerptSnapshot where
+  key : String
+  context : String
+  target : SourceTarget
+  snapshot : SourceSnapshot
+deriving ToJson, FromJson
+
+/-- Check whether a saved excerpt matches the requested key, context, and target. -/
+def SourceExcerptSnapshot.matchesRequest (saved : SourceExcerptSnapshot)
+    (request : SourceExcerptRequest) : Bool :=
+  saved.key == request.key && saved.context == request.context && saved.target == request.target
+
 structure ContextObservation where
   key : String
   languageId : String
@@ -100,7 +160,27 @@ structure Bundle where
   formatRevision : Nat := 3
   requests : Array RequestSnapshot
   contexts : Array ContextObservation
-deriving ToJson, FromJson
+  excerpts : Array SourceExcerptSnapshot := #[]
+
+instance : ToJson Bundle where
+  toJson bundle :=
+    let fields := [
+      ("formatRevision", toJson bundle.formatRevision),
+      ("requests", toJson bundle.requests),
+      ("contexts", toJson bundle.contexts)]
+    let fields := if bundle.excerpts.isEmpty then fields
+      else fields ++ [("excerpts", toJson bundle.excerpts)]
+    Json.mkObj fields
+
+instance : FromJson Bundle where
+  fromJson? json := do
+    let formatRevision ← json.getObjValAs? Nat "formatRevision"
+    let requests ← json.getObjValAs? (Array RequestSnapshot) "requests"
+    let contexts ← json.getObjValAs? (Array ContextObservation) "contexts"
+    let excerpts ← match json.getObjVal? "excerpts" with
+      | .error _ => pure #[]
+      | .ok value => fromJson? value
+    return { formatRevision, requests, contexts, excerpts }
 
 /-- Index the authored text and check that each line has an origin. -/
 def Request.checkedSourceIndex (request : Request) : Except String SourceIndex := do
@@ -116,6 +196,27 @@ def Bundle.find (bundle : Bundle) (request : Request) : Except String RequestSna
     | throw s!"missing analysis for {request.key}"
   unless snapshot.matchesRequest request do throw s!"analysis request changed: {request.key}"
   return snapshot
+
+private def validateExcerptRange (key : String) (target : SourceTarget)
+    (snapshot : SourceSnapshot) : Except String Unit :=
+  match target with
+  | .file _ (some expectedRange) =>
+    unless snapshot.range == expectedRange do
+      throw s!"source excerpt range does not match target: {key}"
+  | .file _ none =>
+    unless snapshot.range.start == ⟨0, 0⟩ do
+      throw s!"whole-file source excerpt must start at line 0, character 0: {key}"
+  | _ => pure ()
+
+/-- Find the saved workspace source excerpt matching `request` after validating its target. -/
+def Bundle.findExcerpt (bundle : Bundle) (request : SourceExcerptRequest) :
+    Except String SourceExcerptSnapshot := do
+  request.target.validate
+  let some excerpt := bundle.excerpts.find? (·.key == request.key)
+    | throw s!"missing source excerpt for {request.key}"
+  unless excerpt.matchesRequest request do throw s!"source excerpt changed: {request.key}"
+  validateExcerptRange excerpt.key excerpt.target excerpt.snapshot
+  return excerpt
 
 /-- Map each involved text line independently, retaining deindentation gaps. -/
 def Request.authoredLocations (request : Request) (range : Lsp.Range)
@@ -199,6 +300,14 @@ def Bundle.validate (bundle : Bundle) : Except String Unit := do
     let sourceIndex := SourceIndex.ofString snapshot.text
     validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics fun target =>
       requestContexts[target]? == some snapshot.context
+  let mut excerptKeys : Std.HashSet String := {}
+  for excerpt in bundle.excerpts do
+    if excerptKeys.contains excerpt.key then throw s!"duplicate source excerpt: {excerpt.key}"
+    unless contextKeys.contains excerpt.context do throw s!"missing context: {excerpt.context}"
+    excerpt.target.validate
+    excerpt.snapshot.validate
+    validateExcerptRange excerpt.key excerpt.target excerpt.snapshot
+    excerptKeys := excerptKeys.insert excerpt.key
 
 /-- Decode and validate a saved analysis bundle. -/
 def Bundle.parseJson (text : String) : Except String Bundle := do
