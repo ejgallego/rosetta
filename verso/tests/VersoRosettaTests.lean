@@ -2187,45 +2187,31 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   check (rejects "analysis request order or membership changed for context 'ext-only'"
       (enrich noResolver staleAuthoredBundle exPart))
     "enrich accepted stale authored requests in an excerpt-only context"
-  -- Reordering or dropping an earlier .definition excerpt in a context must be rejected.
-  let exReq2 : SourceExcerptRequest := {
-    key := requestKey "ext-only" "nat-mul", context := "ext-only", target := .definition "HOL.Nat.mul" 0 }
-  let exSnap2 : SourceExcerptSnapshot := {
-    key := exReq2.key, context := exReq2.context, target := exReq2.target, snapshot := exSourceSnap }
-  let twoDefBundle : Bundle := { exBundle with excerpts := #[exSnap, exSnap2] }
-  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
-      (enrich noResolver twoDefBundle exPart))
-    "enrich accepted a bundle with a dropped .definition excerpt in the same context"
-  let swappedPart : Part Verso.Genre.Manual := {
-    exPart with content := #[.other (Block.lspSource exReq2) #[], .other (Block.lspSource exReq) #[]] }
-  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
-      (enrich noResolver twoDefBundle swappedPart))
-    "enrich accepted reordered .definition excerpts in the same context"
   -- Deterministic context validation order in enrich when multiple contexts fail.
   let exReqB : SourceExcerptRequest := {
     key := requestKey "ctx-b" "item", context := "ctx-b", target := .definition "B.item" 0 }
   let exSnapB : SourceExcerptSnapshot := {
     key := exReqB.key, context := exReqB.context, target := exReqB.target, snapshot := exSourceSnap }
-  let exReqBExtra : SourceExcerptRequest := {
-    key := requestKey "ctx-b" "extra", context := "ctx-b", target := .definition "B.extra" 0 }
-  let exSnapBExtra : SourceExcerptSnapshot := {
-    key := exReqBExtra.key, context := exReqBExtra.context, target := exReqBExtra.target, snapshot := exSourceSnap }
   let multiFailBundle : Bundle := {
     contexts := #[
       { key := "ext-only", languageId := "isabelle", diagnosticCoverage := "workspace source excerpts"
         completion := .null, generatedDiagnostics := #[] },
       { key := "ctx-b", languageId := "isabelle", diagnosticCoverage := "workspace source excerpts"
         completion := .null, generatedDiagnostics := #[] }]
-    requests := #[]
-    excerpts := #[exSnap, exSnap2, exSnapB, exSnapBExtra] }
+    requests := #[
+      { key := "stale-a", context := "ext-only", kind := .code, text := "stale"
+        languageId := "isabelle", tokens := .ok #[], diagnostics := #[], queries := #[] },
+      { key := "stale-b", context := "ctx-b", kind := .code, text := "stale"
+        languageId := "isabelle", tokens := .ok #[], diagnostics := #[], queries := #[] }]
+    excerpts := #[exSnap, exSnapB] }
   let multiFailPartAB : Part Verso.Genre.Manual := {
     exPart with content := #[.other (Block.lspSource exReq) #[], .other (Block.lspSource exReqB) #[]] }
   let multiFailPartBA : Part Verso.Genre.Manual := {
     exPart with content := #[.other (Block.lspSource exReqB) #[], .other (Block.lspSource exReq) #[]] }
-  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
+  check (rejects "analysis request order or membership changed for context 'ext-only'"
       (enrich noResolver multiFailBundle multiFailPartAB))
     "enrich did not validate contexts in document order (ext-only first)"
-  check (rejects "definition excerpt order or membership changed for context 'ctx-b'"
+  check (rejects "analysis request order or membership changed for context 'ctx-b'"
       (enrich noResolver multiFailBundle multiFailPartBA))
     "enrich did not validate contexts in document order (ctx-b first)"
   -- Un-enriched Block.lspSource renders with data-rosetta-pending="true".

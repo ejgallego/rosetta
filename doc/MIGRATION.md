@@ -537,11 +537,10 @@ spans for live editor integrations and custom Verso extensions.
   `AnalysisOverlay.collectDiagnostics?`, `Document.isInitialVersion`, and optional
   `excerpts : Array SourceExcerptRequest := #[]` on `analyze`,
   `analyzeSharedSession`, `analyzeWithClient`, and `analyzeIsabelleRequests`.
-  Excerpt capture groups targets by document URI so each target file is opened
-  and analyzed once per context while preserving excerpt order, calling
-  `profile.collectDiagnostics` directly (for existing Isabelle `.thy` files
-  without a generated trailer, `isabelleProfile` enforces bare-CR validation and
-  explicitly reports `complete := false` with `tokens := .unsupported`).
+  Excerpt capture runs in requested order and calls `profile.collectDiagnostics`
+  directly (for existing Isabelle `.thy` files without a generated trailer,
+  `isabelleProfile` enforces bare-CR validation and explicitly reports
+  `complete := false` with `tokens := .unsupported`).
 - `VersoRosetta` adds `pendingReferenceRequest` (parallel to
   `pendingCodeRequest`), `pendingSourceExcerpt`, `SourceExcerptPayload`,
   `Block.lspSource`, and `collectExcerpts`, wired into `VersoRosetta.enrich` and

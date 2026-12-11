@@ -3048,7 +3048,7 @@ private def leanProfileChecks : EIO ClientError Unit :=
           natAddSnap.snapshot.range.end.line ≥ natAddSnap.snapshot.range.start.line &&
           (match natAddSnap.snapshot.tokens with | .ok spans => !spans.isEmpty | _ => false))
         s!"Lean .definition Nat.add excerpt mismatch: {(toJson natAddSnap).compress}"
-      -- A definition resolving to the composed overlay itself (preamble or authored lspCode) is rejected.
+      -- A definition resolving to the analysis overlay itself is rejected.
       let selfProfile ← leanProfile "lean" {
         client := baseClient, readinessTimeoutMs := 60000
         preamble := "def rosetta_probe_self : Nat := 0" }
@@ -3057,33 +3057,9 @@ private def leanProfileChecks : EIO ClientError Unit :=
         target := .definition "rosetta_probe_self" 0 }
       check (← failsWith (analyzeWithClient client selfProfile #[] {} #[exSelf])
         (fun error => match error with
-          | .invalidInput msg => msg.contains "composed analysis overlay"
+          | .invalidInput msg => msg.contains "analysis overlay"
           | _ => false))
-        "captureExcerpt allowed a definition resolving to the composed overlay"
-      -- Composed scope: .definition sees chapter-local `open Nat` from authored lspCode
-      -- while rejecting self-hits to authored declarations and keeping generatedDiagnostics clean.
-      let bareProfile ← leanProfile "lean" {
-        client := baseClient, readinessTimeoutMs := 60000 }
-      let openNatReq := req "open-nat" .code "open Nat\ndef localStep (n : Nat) : Nat := succ n\n"
-      let exScopedAdd : SourceExcerptRequest := {
-        key := "ex-scoped-succ", context := "lean"
-        target := .definition "succ" 1 }
-      let scopedBundle ← analyzeWithClient client bareProfile #[openNatReq]
-        { maxQueriesPerCodeBlock := 0 } #[exScopedAdd]
-      let scopedAddSnap ← EIO.ofExcept <| (scopedBundle.findExcerpt exScopedAdd).mapError ClientError.invalidInput
-      check (scopedAddSnap.snapshot.text.contains "succ" &&
-          scopedBundle.requests.size == 1 &&
-          scopedBundle.contexts[0]?.any (·.generatedDiagnostics.isEmpty))
-        s!"composed-scope .definition excerpt mismatch or leaked probe diagnostic: {(toJson scopedBundle).compress}"
-      let exAuthoredSelf : SourceExcerptRequest := {
-        key := "ex-authored-self", context := "lean"
-        target := .definition "localStep" 0 }
-      check (← failsWith (analyzeWithClient client bareProfile #[openNatReq]
-          { maxQueriesPerCodeBlock := 0 } #[exAuthoredSelf])
-        (fun error => match error with
-          | .invalidInput msg => msg.contains "composed analysis overlay"
-          | _ => false))
-        "composed-scope .definition allowed resolving to an authored lspCode declaration"
+        "captureExcerpt allowed a definition resolving to the analysis overlay"
       if let some current ← slot.get then
         current.close
         slot.set none
@@ -3254,181 +3230,25 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       -- Symlink alias pointing to the active probe file must be rejected as a self-hit.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-alias", context := "defctx", target := .definition "probe_alias" 0 }])
-        (fun err => match err with | .invalidInput msg => msg.contains "composed analysis overlay" | _ => false))
+        (fun err => match err with | .invalidInput msg => msg.contains "analysis overlay" | _ => false))
         "symlink alias of probe overlay bypassed self-hit check"
       -- Server returning line 100 of a 3-line file must fail with ClientError.protocol, not save the last line.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-oob", context := "defctx", target := .definition "oob_line" 0 }])
         (fun err => err matches .protocol _))
         "out-of-bounds server definition line was silently clamped instead of rejected"
-      -- Multiple .definition excerpts plus an authored request batch into ONE overlay open,
-      -- and multiple excerpts targeting the same file (even interleaved with another file)
-      -- open and analyze that shared target file only ONCE while preserving excerpt order.
-      let otherFile := root / "other.txt"
-      IO.FS.writeFile otherFile "other line\n"
-      let probeUri := (System.Uri.pathToUri (← IO.FS.realPath probeReal) : String)
-      let threeCollects ← IO.mkRef 0
-      let countingProfile : ContextProfile := {
-        defProfile with
-        collectDiagnostics := fun doc _ => do
-          if doc.uri == threeUri then
-            threeCollects.modify (· + 1)
-          pure { coverage := "mock", diagnostics := #[] } }
-      let beforeState ← client.request "test/analysis-state" .null
-      let beforeEvents := (beforeState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]
-      let beforeOpens := (beforeEvents.filter (fun ev => ev == #["textDocument/didOpen", probeUri])).size
-      let beforeThreeOpens := (beforeEvents.filter (fun ev => ev == #["textDocument/didOpen", threeUri])).size
-      let authoredReq : Request := {
-        key := "a-req", context := "defctx", kind := .code, text := "def x\n"
-        origins := #[⟨"authored:///a", 0, 0⟩, ⟨"authored:///a", 1, 0⟩] }
+      -- Multiple .definition excerpts capture full lines and clamp extraLines at EOF while preserving order.
       let batchEx1 : SourceExcerptRequest := { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }
-      let midEx : SourceExcerptRequest := { key := "f-other", context := "defctx", target := .file "other.txt" (some (range 0 0 0 10)) }
       let batchEx2 : SourceExcerptRequest := { key := "d-z", context := "defctx", target := .definition "line_zero" 0 }
-      let okDef ← analyzeWithClient client countingProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 }
-        #[batchEx1, midEx, batchEx2]
-      let afterState ← client.request "test/analysis-state" .null
-      let afterEvents := (afterState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]
-      let afterOpens := (afterEvents.filter (fun ev => ev == #["textDocument/didOpen", probeUri])).size
-      let afterThreeOpens := (afterEvents.filter (fun ev => ev == #["textDocument/didOpen", threeUri])).size
-      check (afterOpens - beforeOpens == 1)
-        s!"batched .definition excerpts opened the overlay {afterOpens - beforeOpens} times instead of once"
-      check (afterThreeOpens - beforeThreeOpens == 1 && (← threeCollects.get) == 1)
-        s!"grouped excerpts opened three.txt {afterThreeOpens - beforeThreeOpens} times and collected {← threeCollects.get} times (expected 1 each)"
-      check (okDef.excerpts.map (·.key) == #[batchEx1.key, midEx.key, batchEx2.key])
-        s!"grouped excerpt capture did not preserve original excerpt order: {repr (okDef.excerpts.map (·.key))}"
+      let okDef ← analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+        #[batchEx1, batchEx2]
+      check (okDef.excerpts.map (·.key) == #[batchEx1.key, batchEx2.key])
+        s!"excerpt capture did not preserve original excerpt order: {repr (okDef.excerpts.map (·.key))}"
       let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx1).mapError ClientError.invalidInput
-      let midSnap ← EIO.ofExcept <| (okDef.findExcerpt midEx).mapError ClientError.invalidInput
       let zeroSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx2).mapError ClientError.invalidInput
       check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8 &&
-          midSnap.snapshot.text == "other line" && midSnap.snapshot.range == range 0 0 0 10 &&
           zeroSnap.snapshot.text == "line zero" && zeroSnap.snapshot.range == range 0 0 0 9)
-        s!"batched .definition excerpts mismatch: {(toJson okDef).compress}"
-      -- Probe diagnostic filtering: keep diagnostics whose fullRange? covers authored code,
-      -- and suppress an EOF point diagnostic at the final probe when postamble is empty.
-      let probeDiagProfile : ContextProfile := {
-        defProfile with
-        collectDiagnostics := fun doc _ => do
-          let idx := SourceIndex.ofString (← doc.text)
-          let eof := idx.endPosition
-          let probeLine := if eof.line == 0 then 0 else eof.line - 1
-          return {
-            coverage := "mock-probe-diags"
-            diagnostics := #[
-              { range := range probeLine 0 probeLine 4
-                fullRange? := some (range 0 0 probeLine 4)
-                message := "spans authored and probe" },
-              { range := ⟨eof, eof⟩, message := "probe eof point" }] } }
-      let diagBundle ← analyzeWithClient client probeDiagProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 } #[batchEx2]
-      let genMsgs := (diagBundle.contexts[0]?.map (·.generatedDiagnostics.map (·.message))).getD #[]
-      check (genMsgs == #["spans authored and probe"])
-        s!"probe diagnostic filtering mismatch: {repr genMsgs}"
-      -- Error precedence: an earlier invalid slice range must not be masked by a later missing file,
-      -- and an earlier missing file must not be masked by a later invalid slice on a cached file.
-      let badRangeEx : SourceExcerptRequest := {
-        key := "f-bad-range", context := "defctx", target := .file "other.txt" (some (range 9 0 9 5)) }
-      let missingFileEx : SourceExcerptRequest := {
-        key := "f-missing", context := "defctx", target := .file "missing.txt" none }
-      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
-          #[badRangeEx, missingFileEx])
-        (fun err => match err with
-          | .invalidInput msg => !msg.contains "missing.txt"
-          | _ => false))
-        "later missing file excerpt masked earlier invalid slice range error"
-      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
-          #[midEx, missingFileEx, badRangeEx])
-        (fun err => match err with
-          | .invalidInput msg => msg.contains "source excerpt file not found: missing.txt"
-          | _ => false))
-        "later bad range on cached file masked earlier missing file excerpt error"
-      -- Admission-time .file validation: mutating a later .file target into an escaping symlink
-      -- or a FIFO (even with an open overlay) during an earlier excerpt's collectDiagnostics must be rejected.
-      let mutableFile := root / "mutable.txt"
-      let outsideFile := outside / "escape_toctou.txt"
-      IO.FS.writeFile outsideFile "outside\n"
-      IO.FS.writeFile mutableFile "initial\n"
-      let otherUri := (System.Uri.pathToUri (← IO.FS.realPath otherFile) : String)
-      let mutateToEscapeProfile : ContextProfile := {
-        defProfile with
-        collectDiagnostics := fun doc _ => do
-          if doc.uri == otherUri then
-            IO.FS.removeFile mutableFile
-            let ln ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, mutableFile.toString] }
-            check (ln.exitCode == 0) "failed to swap mutable.txt to escaping symlink"
-          pure { coverage := "mock", diagnostics := #[] } }
-      let mutableEx : SourceExcerptRequest := {
-        key := "f-mutable", context := "defctx", target := .file "mutable.txt" none }
-      check (← failsWith (analyzeWithClient client mutateToEscapeProfile #[] { maxQueriesPerCodeBlock := 0 }
-          #[midEx, mutableEx])
-        (fun err => match err with
-          | .invalidInput msg => msg.contains "escapes workspace root"
-          | _ => false))
-        "TOCTOU symlink escape between excerpts was not rejected at admission time"
-      -- Even if an overlay is open for a path, replacing the path with a FIFO before admission must fail.
-      IO.FS.removeFile mutableFile
-      IO.FS.writeFile mutableFile "overlay\n"
-      let mutableUri := (System.Uri.pathToUri (← IO.FS.realPath mutableFile) : String)
-      let ownedMut ← client.openDocument mutableUri "mock" "overlay\n"
-      try
-        let mutateToFifoProfile : ContextProfile := {
-          defProfile with
-          collectDiagnostics := fun doc _ => do
-            if doc.uri == otherUri then
-              IO.FS.removeFile mutableFile
-              let mk ← IO.Process.output { cmd := "mkfifo", args := #[mutableFile.toString] }
-              check (mk.exitCode == 0) "failed to swap mutable.txt to FIFO"
-            pure { coverage := "mock", diagnostics := #[] } }
-        check (← failsWith (analyzeWithClient client mutateToFifoProfile #[] { maxQueriesPerCodeBlock := 0 }
-            #[midEx, mutableEx])
-          (fun err => match err with
-            | .invalidInput msg => msg.contains "not a regular file"
-            | _ => false))
-          "TOCTOU FIFO swap with borrowed overlay was not rejected at admission time"
-      finally
-        ownedMut.close
-      -- Retargeted alias regression: opening current.txt -> a.txt, retargeting current.txt -> b.txt,
-      -- and opening b.txt must yield the exact same URI and text for .file "b.txt" both alone and
-      -- immediately after a .definition excerpt pointing at current.txt.
-      let fileA := root / "alias_a.txt"
-      let fileB := root / "alias_b.txt"
-      let currentLink := root / "current.txt"
-      IO.FS.writeFile fileA "disk a\n"
-      IO.FS.writeFile fileB "disk b\n"
-      let lnA ← IO.Process.output { cmd := "ln", args := #["-s", fileA.toString, currentLink.toString] }
-      check (lnA.exitCode == 0) "failed to create current.txt -> alias_a.txt"
-      let currentUri := (System.Uri.pathToUri currentLink : String)
-      let fileBUri := (System.Uri.pathToUri (← IO.FS.realPath fileB) : String)
-      let aliasProfile : ContextProfile := {
-        defProfile with
-        client := {
-          defProfile.client with
-          initializationOptions := Json.mkObj [
-            ("mode", "analysis"),
-            ("definitionTargets", Json.mkObj [("current_def", toJson #[mkLoc currentUri 0 0 0 8])])] } }
-      Client.withSession aliasProfile.client fun aliasClient => do
-        let ownedA ← aliasClient.openDocument currentUri "mock" "buffer A\n"
-        try
-          IO.FS.removeFile currentLink
-          let lnB ← IO.Process.output { cmd := "ln", args := #["-s", fileB.toString, currentLink.toString] }
-          check (lnB.exitCode == 0) "failed to retarget current.txt -> alias_b.txt"
-          let ownedB ← aliasClient.openDocument fileBUri "mock" "buffer B\n"
-          try
-            let bFileEx : SourceExcerptRequest := {
-              key := "ex-b", context := "defctx", target := .file "alias_b.txt" none }
-            let curDefEx : SourceExcerptRequest := {
-              key := "ex-cur", context := "defctx", target := .definition "current_def" 0 }
-            let aloneBundle ← analyzeWithClient aliasClient aliasProfile #[] { maxQueriesPerCodeBlock := 0 } #[bFileEx]
-            let aloneB ← EIO.ofExcept <| (aloneBundle.findExcerpt bFileEx).mapError ClientError.invalidInput
-            let pairBundle ← analyzeWithClient aliasClient aliasProfile #[] { maxQueriesPerCodeBlock := 0 } #[curDefEx, bFileEx]
-            let pairCur ← EIO.ofExcept <| (pairBundle.findExcerpt curDefEx).mapError ClientError.invalidInput
-            let pairB ← EIO.ofExcept <| (pairBundle.findExcerpt bFileEx).mapError ClientError.invalidInput
-            check (pairCur.snapshot.uri == currentUri && pairCur.snapshot.text == "buffer A" &&
-                aloneB.snapshot.uri == fileBUri && aloneB.snapshot.text == "buffer B\n" &&
-                pairB.snapshot.uri == aloneB.snapshot.uri && pairB.snapshot.text == aloneB.snapshot.text)
-              s!"retargeted alias cache mismatch: cur={(toJson pairCur).compress}, aloneB={(toJson aloneB).compress}, pairB={(toJson pairB).compress}"
-          finally
-            ownedB.close
-        finally
-          ownedA.close
+        s!"standalone .definition excerpts mismatch: {(toJson okDef).compress}"
       -- Non-regular FIFO target must fail immediately without blocking in readSource.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])

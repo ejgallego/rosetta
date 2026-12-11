@@ -281,21 +281,18 @@ filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
 - `SourceTarget.file path range?` resolves a workspace-relative POSIX file path
   (validating against absolute paths, backslashes, `.`/`..` segments, directory
   targets, and symlink escapes outside `client.config.root`).
-- `SourceTarget.definition reference extraLines` probes a reference through the
-  profile's `referenceEnvelope` and `textDocument/definition` inside the
-  context's single composed overlay (sharing chapter-local scope from preceding
-  authored `Request`s while omitting probe-only diagnostics from
-  `generatedDiagnostics`), rejects self-hits on the composed overlay (including
-  canonical symlink aliases), validates the server's returned range, and opens
-  the target file (including external library/toolchain sources) covering full
-  lines `[target.range.start.line, min (target.range.end.line + extraLines) lastLine]`.
+- `SourceTarget.definition reference extraLines` probes a standalone reference
+  using the profile's overlay preamble, `referenceEnvelope`, and
+  `textDocument/definition`, rejects self-hits on the analysis overlay
+  (including canonical symlink aliases), validates the server's returned range,
+  and opens the target file (including external library/toolchain sources)
+  covering full lines
+  `[target.range.start.line, min (target.range.end.line + extraLines) lastLine]`.
 
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
-Source excerpt capture groups resolved excerpts by target document URI so each
-target file is opened and analyzed once per context (reusing full semantic
-tokens when range tokens are unsupported) while preserving requested excerpt
-order. It calls `profile.collectDiagnostics` on the opened target document
+Source excerpt capture processes excerpts in requested order and calls
+`profile.collectDiagnostics` on the opened target document
 (for composed overlays, a profile may also attach an overlay-scoped
 `AnalysisOverlay.collectDiagnostics?` collector; `isabelleProfile` uses that
 together with `Document.isInitialVersion` so marker-verified PIDE readiness runs
