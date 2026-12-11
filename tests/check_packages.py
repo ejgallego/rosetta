@@ -65,11 +65,13 @@ open VersoRosetta
 def main : IO Unit := do
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
   let leanDir ← IO.FS.realPath "../lean-dep/nested/modules/chapters"
-  for (part, file) in #[(DepChapter.book.toPart, tomlDir / "DepChapter.lean"),
-      (LeanChapter.book.toPart, leanDir / "LeanChapter.lean")] do
+  for (part, file, expectedPkg) in #[(DepChapter.book.toPart, tomlDir / "DepChapter.lean", "SiblingDep"),
+      (LeanChapter.book.toPart, leanDir / "LeanChapter.lean", "LeanSibling")] do
     let resolve ← IO.ofExcept (← (resolveModuleSources #[tomlDir, leanDir] part).run)
-    let resolvePkg ← IO.ofExcept (← (resolveModuleSources #[] part
-      (packageSrcDirs? := some #[("SiblingDep", tomlDir), ("LeanSibling", leanDir)])).run)
+    let resolvePkg ← IO.ofExcept (← (resolveModuleSourcesWith (fun src => do
+      unless src.packageId? == some expectedPkg do
+        throw s!"unexpected packageId {repr src.packageId?} (expected {expectedPkg})"
+      pure file) part).run)
     let #[body, ref] ← IO.ofExcept (collect resolve part)
       | throw (IO.userError "expected the code block and reference")
     let pkgReqs ← IO.ofExcept (collect resolvePkg part)
@@ -135,6 +137,7 @@ def main():
              "#check Rosetta.Document.belongsTo\n"
              "#check Rosetta.Document.isInitialVersion\n"
              "#check Rosetta.Client.isAlive\n"
+             "#check Rosetta.ClientConfig.matches\n"
              "#check Rosetta.Client.matchesConfig\n"
              "#check Rosetta.AnalysisOptions.includeDefinitions\n"
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
