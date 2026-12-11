@@ -3385,6 +3385,50 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
           "TOCTOU FIFO swap with borrowed overlay was not rejected at admission time"
       finally
         ownedMut.close
+      -- Retargeted alias regression: opening current.txt -> a.txt, retargeting current.txt -> b.txt,
+      -- and opening b.txt must yield the exact same URI and text for .file "b.txt" both alone and
+      -- immediately after a .definition excerpt pointing at current.txt.
+      let fileA := root / "alias_a.txt"
+      let fileB := root / "alias_b.txt"
+      let currentLink := root / "current.txt"
+      IO.FS.writeFile fileA "disk a\n"
+      IO.FS.writeFile fileB "disk b\n"
+      let lnA ← IO.Process.output { cmd := "ln", args := #["-s", fileA.toString, currentLink.toString] }
+      check (lnA.exitCode == 0) "failed to create current.txt -> alias_a.txt"
+      let currentUri := (System.Uri.pathToUri currentLink : String)
+      let fileBUri := (System.Uri.pathToUri (← IO.FS.realPath fileB) : String)
+      let aliasProfile : ContextProfile := {
+        defProfile with
+        client := {
+          defProfile.client with
+          initializationOptions := Json.mkObj [
+            ("mode", "analysis"),
+            ("definitionTargets", Json.mkObj [("current_def", toJson #[mkLoc currentUri 0 0 0 8])])] } }
+      Client.withSession aliasProfile.client fun aliasClient => do
+        let ownedA ← aliasClient.openDocument currentUri "mock" "buffer A\n"
+        try
+          IO.FS.removeFile currentLink
+          let lnB ← IO.Process.output { cmd := "ln", args := #["-s", fileB.toString, currentLink.toString] }
+          check (lnB.exitCode == 0) "failed to retarget current.txt -> alias_b.txt"
+          let ownedB ← aliasClient.openDocument fileBUri "mock" "buffer B\n"
+          try
+            let bFileEx : SourceExcerptRequest := {
+              key := "ex-b", context := "defctx", target := .file "alias_b.txt" none }
+            let curDefEx : SourceExcerptRequest := {
+              key := "ex-cur", context := "defctx", target := .definition "current_def" 0 }
+            let aloneBundle ← analyzeWithClient aliasClient aliasProfile #[] { maxQueriesPerCodeBlock := 0 } #[bFileEx]
+            let aloneB ← EIO.ofExcept <| (aloneBundle.findExcerpt bFileEx).mapError ClientError.invalidInput
+            let pairBundle ← analyzeWithClient aliasClient aliasProfile #[] { maxQueriesPerCodeBlock := 0 } #[curDefEx, bFileEx]
+            let pairCur ← EIO.ofExcept <| (pairBundle.findExcerpt curDefEx).mapError ClientError.invalidInput
+            let pairB ← EIO.ofExcept <| (pairBundle.findExcerpt bFileEx).mapError ClientError.invalidInput
+            check (pairCur.snapshot.uri == currentUri && pairCur.snapshot.text == "buffer A" &&
+                aloneB.snapshot.uri == fileBUri && aloneB.snapshot.text == "buffer B\n" &&
+                pairB.snapshot.uri == aloneB.snapshot.uri && pairB.snapshot.text == aloneB.snapshot.text)
+              s!"retargeted alias cache mismatch: cur={(toJson pairCur).compress}, aloneB={(toJson aloneB).compress}, pairB={(toJson pairB).compress}"
+          finally
+            ownedB.close
+        finally
+          ownedA.close
       -- Non-regular FIFO target must fail immediately without blocking in readSource.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])

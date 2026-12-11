@@ -494,14 +494,7 @@ private inductive ExcerptSlice where
 private structure ResolvedExcerpt where
   excerpt : SourceExcerptRequest
   uri : String
-  canonicalKey? : Option String
   slice : ExcerptSlice
-
-private def canonicalCacheKey? (uri : String) : BaseIO (Option String) := do
-  let some path := localFileUriPath? uri | return none
-  match ← (IO.FS.realPath path).toBaseIO with
-  | .ok canonical => return some ("canon:" ++ canonical.toString)
-  | .error _ => return none
 
 private def resolveExcerpt (client : Client) (excerpt : SourceExcerptRequest)
     (resolvedDefs : Std.HashMap String DefinitionTarget) (options : AnalysisOptions) :
@@ -512,8 +505,7 @@ private def resolveExcerpt (client : Client) (excerpt : SourceExcerptRequest)
   | .symbol name container? =>
     let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
     let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
-    let canonicalKey? ← canonicalCacheKey? symbol.uri
-    return { excerpt, uri := symbol.uri, canonicalKey?, slice := .clamped symbol.range }
+    return { excerpt, uri := symbol.uri, slice := .clamped symbol.range }
   | .file relPath range? =>
     let candidate := client.config.root / relPath
     let canonical ← match ← (IO.FS.realPath candidate).toBaseIO with
@@ -529,14 +521,11 @@ private def resolveExcerpt (client : Client) (excerpt : SourceExcerptRequest)
         throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
     | .error err => throw <| ClientError.io err
     let uri := (System.Uri.pathToUri canonical : String)
-    return {
-      excerpt, uri, canonicalKey? := some ("canon:" ++ canonical.toString)
-      slice := .exact range? }
+    return { excerpt, uri, slice := .exact range? }
   | .definition _ extraLines =>
     let some target := resolvedDefs[excerpt.key]?
       | throw <| ClientError.protocol s!"missing resolved definition target for excerpt: {excerpt.key}"
-    let canonicalKey? ← canonicalCacheKey? target.uri
-    return { excerpt, uri := target.uri, canonicalKey?, slice := .defLines target.range extraLines }
+    return { excerpt, uri := target.uri, slice := .defLines target.range extraLines }
 
 private def resolveExcerptRange (docIndex : SourceIndex) (slice : ExcerptSlice) :
     EIO ClientError (Option Lsp.Range) :=
@@ -560,56 +549,44 @@ private structure CachedExcerptDoc where
   docIndex : SourceIndex
   evidence : DiagnosticEvidence
 
-private def lookupCachedExcerptDoc (cache : Std.HashMap String CachedExcerptDoc)
-    (uriKey : String) (canonicalKey? : Option String) : Option CachedExcerptDoc :=
-  cache[uriKey]? <|> canonicalKey?.bind (cache[·]?)
-
-private def insertCachedExcerptDoc (cache : Std.HashMap String CachedExcerptDoc)
-    (uriKey : String) (canonicalKey? : Option String) (entry : CachedExcerptDoc) :
-    Std.HashMap String CachedExcerptDoc :=
-  let cache := cache.insert uriKey entry
-  match canonicalKey? with
-  | some key => cache.insert key entry
-  | none => cache
-
 /-- Capture all excerpts for a context strictly in requested order, caching each
-opened/borrowed target document inside its lexical `withSourceDocument` scope so
-repeated excerpts on the same file open and analyze it once while preserving
-earliest-request error precedence and admission-time `.file` validation. -/
+opened/borrowed target document by the `(doc.uri, doc.version)` identity selected
+by `Client` inside its lexical `withSourceDocument` scope so repeated excerpts on
+the same file open and analyze it once while preserving earliest-request error
+precedence, exact `Client` alias resolution, and admission-time `.file` validation. -/
 private def captureExcerpts (client : Client) (profile : ContextProfile)
     (excerpts : Array SourceExcerptRequest) (resolvedDefs : Std.HashMap String DefinitionTarget)
     (options : AnalysisOptions) : EIO ClientError (Array SourceExcerptSnapshot) := do
-  let rec go (idx : Nat) (cache : Std.HashMap String CachedExcerptDoc)
+  let rec go (idx : Nat) (cache : Std.HashMap (String × Int) CachedExcerptDoc)
       (acc : Array SourceExcerptSnapshot) : EIO ClientError (Array SourceExcerptSnapshot) := do
     if h : idx < excerpts.size then
       let excerpt := excerpts[idx]
       let resolved ← resolveExcerpt client excerpt resolvedDefs options
-      let uriKey := documentUriKey resolved.uri
-      if let some cached := lookupCachedExcerptDoc cache uriKey resolved.canonicalKey? then
-        let range? ← resolveExcerptRange cached.docIndex resolved.slice
-        let snapshot ← snapshotSource cached.doc range? options (some cached.evidence)
-          (docIndex? := some cached.docIndex)
-        let saved : SourceExcerptSnapshot := {
-          key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
-        go (idx + 1) cache (acc.push saved)
-      else
-        client.withSourceDocument resolved.uri profile.languageId fun doc => do
-          options.checkCancelled
-          let docIndex := SourceIndex.ofString (← doc.text)
-          let range? ← resolveExcerptRange docIndex resolved.slice
-          let mut evidence ← profile.collectDiagnostics doc options.cancel?
-          if let .exact (some r) := resolved.slice then
-            discard <| EIO.ofExcept <| (Projection.slice docIndex doc.uri r).mapError ClientError.invalidInput
-          if evidence.tokens?.isNone then
-            let caps ← client.capabilities
-            unless supportsSemanticTokenRange caps do
-              let fullTokens ← collectTokens doc docIndex options (some evidence)
-              evidence := { evidence with tokens? := some fullTokens }
-          let snapshot ← snapshotSource doc range? options (some evidence) (docIndex? := some docIndex)
+      if let some existing ← client.document? resolved.uri then
+        if let some cached := cache[(existing.uri, existing.version)]? then
+          let range? ← resolveExcerptRange cached.docIndex resolved.slice
+          let snapshot ← snapshotSource cached.doc range? options (some cached.evidence)
+            (docIndex? := some cached.docIndex)
           let saved : SourceExcerptSnapshot := {
             key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
-          let cache := insertCachedExcerptDoc cache uriKey resolved.canonicalKey? { doc, docIndex, evidence }
-          go (idx + 1) cache (acc.push saved)
+          return ← go (idx + 1) cache (acc.push saved)
+      client.withSourceDocument resolved.uri profile.languageId fun doc => do
+        options.checkCancelled
+        let docIndex := SourceIndex.ofString (← doc.text)
+        let range? ← resolveExcerptRange docIndex resolved.slice
+        let mut evidence ← profile.collectDiagnostics doc options.cancel?
+        if let .exact (some r) := resolved.slice then
+          discard <| EIO.ofExcept <| (Projection.slice docIndex doc.uri r).mapError ClientError.invalidInput
+        if evidence.tokens?.isNone then
+          let caps ← client.capabilities
+          unless supportsSemanticTokenRange caps do
+            let fullTokens ← collectTokens doc docIndex options (some evidence)
+            evidence := { evidence with tokens? := some fullTokens }
+        let snapshot ← snapshotSource doc range? options (some evidence) (docIndex? := some docIndex)
+        let saved : SourceExcerptSnapshot := {
+          key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
+        let cache := cache.insert (doc.uri, doc.version) { doc, docIndex, evidence }
+        go (idx + 1) cache (acc.push saved)
     else
       return acc
   go 0 {} (Array.mkEmpty excerpts.size)
