@@ -533,14 +533,17 @@ def pendingSourceExcerpt [Monad m] [MonadError m] (context : String) (target : S
 
 /-- Project live Rosetta diagnostics and hovers for `pending` when `rosetta.live`
 and `Elab.inServer` are enabled and a live provider is registered for
-`pending.context`. Custom Verso extensions built on `pendingCodeRequest` can
-call this alongside `lspCode`. -/
-def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax) : DocElabM Unit := do
+`pending.context`. Optional `checkProfile?` validates the resolved
+`ContextProfile` before client startup, cache lookup, or prefix recording.
+Custom Verso extensions built on `pendingCodeRequest` can call this alongside
+`lspCode`. -/
+def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) : DocElabM Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
   let (editorIndex, _) ← getAuthoredSourceCache (← getFileMap).source
   match pending.toRequest (fun _ => .ok "authored:///<editor>") with
-  | .ok request => projectLiveRequest request fallbackRef (some editorIndex)
+  | .ok request => projectLiveRequest request fallbackRef (some editorIndex) checkProfile?
   | .error err =>
     Lean.logWarningAt fallbackRef s!"[rosetta:{pending.context}] invalid live request: {err}"
 
@@ -690,41 +693,18 @@ def resolveModuleSourcesWith (locate : AuthoredSource → ExceptT String IO Syst
     | none => .error s!"missing authored source for {mod}"
 
 /-- Resolve only the authored modules referenced by this Manual, using absolute
-Lean source directories (and optional package-scoped source directories), and
-verify that each compiled module's content hash matches its authored source on
-disk. When `packageSrcDirs?` is supplied, modules carrying a compiled `packageId?`
-are resolved strictly within the source directories registered for that package;
-modules without a package identity fall back to `srcDirs`. The returned resolver
-performs no filesystem IO. -/
-def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual)
-    (packageSrcDirs? : Option (Array (String × System.FilePath)) := none) :
+Lean source directories, and verify that each compiled module's content hash
+matches its authored source on disk. For package-aware or custom locators (such
+as a Lake workspace graph), call `resolveModuleSourcesWith` directly. The
+returned resolver performs no filesystem IO. -/
+def resolveModuleSources (srcDirs : Array System.FilePath) (part : Part Manual) :
     ExceptT String IO SourceResolver := do
   let dirs ← srcDirs.mapM fun dir => do
     validateSourceDir dir
     let canonical ← canonicalSourcePath dir
     unless ← canonical.isDir do throw s!"authored source path is not a directory: {dir}"
     pure canonical
-  let canonicalPkgDirs? ← packageSrcDirs?.mapM fun rawDirs => do
-    let mut out : Array (String × System.FilePath) := #[]
-    for (pkgId, dir) in rawDirs do
-      if pkgId.trimAscii.isEmpty || pkgId.contains '\x00' then
-        throw s!"invalid package source directory id: {repr pkgId}"
-      validateSourceDir dir
-      let canonical ← canonicalSourcePath dir
-      unless ← canonical.isDir do
-        throw s!"package source path for '{pkgId}' is not a directory: {dir}"
-      unless out.contains (pkgId, canonical) do
-        out := out.push (pkgId, canonical)
-    return out
-  resolveModuleSourcesWith (fun src => do
-    match canonicalPkgDirs?, src.packageId? with
-    | some pkgDirs, some pkgId =>
-      let scopedDirs := (pkgDirs.filter (·.1 == pkgId)).map (·.2)
-      if scopedDirs.isEmpty then
-        throw s!"missing source directory for compiler package '{pkgId}' (module '{src.module}')"
-      findModuleSource scopedDirs src.module
-    | _, _ =>
-      findModuleSource dirs src.module) part
+  resolveModuleSourcesWith (fun src => findModuleSource dirs src.module) part
 
 /-- Resolve compiled authored modules using the current source lookup. -/
 def collect (resolveSource : SourceResolver) (part : Part Manual) : Except String (Array Request) := do

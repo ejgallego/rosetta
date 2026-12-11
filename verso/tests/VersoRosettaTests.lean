@@ -28,6 +28,14 @@ A named reference {lspRef "reference" (context := "demo")}[`foreign`] shares its
 
 #guard requestKey "a:b" "c" != requestKey "a" "b:c"
 
+private unsafe def withTestSideEffectImpl {α : Type} (act : BaseIO Unit) (result : α) : α :=
+  unsafeBaseIO do
+    act
+    return result
+
+@[implemented_by withTestSideEffectImpl]
+private def withTestSideEffect {α : Type} (_act : BaseIO Unit) (result : α) : α := result
+
 -- Verify downstream Verso extensions can build PendingRequest via pendingCodeRequest.
 run_cmd do
   let source := r#"open Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual VersoRosetta
@@ -1135,13 +1143,307 @@ run_cmd do
         origins := #[⟨"authored:///<editor>", 0, 0⟩] }
       let actFocus : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveProfile "focus-live" focusProfile
-        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest fRef1 Lean.Syntax.missing
+        -- Rejected `checkProfile?` must warn before client startup, cache lookup, or prefix mutation.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { fRef1 with text := "rejected-text" } Lean.Syntax.missing
+            (checkProfile? := some fun p =>
+              if p.languageId == "rocq" then .ok () else .error s!"expected rocq, got {p.languageId}")
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest fRef1 Lean.Syntax.missing
+            (checkProfile? := some fun p =>
+              if p.languageId == "mock" then .ok () else .error "unexpected language")
+        -- Even after `fRef1` is cached, a mismatched `checkProfile?` still warns without serving cache.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest fRef1 Lean.Syntax.missing
+            (checkProfile? := some fun _ => .error "post-cache mismatch")
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest fRef2 Lean.Syntax.missing
-      let _ ← (actFocus.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let (_, stFocus) ← (actFocus.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let focusMsgs ← stFocus.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      let focusWarns := focusMsgs.filter (·.1 == .warning)
+      unless focusWarns.length == 2 &&
+          focusWarns.any (·.2.contains "[rosetta:focus-live] expected rocq, got mock") &&
+          focusWarns.any (·.2.contains "[rosetta:focus-live] post-cache mismatch") do
+        Lean.throwError m!"checkProfile? warnings mismatch on focus-live: {repr focusMsgs}"
       let rpcLines := (← IO.FS.readFile countLog).splitOn "\n" |>.filter (!·.isEmpty)
       -- Exactly 2 hovers total (1 for r1 on pass 1, 1 for r2 on pass 2) and 0 definitions.
       unless rpcLines.length == 2 && rpcLines.all (·.contains "textDocument/hover") do
         Lean.throwError m!"live mode sent redundant hover or definition RPCs: {repr rpcLines}"
+      -- Rejected `checkProfile?` on a cold context with a nonexistent command must NOT spawn the prover.
+      let actNoStart : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveProfile "check-no-start" (Rosetta.ProverProfiles.leanProfile · {
+          client := { command := "/nonexistent/must-not-spawn", args := #["--server"], root := dir } })
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with context := "check-no-start" } Lean.Syntax.missing
+            (checkProfile? := some fun p =>
+              if p.languageId == "rocq" then .ok () else .error s!"expected rocq, got {p.languageId}")
+      let (_, stNoStart) ← (actNoStart.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let noStartMsgs ← stNoStart.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless noStartMsgs.length == 1 &&
+          noStartMsgs.all (fun (s, t) =>
+            s == .warning && t.contains "[rosetta:check-no-start] expected rocq, got lean" &&
+            !t.contains "must-not-spawn") do
+        Lean.throwError m!"checkProfile? spawned prover on mismatch: {repr noStartMsgs}"
+      -- Resolver failures before `checkProfile?` (both normal and latched) must NOT record the
+      -- unchecked request into `livePrefixExt`.
+      let failResolveRef ← IO.mkRef true
+      let actResolveErr : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "check-resolve-err" {
+          resolve := do
+            if ← failResolveRef.get then
+              throw <| Rosetta.ClientError.invalidInput "transient resolver failure"
+            return (← focusProfile "check-resolve-err", some "v1") }
+        let checkMock (p : Rosetta.ContextProfile) : Except String Unit :=
+          if p.languageId == "mock" then .ok () else .error "mismatch"
+        -- Call 1 fails in `resolve` before `checkProfile?` runs -> must NOT enter prefix.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { fRef1 with context := "check-resolve-err", text := "unchecked" }
+            Lean.Syntax.missing (checkProfile? := some checkMock)
+        failResolveRef.set false
+        -- Call 2 reuses key `r1` with valid text -> must succeed without key conflict.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { fRef1 with context := "check-resolve-err" }
+            Lean.Syntax.missing (checkProfile? := some checkMock)
+      let (_, stResErr) ← (actResolveErr.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let resErrMsgs ← stResErr.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless resErrMsgs.length == 1 &&
+          resErrMsgs.all (fun (s, t) => s == .warning && t.contains "transient resolver failure") do
+        Lean.throwError m!"resolver error before checkProfile? polluted prefix: {repr resErrMsgs}"
+      let latchedFailRef ← IO.mkRef false
+      let actLatchedCheck : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "check-latched" {
+          resolve := do
+            if ← latchedFailRef.get then
+              throw <| Rosetta.ClientError.invalidInput "latched resolver failure"
+            let p ← Rosetta.ProverProfiles.leanProfile "check-latched" {
+              client := { command := "/nonexistent/check-latched-bin", args := #["--server"], root := dir } }
+            return (p, some "v1") }
+        let checkLean (p : Rosetta.ContextProfile) : Except String Unit :=
+          if p.languageId == "lean4" then .ok () else .error "expected lean4"
+        -- Latch startup failure after passing `checkProfile?`.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched" }
+            Lean.Syntax.missing (checkProfile? := some checkLean)
+        -- While latched, resolver failure before `checkProfile?` must NOT record `b2`.
+        latchedFailRef.set true
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched", text := "bad_unchecked\n" }
+            Lean.Syntax.missing (checkProfile? := some checkLean)
+        -- Re-register with a working profile and reuse `b2` with valid text -> no conflict.
+        VersoRosetta.registerLiveProfile "check-latched" focusProfile
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { fRef1 with key := "b2", context := "check-latched" }
+            Lean.Syntax.missing (checkProfile? := some fun p =>
+              if p.languageId == "mock" then .ok () else .error "expected mock")
+      let (_, stLatchedCheck) ← (actLatchedCheck.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let latchedCheckMsgs ← stLatchedCheck.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless latchedCheckMsgs.length == 2 &&
+          latchedCheckMsgs.any (fun (s, t) => s == .warning && t.contains "/nonexistent/check-latched-bin") &&
+          latchedCheckMsgs.any (fun (s, t) => s == .warning && t.contains "latched resolver failure") do
+        Lean.throwError m!"latched resolver error before checkProfile? polluted prefix: {repr latchedCheckMsgs}"
+      -- Cancellation triggered inside latched `checkProfile?` (both `.ok` and `.error` outcomes)
+      -- must actually invoke the hook, suppress spurious warnings, and NOT record into `livePrefixExt`.
+      let cancelOnLatchedOk ← Std.CancellationToken.new
+      let cancelOnLatchedErr ← Std.CancellationToken.new
+      let latchedOkHookRan ← IO.mkRef false
+      let latchedErrHookRan ← IO.mkRef false
+      let actLatchedCancelReal : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "check-latched-cancel-ok" {
+          resolve := do
+            let p ← Rosetta.ProverProfiles.leanProfile "check-latched-cancel-ok" {
+              client := { command := "/nonexistent/check-latched-cancel-ok-bin", args := #["--server"], root := dir } }
+            return (p, some "v1")
+          options := { cancel? := some cancelOnLatchedOk } }
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched-cancel-ok" }
+            Lean.Syntax.missing
+        -- Latched validation reaches `checkProfile?`, which cancels the token while returning `.ok ()` -> must NOT record `b2`.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-ok", text := "cancelled_b2\n" }
+            Lean.Syntax.missing (checkProfile? := some fun _ =>
+              withTestSideEffect (do latchedOkHookRan.set true; cancelOnLatchedOk.cancel) (.ok ()))
+        -- Re-register working profile and reuse `b2` with different text -> must NOT conflict.
+        VersoRosetta.registerLiveProfile "check-latched-cancel-ok" focusProfile
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { fRef1 with key := "b2", context := "check-latched-cancel-ok" }
+            Lean.Syntax.missing
+        -- Also verify `.error` returned by `checkProfile?` after in-hook cancellation logs no warning and records nothing.
+        VersoRosetta.registerLiveContext "check-latched-cancel-err" {
+          resolve := do
+            let p ← Rosetta.ProverProfiles.leanProfile "check-latched-cancel-err" {
+              client := { command := "/nonexistent/check-latched-cancel-err-bin", args := #["--server"], root := dir } }
+            return (p, some "v1")
+          options := { cancel? := some cancelOnLatchedErr } }
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched-cancel-err" }
+            Lean.Syntax.missing
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-err", text := "cancelled_err_b2\n" }
+            Lean.Syntax.missing (checkProfile? := some fun _ =>
+              withTestSideEffect (do latchedErrHookRan.set true; cancelOnLatchedErr.cancel)
+                (.error "cancelled hook warning must be suppressed"))
+      let (_, stLatchedCancel) ← (actLatchedCancelReal.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let latchedCancelMsgs ← stLatchedCancel.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless (← latchedOkHookRan.get) && (← latchedErrHookRan.get) do
+        Lean.throwError "latched cancellation regression never entered checkProfile?"
+      unless latchedCancelMsgs.length == 2 &&
+          latchedCancelMsgs.any (fun (s, t) => s == .warning && t.contains "/nonexistent/check-latched-cancel-ok-bin") &&
+          latchedCancelMsgs.any (fun (s, t) => s == .warning && t.contains "/nonexistent/check-latched-cancel-err-bin") do
+        Lean.throwError m!"cancelled latched checkProfile? polluted prefix or logged spuriously: {repr latchedCancelMsgs}"
+      -- Latched `resolve` must stay serialized per context under the session slot (no overlap).
+      let inResolveRef ← IO.mkRef false
+      let overlapRef ← IO.mkRef false
+      let latchedSerStep ← IO.mkRef (0 : Nat)
+      let actLatchInit : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "check-latched-ser" {
+          resolve := do
+            let step ← latchedSerStep.modifyGet fun n => (n, n + 1)
+            if step > 0 then
+              if ← inResolveRef.modifyGet fun b => (b, true) then
+                overlapRef.set true
+              IO.sleep 30
+              inResolveRef.set false
+            let p ← Rosetta.ProverProfiles.leanProfile "check-latched-ser" {
+              client := { command := "/nonexistent/check-latched-ser-bin", args := #["--server"], root := dir } }
+            return (p, some "v1") }
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched-ser" }
+            Lean.Syntax.missing
+      let (_, stLatchBase) ← (actLatchInit.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let runLatchedCheck (k : String) : IO Unit := do
+        let act : Lean.Elab.Command.CommandElabM Unit :=
+          Lean.Elab.Command.liftCoreM <|
+            VersoRosetta.projectLiveRequest { okReq with key := k, context := "check-latched-ser" }
+              Lean.Syntax.missing (checkProfile? := some fun _ => .ok ())
+        discard <| ((act.run cmdCtx).run stLatchBase).toBaseIO
+      let tSer1 ← IO.asTask (prio := .dedicated) (runLatchedCheck "s1")
+      let tSer2 ← IO.asTask (prio := .dedicated) (runLatchedCheck "s2")
+      discard <| IO.ofExcept (← IO.wait tSer1)
+      discard <| IO.ofExcept (← IO.wait tSer2)
+      if ← overlapRef.get then
+        Lean.throwError "latched resolve bypassed per-context slot serialization (overlapping calls observed)"
+      -- Single-worker (`-j1`) slot cancellation + post-resolve no-spawn regression:
+      -- 1) cancelling a waiter on the sole Lean worker must complete BEFORE the slot owner releases the slot,
+      --    including when both `Core.Context.cancelTk?` and `AnalysisOptions.cancel?` are present and either fires.
+      -- 2) when `resolve` cancels `userTk` under `-j1` with both tokens present, neither `checkProfile?`
+      --    nor `Client.start` may run.
+      let j1Script := dir / "j1_slot_cancel.lean"
+      let spawnMarker := dir / "j1_should_not_spawn.marker"
+      let spawnCmd := dir / "j1_spawn_marker.sh"
+      IO.FS.writeFile spawnCmd s!"#!/bin/sh\necho spawned > {spawnMarker}\nexit 1\n"
+      let chmodOut ← IO.Process.output { cmd := "chmod", args := #["+x", spawnCmd.toString] }
+      unless chmodOut.exitCode == 0 do
+        Lean.throwError m!"failed to chmod {spawnCmd}: {chmodOut.stderr}"
+      IO.FS.writeFile j1Script <|
+        "import VersoRosetta.Live\n" ++
+        "open Lean VersoRosetta\n" ++
+        "private unsafe def withSideImpl {α : Type} (act : BaseIO Unit) (r : α) : α := unsafeBaseIO (do act; return r)\n" ++
+        "@[implemented_by withSideImpl] private def withSide {α : Type} (_act : BaseIO Unit) (r : α) : α := r\n" ++
+        "def runCase (env : Lean.Environment) (opts : Lean.Options) (label : String)\n" ++
+        "    (useCore : Bool) (fireCore : Bool) : IO Unit := do\n" ++
+        "  let entered ← IO.Promise.new\n" ++
+        "  let release ← IO.Promise.new\n" ++
+        "  let mkCtx (tk? : Option IO.CancelToken) : Lean.Core.Context :=\n" ++
+        "    { fileName := \"j1.lean\", fileMap := Lean.FileMap.ofString \"\", options := opts, cancelTk? := tk? }\n" ++
+        "  let req : Rosetta.Request := {\n" ++
+        "    key := \"k\", context := label, kind := .code, text := \"x\"\n" ++
+        "    origins := #[⟨\"authored:///<editor>\", 0, 0⟩] }\n" ++
+        "  let runCore (env : Lean.Environment) (act : Lean.CoreM Unit) : IO Lean.Environment := do\n" ++
+        "    match ← (act.run (mkCtx none) { env }).toBaseIO with\n" ++
+        "    | .ok (_, st) => return st.env\n" ++
+        "    | .error err => throw (IO.userError (← err.toMessageData.toString))\n" ++
+        "  let regEnv ← runCore env <| registerLiveContext label {\n" ++
+        "    resolve := do\n" ++
+        "      entered.resolve ()\n" ++
+        "      discard <| IO.wait release.result?\n" ++
+        "      throw <| Rosetta.ClientError.invalidInput \"done\"\n" ++
+        "  }\n" ++
+        "  let userTk ← Std.CancellationToken.new\n" ++
+        "  let coreTk? ← if useCore then pure (some (← IO.CancelToken.new)) else pure none\n" ++
+        "  let waitEnv ← runCore env <| registerLiveContext label {\n" ++
+        "    resolve := throw <| Rosetta.ClientError.invalidInput \"waiter should cancel\"\n" ++
+        "    options := { cancel? := some userTk }\n" ++
+        "  }\n" ++
+        "  let ownerTask ← IO.asTask (prio := .dedicated) do\n" ++
+        "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx none) { env := regEnv }).toBaseIO\n" ++
+        "  discard <| IO.wait entered.result?\n" ++
+        "  let waiterTask ← IO.asTask (prio := .default) do\n" ++
+        "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx coreTk?) { env := waitEnv }).toBaseIO\n" ++
+        "  IO.sleep 30\n" ++
+        "  if fireCore then\n" ++
+        "    if let some tk := coreTk? then tk.set\n" ++
+        "  else\n" ++
+        "    userTk.cancel\n" ++
+        "  let mut finishedEarly := false\n" ++
+        "  for _ in [:40] do\n" ++
+        "    if ← IO.hasFinished waiterTask then\n" ++
+        "      finishedEarly := true\n" ++
+        "      break\n" ++
+        "    IO.sleep 10\n" ++
+        "  release.resolve ()\n" ++
+        "  discard <| IO.wait ownerTask\n" ++
+        "  discard <| IO.wait waiterTask\n" ++
+        "  unless finishedEarly do\n" ++
+        "    throw (IO.userError s!\"cancelled slot waiter stayed blocked under -j1 ({label})\")\n" ++
+        "def runResolveCancelNoSpawn (env : Lean.Environment) (opts : Lean.Options) : IO Unit := do\n" ++
+        "  let mkCtx (tk? : Option IO.CancelToken) : Lean.Core.Context :=\n" ++
+        "    { fileName := \"j1.lean\", fileMap := Lean.FileMap.ofString \"\", options := opts, cancelTk? := tk? }\n" ++
+        "  let mkReg (label : String) (cancelInResolve : Bool) (userTk : Std.CancellationToken) : IO Lean.Environment := do\n" ++
+        "    match ← ((registerLiveContext (m := Lean.CoreM) label {\n" ++
+        "      resolve := do\n" ++
+        "        if cancelInResolve then userTk.cancel\n" ++
+        "        let profile : Rosetta.ContextProfile := {\n" ++
+        "          key := label, languageId := \"mock\"\n" ++
+        "          client := { command := " ++ reprStr spawnCmd.toString ++ ", args := #[], root := " ++ reprStr dir.toString ++ " }\n" ++
+        "          overlay := Rosetta.AnalysisOverlay.static \"a.mock\"\n" ++
+        "          collectDiagnostics := fun _ _ => pure { coverage := \"\", diagnostics := #[] } }\n" ++
+        "        return (profile, none)\n" ++
+        "      options := { cancel? := some userTk }\n" ++
+        "    }).run (mkCtx none) { env }).toBaseIO with\n" ++
+        "      | .ok (_, st) => pure st.env\n" ++
+        "      | .error err => throw (IO.userError (← err.toMessageData.toString))\n" ++
+        "  let runOne (label : String) (cancelInResolve : Bool) (expectHook : Bool)\n" ++
+        "      (mkHook : Std.CancellationToken → IO.Ref Bool → Rosetta.ContextProfile → Except String Unit) : IO Unit := do\n" ++
+        "    let coreTk ← IO.CancelToken.new\n" ++
+        "    let userTk ← Std.CancellationToken.new\n" ++
+        "    let hookRan ← IO.mkRef false\n" ++
+        "    let regEnv ← mkReg label cancelInResolve userTk\n" ++
+        "    let req : Rosetta.Request := {\n" ++
+        "      key := \"k\", context := label, kind := .code, text := \"x\"\n" ++
+        "      origins := #[⟨\"authored:///<editor>\", 0, 0⟩] }\n" ++
+        "    let task ← IO.asTask (prio := .default) do\n" ++
+        "      let res ← ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing\n" ++
+        "        (checkProfile? := some (mkHook userTk hookRan))).run (mkCtx (some coreTk)) { env := regEnv }).toBaseIO\n" ++
+        "      match res with\n" ++
+        "      | .ok (_, st) => return st.messages.toList.length\n" ++
+        "      | .error _ => return 99\n" ++
+        "    let msgCount ← IO.ofExcept (← IO.wait task)\n" ++
+        "    let didRun ← hookRan.get\n" ++
+        "    unless didRun == expectHook do\n" ++
+        "      throw (IO.userError s!\"{label}: unexpected checkProfile? invocation (ran={didRun}, expected={expectHook})\")\n" ++
+        "    unless msgCount == 0 do\n" ++
+        "      throw (IO.userError s!\"{label}: logged unexpected messages despite cancellation (msgs={msgCount})\")\n" ++
+        s!"    if ← (System.FilePath.mk {repr spawnMarker.toString}).pathExists then\n" ++
+        "      throw (IO.userError s!\"{label}: prover spawned under -j1 despite cancellation\")\n" ++
+        "  -- 1) resolve cancels userTk + rejecting hook: hook must NOT run and prover must NOT spawn.\n" ++
+        "  runOne \"j1-no-spawn-reject\" true false fun _ ran _ =>\n" ++
+        "    withSide (ran.set true) (.error \"hook should not run\")\n" ++
+        "  -- 2) resolve cancels userTk + accepting hook: hook must NOT run and prover must NOT spawn.\n" ++
+        "  runOne \"j1-no-spawn-accept\" true false fun _ ran _ =>\n" ++
+        "    withSide (ran.set true) (.ok ())\n" ++
+        "  -- 3) resolve succeeds, accepting hook cancels userTk: hook MUST run and prover must NOT spawn.\n" ++
+        "  runOne \"j1-no-spawn-in-hook\" false true fun userTk ran _ =>\n" ++
+        "    withSide (do ran.set true; userTk.cancel) (.ok ())\n" ++
+        "def main : IO Unit := do\n" ++
+        "  Lean.initSearchPath (← Lean.findSysroot)\n" ++
+        "  let env ← Lean.importModules #[{ module := `VersoRosetta.Live }] {} 0\n" ++
+        "  let opts := (rosetta.live.set ({} : Lean.Options) true).setBool `Elab.inServer true\n" ++
+        "  runCase env opts \"j1-user-only\" false false\n" ++
+        "  runCase env opts \"j1-dual-fire-user\" true false\n" ++
+        "  runCase env opts \"j1-dual-fire-core\" true true\n" ++
+        "  runResolveCancelNoSpawn env opts\n"
+      let j1Out ← IO.Process.output { cmd := "lean", args := #["-j1", "--run", j1Script.toString] }
+      unless j1Out.exitCode == 0 do
+        Lean.throwError m!"-j1 slot cancellation regression failed (exit {j1Out.exitCode}):\nstdout: {j1Out.stdout}\nstderr: {j1Out.stderr}"
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do
@@ -2203,27 +2505,15 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       module := `Book, contentHash := sourceContentHash realContent
       packageId? := some "pkg-a" }
     let pkgPart := mkPkgPart pkgSrc
-    -- Without packageSrcDirs?, both pkg-a and pkg-b have Book.lean -> ambiguous.
+    -- srcDirs-only resolution detects ambiguous decoy Book.lean across directories.
     check (rejects "ambiguous authored source"
         (← (resolveModuleSources #[pkgADir, pkgBDir] pkgPart).run))
       "srcDirs-only resolution did not detect ambiguous decoy Book.lean"
-    -- Relative packageSrcDirs? entry is rejected consistently with srcDirs.
-    check (rejects "authored source directory must be absolute:"
-        (← (resolveModuleSources #[] pkgPart (packageSrcDirs? := some #[("pkg-a", System.FilePath.mk "relative-root")])).run))
-      "relative package source directory was not rejected"
-    -- With packageSrcDirs?, resolves strictly to pkgADir/Book.lean despite pkgBDir/Book.lean decoy.
-    let pkgResolver ← IO.ofExcept <|
-      ← (resolveModuleSources #[pkgADir, pkgBDir] pkgPart
-          (packageSrcDirs? := some #[("pkg-a", pkgADir), ("pkg-b", pkgBDir)])).run
+    -- Single srcDir resolves cleanly to realFile and rejects symlink escapes.
     let realUri := System.Uri.pathToUri (← IO.FS.realPath realFile)
-    check ((pkgResolver `Book).toOption == some realUri)
-      "package-aware resolveModuleSources did not select the owning package source"
-    -- Missing package source directory for declared packageId fails explicitly.
-    check (rejects "missing source directory for compiler package 'pkg-a'"
-        (← (resolveModuleSources #[pkgADir] pkgPart
-            (packageSrcDirs? := some #[("other-pkg", pkgADir)])).run))
-      "missing package source directory was not rejected"
-    -- Symlink escape outside package source directory is rejected.
+    let singleResolver ← IO.ofExcept <| ← (resolveModuleSources #[pkgADir] pkgPart).run
+    check ((singleResolver `Book).toOption == some realUri)
+      "resolveModuleSources did not resolve Book.lean from single srcDir"
     let linkPath := pkgADir / "Escape.lean"
     let ln ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, linkPath.toString] }
     check (ln.exitCode == 0) "could not create test symlink"
@@ -2231,16 +2521,9 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       module := `Escape, contentHash := sourceContentHash realContent
       packageId? := some "pkg-a" }
     check (rejects "authored source for Escape escapes source directory"
-        (← (resolveModuleSources #[] escapePart (packageSrcDirs? := some #[("pkg-a", pkgADir)])).run))
-      "symlink escape outside package source directory was not rejected"
-    -- Fallback to srcDirs when packageId? is none.
-    let legacyPart := mkPkgPart { module := `Book, contentHash := sourceContentHash realContent }
-    let fallbackResolver ← IO.ofExcept <|
-      ← (resolveModuleSources #[pkgADir] legacyPart
-          (packageSrcDirs? := some #[("pkg-a", pkgADir)])).run
-    check ((fallbackResolver `Book).toOption == some realUri)
-      "resolveModuleSources did not fall back to srcDirs for modules without package metadata"
-    -- Custom locator via resolveModuleSourcesWith verifies hash, regular file, and absolute path.
+        (← (resolveModuleSources #[pkgADir] escapePart).run))
+      "symlink escape outside source directory was not rejected"
+    -- Package-aware custom locator via resolveModuleSourcesWith verifies hash, regular file, and absolute path.
     let customResolver ← IO.ofExcept <|
       ← (resolveModuleSourcesWith (fun src => do
         unless src.packageId? == some "pkg-a" do throw "unexpected package"

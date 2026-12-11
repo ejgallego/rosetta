@@ -544,17 +544,11 @@ private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO Cl
   options.checkCancelled
   return bundle
 
-private def sameClientConfig (expected actual : ClientConfig) : EIO ClientError Bool := do
-  if expected == actual then return true
-  unless expected == { actual with root := expected.root } do return false
-  let canonicalRoot := fun (path : System.FilePath) => do
-    match ← (IO.FS.realPath path).toBaseIO with
-    | .ok root => pure (some root)
-    | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => pure none
-    | .error error => throw <| ClientError.io error
-  match ← canonicalRoot expected.root, ← canonicalRoot actual.root with
-  | some leftRoot, some rightRoot => return leftRoot == rightRoot
-  | _, _ => return false
+private def appendPlanResult (bundle : Bundle)
+    (res : Array RequestSnapshot × ContextObservation × Array SourceExcerptSnapshot) : Bundle :=
+  { requests := bundle.requests ++ res.1
+    contexts := bundle.contexts.push res.2.1
+    excerpts := bundle.excerpts ++ res.2.2 }
 
 private def prepareSessionContext (client : Client) (profile : ContextProfile)
     (requests : Array Request) (options : AnalysisOptions)
@@ -638,6 +632,37 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
   let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options focusKey?
   checkedBundle { requests := snapshots, contexts := #[observation] } options
 
+private def runAnalysis (profiles : Array ContextProfile) (requests : Array Request)
+    (options : AnalysisOptions) (excerpts : Array SourceExcerptRequest) (sharedSession : Bool) :
+    EIO ClientError Bundle := do
+  options.checkCancelled
+  let unique ← uniqueRequests requests options
+  let uniqueEx ← uniqueExcerpts excerpts options
+  let plan ← prepareFullPlan profiles unique uniqueEx options
+  let empty : Bundle := { requests := #[], contexts := #[], excerpts := #[] }
+  if !sharedSession then
+    let mut bundle := empty
+    for ctxPlan in plan do
+      options.checkCancelled
+      let res ← Client.withSession ctxPlan.profile.client (cancel? := options.cancel?) fun client =>
+        runContextPlan client ctxPlan options
+      bundle := appendPlanResult bundle res
+    return ← checkedBundle bundle options
+  let some first := plan[0]? | return ← checkedBundle empty options
+  for ctxPlan in plan.extract 1 plan.size do
+    options.checkCancelled
+    unless ← first.profile.client.matches ctxPlan.profile.client do
+      throw <| ClientError.invalidInput
+        s!"shared-session profiles '{first.profile.key}' and '{ctxPlan.profile.key}' have incompatible client configurations"
+  options.checkCancelled
+  let bundle ← Client.withSession first.profile.client (cancel? := options.cancel?) fun client => do
+    let mut bundle := empty
+    for ctxPlan in plan do
+      options.checkCancelled
+      bundle := appendPlanResult bundle (← runContextPlan client ctxPlan options)
+    return bundle
+  checkedBundle bundle options
+
 /-- Analyze a complete plan once at the generator boundary. Duplicate identical
 requests are shared; conflicting identities and unregistered contexts fail.
 Prepare all used contexts before creating sessions. Initialization uses the
@@ -646,21 +671,8 @@ Use `analyzeWithClient` to reuse an initialized session or `analyzeSharedSession
 to run multiple compatible contexts in one session. -/
 def analyze (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
-    EIO ClientError Bundle := do
-  options.checkCancelled
-  let unique ← uniqueRequests requests options
-  let uniqueEx ← uniqueExcerpts excerpts options
-  let plan ← prepareFullPlan profiles unique uniqueEx options
-  let mut bundle : Bundle := { requests := #[], contexts := #[], excerpts := #[] }
-  for ctxPlan in plan do
-    options.checkCancelled
-    let (snapshots, observation, captured) ← Client.withSession ctxPlan.profile.client (cancel? := options.cancel?) fun client =>
-      runContextPlan client ctxPlan options
-    bundle := {
-      requests := bundle.requests ++ snapshots
-      contexts := bundle.contexts.push observation
-      excerpts := bundle.excerpts ++ captured }
-  checkedBundle bundle options
+    EIO ClientError Bundle :=
+  runAnalysis profiles requests options excerpts (sharedSession := false)
 
 /-- Analyze multiple contexts sharing a single LSP session. All used contexts
 are prepared and verified to share one client configuration (after canonicalizing
@@ -668,29 +680,7 @@ roots) before starting the server. Preserves first-seen context order and
 deduplicates identical requests and source excerpts like `analyze`. -/
 def analyzeSharedSession (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions := {}) (excerpts : Array SourceExcerptRequest := #[]) :
-    EIO ClientError Bundle := do
-  options.checkCancelled
-  let unique ← uniqueRequests requests options
-  let uniqueEx ← uniqueExcerpts excerpts options
-  let plan ← prepareFullPlan profiles unique uniqueEx options
-  let some first := plan[0]?
-    | return ← checkedBundle { requests := #[], contexts := #[], excerpts := #[] } options
-  for ctxPlan in plan.extract 1 plan.size do
-    options.checkCancelled
-    unless ← sameClientConfig first.profile.client ctxPlan.profile.client do
-      throw <| ClientError.invalidInput
-        s!"shared-session profiles '{first.profile.key}' and '{ctxPlan.profile.key}' have incompatible client configurations"
-  options.checkCancelled
-  let bundle ← Client.withSession first.profile.client (cancel? := options.cancel?) fun client => do
-    let mut bundle : Bundle := { requests := #[], contexts := #[], excerpts := #[] }
-    for ctxPlan in plan do
-      options.checkCancelled
-      let (snapshots, observation, captured) ← runContextPlan client ctxPlan options
-      bundle := {
-        requests := bundle.requests ++ snapshots
-        contexts := bundle.contexts.push observation
-        excerpts := bundle.excerpts ++ captured }
-    return bundle
-  checkedBundle bundle options
+    EIO ClientError Bundle :=
+  runAnalysis profiles requests options excerpts (sharedSession := true)
 
 end Rosetta
