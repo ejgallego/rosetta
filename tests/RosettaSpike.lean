@@ -3167,11 +3167,16 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
     let sliceFound ← EIO.ofExcept <| (bundle.findExcerpt sliceReq).mapError ClientError.invalidInput
     check (fullFound.snapshot.text == "alpha beta\ngamma\n" && sliceFound.snapshot.text == "alpha")
       "mock .file excerpt captured unexpected text"
-    -- Conflicting excerpt identity fails before launching server.
+    -- Conflicting excerpt identity and invalid .definition query offsets fail before launching server.
     let unlaunched : ContextProfile := { profile with client := { profile.client with command := (dir / "missing-exe").toString } }
     check (← failsWith (analyze #[unlaunched] #[] {} #[fullReq, { fullReq with target := sliceReq.target }])
       (fun err => match err with | .invalidInput msg => msg.contains "conflicting source excerpt identity" | _ => false))
       "conflicting excerpt identity was not rejected before server startup"
+    let badOffsetProfile : ContextProfile := { unlaunched with referenceQueryOffset := fun _ => 1 }
+    check (← failsWith (analyzeSharedSession #[badOffsetProfile] #[] {}
+        #[{ key := "bad-def-offset", context := "demo", target := .definition "😀x" 0 }])
+      (fun err => match err with | .invalidInput msg => msg.contains "UTF-8 character" | _ => false))
+      "invalid .definition referenceQueryOffset was not rejected before server startup"
     -- Symlink escape, directory target, missing file, and wrong-context analyzeWithClient are rejected.
     Client.withSession profile.client fun client => do
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "esc", context := "demo", target := .file "escape.txt" none }])

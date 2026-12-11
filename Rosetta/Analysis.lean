@@ -92,6 +92,14 @@ private structure PreparedContext where
   placements : Array Placement
   collectDiagnostics : Document → Option Std.CancellationToken → EIO ClientError DiagnosticEvidence
 
+private def checkedReferenceOffset (profile : ContextProfile) (text : String) : Except String Nat := do
+  let bodyOffset := profile.referenceQueryOffset text
+  unless bodyOffset < text.utf8ByteSize do
+    throw "reference query offset is outside its text"
+  unless (text.pos? ⟨bodyOffset⟩).isSome do
+    throw "reference query offset is inside a UTF-8 character"
+  return bodyOffset
+
 private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay) (requests : Array Request) :
     Except String PreparedContext := do
   let mut pieces := #[.generated overlay.preamble]
@@ -108,11 +116,7 @@ private def prepare (profile : ContextProfile) (overlay : AnalysisOverlay) (requ
     pieces := pieces.push (.generated beforeText)
     offset := offset + beforeText.utf8ByteSize
     let reference? ← if isReference then do
-        let bodyOffset := profile.referenceQueryOffset request.text
-        unless bodyOffset < request.text.utf8ByteSize do
-          throw "reference query offset is outside its text"
-        unless (request.text.pos? ⟨bodyOffset⟩).isSome do
-          throw "reference query offset is inside a UTF-8 character"
+        let bodyOffset ← checkedReferenceOffset profile request.text
         pure (some (offset + bodyOffset, range))
       else pure none
     pending := pending.push (request, reference?)
@@ -407,7 +411,9 @@ private def validateExcerptsForProfile (profile : ContextProfile)
     (excerpts : Array SourceExcerptRequest) : EIO ClientError Unit := do
   for excerpt in excerpts do
     if let .definition reference _ := excerpt.target then
-      EIO.ofExcept <| (profile.validateSource reference).mapError ClientError.invalidInput
+      EIO.ofExcept <| (do
+        profile.validateSource reference
+        discard <| checkedReferenceOffset profile reference).mapError ClientError.invalidInput
 
 private def captureExcerpt (client : Client) (profile : ContextProfile)
     (excerpt : SourceExcerptRequest) (options : AnalysisOptions) :
