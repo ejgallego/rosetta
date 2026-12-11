@@ -1736,6 +1736,7 @@ private def sanitizationChecks : IO Unit := do
       ("file:///home/alice/My%20File.lean?v=1#L12", 4, some "My File.lean:5"),
       ("file:///home/alice/dir%2Fsub%5Cevil.lean", 0, some "evil.lean:1"),
       ("file:///home/alice/%C3%A9.lean", 2, some "é.lean:3"),
+      ("file:///home/alice/é.lean", 2, some "é.lean:3"),
       ("file:///home/alice/100%25.lean", 0, some "100%.lean:1"),
       ("file:///C:/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
       ("file:///C%3A/Users/alice/Foo.lean", 7, some "Foo.lean:8"),
@@ -2200,6 +2201,42 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   check (rejects "definition excerpt order or membership changed for context 'ext-only'"
       (enrich noResolver twoDefBundle swappedPart))
     "enrich accepted reordered .definition excerpts in the same context"
+  -- Deterministic context validation order in enrich when multiple contexts fail.
+  let exReqB : SourceExcerptRequest := {
+    key := requestKey "ctx-b" "item", context := "ctx-b", target := .definition "B.item" 0 }
+  let exSnapB : SourceExcerptSnapshot := {
+    key := exReqB.key, context := exReqB.context, target := exReqB.target, snapshot := exSourceSnap }
+  let exReqBExtra : SourceExcerptRequest := {
+    key := requestKey "ctx-b" "extra", context := "ctx-b", target := .definition "B.extra" 0 }
+  let exSnapBExtra : SourceExcerptSnapshot := {
+    key := exReqBExtra.key, context := exReqBExtra.context, target := exReqBExtra.target, snapshot := exSourceSnap }
+  let multiFailBundle : Bundle := {
+    contexts := #[
+      { key := "ext-only", languageId := "isabelle", diagnosticCoverage := "workspace source excerpts"
+        completion := .null, generatedDiagnostics := #[] },
+      { key := "ctx-b", languageId := "isabelle", diagnosticCoverage := "workspace source excerpts"
+        completion := .null, generatedDiagnostics := #[] }]
+    requests := #[]
+    excerpts := #[exSnap, exSnap2, exSnapB, exSnapBExtra] }
+  let multiFailPartAB : Part Verso.Genre.Manual := {
+    exPart with content := #[.other (Block.lspSource exReq) #[], .other (Block.lspSource exReqB) #[]] }
+  let multiFailPartBA : Part Verso.Genre.Manual := {
+    exPart with content := #[.other (Block.lspSource exReqB) #[], .other (Block.lspSource exReq) #[]] }
+  check (rejects "definition excerpt order or membership changed for context 'ext-only'"
+      (enrich noResolver multiFailBundle multiFailPartAB))
+    "enrich did not validate contexts in document order (ext-only first)"
+  check (rejects "definition excerpt order or membership changed for context 'ctx-b'"
+      (enrich noResolver multiFailBundle multiFailPartBA))
+    "enrich did not validate contexts in document order (ctx-b first)"
+  -- Un-enriched Block.lspSource renders with data-rosetta-pending="true".
+  let pendingExOut := output / "excerpt-pending"
+  let pendingExCode ← manualMain exPart (options := []) (config := {
+    destination := pendingExOut, emitHtmlSingle := .immediately, emitHtmlMulti := .no, features := {} })
+  check (pendingExCode == 0) "pending Block.lspSource HTML generation failed"
+  let pendingExHtml ← IO.FS.readFile (pendingExOut / "html-single/index.html")
+  check (pendingExHtml.contains "data-rosetta-pending=\"true\"" &&
+      pendingExHtml.contains "data-rosetta-excerpt=")
+    s!"pending Block.lspSource missing pending attribute: {pendingExHtml}"
   let enrichedEx ← IO.ofExcept <| enrich noResolver exBundle exPart fun target =>
     if target == exDefTarget then some "https://docs.example/HOL/Nat#add_0" else none
   let exOut := output / "excerpt-replay"

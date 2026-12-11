@@ -251,9 +251,7 @@ private def Client.admitDocument (client : Client) (uri languageId text : String
       doc.requireCallerOwner
       return .borrowed { client, uri, languageId := doc.languageId, version := doc.version }
     let filePath? ← EIO.ofExcept fileIdentity
-    let uriKey := match localFileUriPath? uri with
-      | some p => "local:" ++ p.toString
-      | none => "uri:" ++ uri
+    let uriKey := documentUriKey uri
     let canonicalKey? := filePath?.map fun p => "canon:" ++ p.toString
     let isInitialForResource :=
       !s.openedResources.contains uriKey &&

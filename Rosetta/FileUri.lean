@@ -30,10 +30,23 @@ public def localFileUriPath? (uri : String) : Option System.FilePath := do
   guard (!file.toString.startsWith "\\\\")
   return file
 
+/-- Canonical equivalence-class key matching `sameDocumentUri`. -/
+public def documentUriKey (uri : String) : String :=
+  match localFileUriPath? uri with
+  | some path => "local:" ++ path.toString
+  | none => "uri:" ++ uri
+
 /-- Match wire URIs or two spellings of the same decoded local path. This
 performs no filesystem resolution or dot-segment normalization. -/
 public def sameDocumentUri (left right : String) : Bool :=
   left == right || (localFileUriPath? left).any fun path =>
     (localFileUriPath? right).any (·.toString == path.toString)
+
+/-- Return `true` when `file`'s path components lie under `root`. Callers should
+canonicalize both paths before checking containment. -/
+public def isWithinDirectory (root file : System.FilePath) : Bool :=
+  let parts := root.components
+  let parts := if parts.getLast? == some "" then parts.dropLast else parts
+  parts.isPrefixOf file.components
 
 end Rosetta

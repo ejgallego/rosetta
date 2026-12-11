@@ -3261,26 +3261,46 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
           #[{ key := "d-oob", context := "defctx", target := .definition "oob_line" 0 }])
         (fun err => err matches .protocol _))
         "out-of-bounds server definition line was silently clamped instead of rejected"
-      -- Multiple .definition excerpts plus an authored request batch into ONE overlay open.
+      -- Multiple .definition excerpts plus an authored request batch into ONE overlay open,
+      -- and multiple excerpts targeting the same file (even interleaved with another file)
+      -- open and analyze that shared target file only ONCE while preserving excerpt order.
+      let otherFile := root / "other.txt"
+      IO.FS.writeFile otherFile "other line\n"
       let probeUri := (System.Uri.pathToUri (← IO.FS.realPath probeReal) : String)
+      let threeCollects ← IO.mkRef 0
+      let countingProfile : ContextProfile := {
+        defProfile with
+        collectDiagnostics := fun doc _ => do
+          if doc.uri == threeUri then
+            threeCollects.modify (· + 1)
+          pure { coverage := "mock", diagnostics := #[] } }
       let beforeState ← client.request "test/analysis-state" .null
-      let beforeOpens := ((beforeState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]).filter
-        (fun ev => ev == #["textDocument/didOpen", probeUri]) |>.size
+      let beforeEvents := (beforeState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]
+      let beforeOpens := (beforeEvents.filter (fun ev => ev == #["textDocument/didOpen", probeUri])).size
+      let beforeThreeOpens := (beforeEvents.filter (fun ev => ev == #["textDocument/didOpen", threeUri])).size
       let authoredReq : Request := {
         key := "a-req", context := "defctx", kind := .code, text := "def x\n"
         origins := #[⟨"authored:///a", 0, 0⟩, ⟨"authored:///a", 1, 0⟩] }
       let batchEx1 : SourceExcerptRequest := { key := "d-eof", context := "defctx", target := .definition "near_eof" 10 }
+      let midEx : SourceExcerptRequest := { key := "f-other", context := "defctx", target := .file "other.txt" (some (range 0 0 0 10)) }
       let batchEx2 : SourceExcerptRequest := { key := "d-z", context := "defctx", target := .definition "line_zero" 0 }
-      let okDef ← analyzeWithClient client defProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 }
-        #[batchEx1, batchEx2]
+      let okDef ← analyzeWithClient client countingProfile #[authoredReq] { maxQueriesPerCodeBlock := 0 }
+        #[batchEx1, midEx, batchEx2]
       let afterState ← client.request "test/analysis-state" .null
-      let afterOpens := ((afterState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]).filter
-        (fun ev => ev == #["textDocument/didOpen", probeUri]) |>.size
+      let afterEvents := (afterState.getObjValAs? (Array (Array String)) "documentEvents").toOption.getD #[]
+      let afterOpens := (afterEvents.filter (fun ev => ev == #["textDocument/didOpen", probeUri])).size
+      let afterThreeOpens := (afterEvents.filter (fun ev => ev == #["textDocument/didOpen", threeUri])).size
       check (afterOpens - beforeOpens == 1)
         s!"batched .definition excerpts opened the overlay {afterOpens - beforeOpens} times instead of once"
+      check (afterThreeOpens - beforeThreeOpens == 1 && (← threeCollects.get) == 1)
+        s!"grouped excerpts opened three.txt {afterThreeOpens - beforeThreeOpens} times and collected {← threeCollects.get} times (expected 1 each)"
+      check (okDef.excerpts.map (·.key) == #[batchEx1.key, midEx.key, batchEx2.key])
+        s!"grouped excerpt capture did not preserve original excerpt order: {repr (okDef.excerpts.map (·.key))}"
       let eofSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx1).mapError ClientError.invalidInput
+      let midSnap ← EIO.ofExcept <| (okDef.findExcerpt midEx).mapError ClientError.invalidInput
       let zeroSnap ← EIO.ofExcept <| (okDef.findExcerpt batchEx2).mapError ClientError.invalidInput
       check (eofSnap.snapshot.text == "line one\nline two" && eofSnap.snapshot.range == range 1 0 2 8 &&
+          midSnap.snapshot.text == "other line" && midSnap.snapshot.range == range 0 0 0 10 &&
           zeroSnap.snapshot.text == "line zero" && zeroSnap.snapshot.range == range 0 0 0 9)
         s!"batched .definition excerpts mismatch: {(toJson okDef).compress}"
       -- Probe diagnostic filtering: keep diagnostics whose fullRange? covers authored code,

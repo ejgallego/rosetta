@@ -118,6 +118,7 @@ no filesystem resolution or dot-segment normalization.
 | `owner.change text` | Admit an edit and return the owner for the new version |
 | `document.diagnostics` | Read the snapshot through a current handle |
 | `owner.close` | Close the owned version |
+| `document.isInitialVersion` | Return `true` when this admitted handle is the first open of its URI and canonical path in this session and has not been modified via `didChange` |
 | `client.retryDocumentClose uri version` | Retry release of a temporary scope whose close could not enter the writer queue |
 | `client.close` | Return a shared `CloseReport` in `BaseIO`, including incomplete cleanup |
 
@@ -291,25 +292,34 @@ filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
 
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
-Source excerpt capture calls `profile.collectDiagnostics` on the opened target
-document (for existing Isabelle `.thy` files without Rosetta's generated
-analysis trailer, `isabelleProfile` validates line endings against bare CR and
-returns `completion.complete := false` with `tokens := .unsupported` because
-Isabelle's unversioned `PIDE/decoration` notifications cannot certify freshness
-across edits without the trailer marker). Captured excerpts
+Source excerpt capture groups resolved excerpts by target document URI so each
+target file is opened and analyzed once per context (reusing full semantic
+tokens when range tokens are unsupported) while preserving requested excerpt
+order. It calls `profile.collectDiagnostics` on the opened target document
+(for composed overlays, a profile may also attach an overlay-scoped
+`AnalysisOverlay.collectDiagnostics?` collector; `isabelleProfile` uses that
+together with `Document.isInitialVersion` so marker-verified PIDE readiness runs
+only on the initial open of its generated scratch theory, while existing `.thy`
+files validate against bare CR and return `completion.complete := false` with
+`tokens := .unsupported` because Isabelle's unversioned `PIDE/decoration`
+notifications cannot certify freshness across edits without the trailer marker).
+Captured excerpts
 are validated by `Bundle.validate` (including checking `.file` range matches),
 serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
 bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note
 that while `SourceTarget` / `SourceExcerptRequest` selectors are relocatable and
-replay works offline without a prover, the captured `SourceSnapshot.uri` (and
-structured `DefinitionTarget.uri` fields) retain the capture machine's absolute
-file URI—including after `sanitizeBundle`, which sanitizes display text while
-preserving structured URIs for `externalLink` matching. Render display locations
+replay works offline without a prover, the captured `SourceSnapshot.uri`,
+structured `DefinitionTarget.uri`, and machine-facing `ContextObservation`
+`completion`/`provenance` JSON retain the capture machine's coordinates—including
+after `sanitizeBundle`, which sanitizes display text while preserving structured
+URIs and machine metadata for `externalLink` matching and auditing. Render
+display locations
 through `formatUriLocation?` / `formatDefinitionTarget?` /
 `formatSnapshotDefinitionLocation?` (used automatically for `Block.lspSource`'s
-`data-rosetta-location` attribute); callers publishing bundles to public
-repositories should rewrite structured `uri` fields if host paths must not
-appear in the JSON artifact itself.
+`data-rosetta-location` attribute; un-enriched `Block.lspSource` placeholders
+carry `data-rosetta-pending="true"`); callers publishing bundles to public
+repositories should rewrite structured `uri` and `completion` fields if host
+paths must not appear in the JSON artifact itself.
 
 In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
 `VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,

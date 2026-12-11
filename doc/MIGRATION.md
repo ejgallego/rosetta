@@ -533,13 +533,15 @@ spans for live editor integrations and custom Verso extensions.
 
 - `Rosetta` adds relocatable `SourceTarget` (`.symbol`, `.file`, `.definition`),
   `SourceExcerptRequest`, `SourceExcerptSnapshot`, `Bundle.excerpts` (optional in
-  rev-3 JSON, validated in `Bundle.validate`), `Bundle.findExcerpt`, and optional
+  rev-3 JSON, validated in `Bundle.validate`), `Bundle.findExcerpt`, optional
+  `AnalysisOverlay.collectDiagnostics?`, `Document.isInitialVersion`, and optional
   `excerpts : Array SourceExcerptRequest := #[]` on `analyze`,
-  `analyzeSharedSession`, `analyzeWithClient`, and `analyzeIsabelleRequests`
-  (using `profile.collectDiagnostics` directly; for existing Isabelle `.thy`
-  files without a generated trailer, `isabelleProfile` enforces bare-CR
-  validation and explicitly reports `complete := false` with
-  `tokens := .unsupported`).
+  `analyzeSharedSession`, `analyzeWithClient`, and `analyzeIsabelleRequests`.
+  Excerpt capture groups targets by document URI so each target file is opened
+  and analyzed once per context while preserving excerpt order, calling
+  `profile.collectDiagnostics` directly (for existing Isabelle `.thy` files
+  without a generated trailer, `isabelleProfile` enforces bare-CR validation and
+  explicitly reports `complete := false` with `tokens := .unsupported`).
 - `VersoRosetta` adds `pendingReferenceRequest` (parallel to
   `pendingCodeRequest`), `pendingSourceExcerpt`, `SourceExcerptPayload`,
   `Block.lspSource`, and `collectExcerpts`, wired into `VersoRosetta.enrich` and
