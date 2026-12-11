@@ -3322,6 +3322,69 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       let genMsgs := (diagBundle.contexts[0]?.map (·.generatedDiagnostics.map (·.message))).getD #[]
       check (genMsgs == #["spans authored and probe"])
         s!"probe diagnostic filtering mismatch: {repr genMsgs}"
+      -- Error precedence: an earlier invalid slice range must not be masked by a later missing file,
+      -- and an earlier missing file must not be masked by a later invalid slice on a cached file.
+      let badRangeEx : SourceExcerptRequest := {
+        key := "f-bad-range", context := "defctx", target := .file "other.txt" (some (range 9 0 9 5)) }
+      let missingFileEx : SourceExcerptRequest := {
+        key := "f-missing", context := "defctx", target := .file "missing.txt" none }
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[badRangeEx, missingFileEx])
+        (fun err => match err with
+          | .invalidInput msg => !msg.contains "missing.txt"
+          | _ => false))
+        "later missing file excerpt masked earlier invalid slice range error"
+      check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[midEx, missingFileEx, badRangeEx])
+        (fun err => match err with
+          | .invalidInput msg => msg.contains "source excerpt file not found: missing.txt"
+          | _ => false))
+        "later bad range on cached file masked earlier missing file excerpt error"
+      -- Admission-time .file validation: mutating a later .file target into an escaping symlink
+      -- or a FIFO (even with an open overlay) during an earlier excerpt's collectDiagnostics must be rejected.
+      let mutableFile := root / "mutable.txt"
+      let outsideFile := outside / "escape_toctou.txt"
+      IO.FS.writeFile outsideFile "outside\n"
+      IO.FS.writeFile mutableFile "initial\n"
+      let otherUri := (System.Uri.pathToUri (← IO.FS.realPath otherFile) : String)
+      let mutateToEscapeProfile : ContextProfile := {
+        defProfile with
+        collectDiagnostics := fun doc _ => do
+          if doc.uri == otherUri then
+            IO.FS.removeFile mutableFile
+            let ln ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, mutableFile.toString] }
+            check (ln.exitCode == 0) "failed to swap mutable.txt to escaping symlink"
+          pure { coverage := "mock", diagnostics := #[] } }
+      let mutableEx : SourceExcerptRequest := {
+        key := "f-mutable", context := "defctx", target := .file "mutable.txt" none }
+      check (← failsWith (analyzeWithClient client mutateToEscapeProfile #[] { maxQueriesPerCodeBlock := 0 }
+          #[midEx, mutableEx])
+        (fun err => match err with
+          | .invalidInput msg => msg.contains "escapes workspace root"
+          | _ => false))
+        "TOCTOU symlink escape between excerpts was not rejected at admission time"
+      -- Even if an overlay is open for a path, replacing the path with a FIFO before admission must fail.
+      IO.FS.removeFile mutableFile
+      IO.FS.writeFile mutableFile "overlay\n"
+      let mutableUri := (System.Uri.pathToUri (← IO.FS.realPath mutableFile) : String)
+      let ownedMut ← client.openDocument mutableUri "mock" "overlay\n"
+      try
+        let mutateToFifoProfile : ContextProfile := {
+          defProfile with
+          collectDiagnostics := fun doc _ => do
+            if doc.uri == otherUri then
+              IO.FS.removeFile mutableFile
+              let mk ← IO.Process.output { cmd := "mkfifo", args := #[mutableFile.toString] }
+              check (mk.exitCode == 0) "failed to swap mutable.txt to FIFO"
+            pure { coverage := "mock", diagnostics := #[] } }
+        check (← failsWith (analyzeWithClient client mutateToFifoProfile #[] { maxQueriesPerCodeBlock := 0 }
+            #[midEx, mutableEx])
+          (fun err => match err with
+            | .invalidInput msg => msg.contains "not a regular file"
+            | _ => false))
+          "TOCTOU FIFO swap with borrowed overlay was not rejected at admission time"
+      finally
+        ownedMut.close
       -- Non-regular FIFO target must fail immediately without blocking in readSource.
       check (← failsWith (analyzeWithClient client defProfile #[] { maxQueriesPerCodeBlock := 0 }
           #[{ key := "d-fifo", context := "defctx", target := .definition "fifo_def" 0 }])

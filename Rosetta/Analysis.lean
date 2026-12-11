@@ -492,12 +492,18 @@ private inductive ExcerptSlice where
   | defLines (range : Lsp.Range) (extraLines : Nat)
 
 private structure ResolvedExcerpt where
-  index : Nat
   excerpt : SourceExcerptRequest
   uri : String
+  canonicalKey? : Option String
   slice : ExcerptSlice
 
-private def resolveExcerpt (client : Client) (index : Nat) (excerpt : SourceExcerptRequest)
+private def canonicalCacheKey? (uri : String) : BaseIO (Option String) := do
+  let some path := localFileUriPath? uri | return none
+  match ← (IO.FS.realPath path).toBaseIO with
+  | .ok canonical => return some ("canon:" ++ canonical.toString)
+  | .error _ => return none
+
+private def resolveExcerpt (client : Client) (excerpt : SourceExcerptRequest)
     (resolvedDefs : Std.HashMap String DefinitionTarget) (options : AnalysisOptions) :
     EIO ClientError ResolvedExcerpt := do
   options.checkCancelled
@@ -506,7 +512,8 @@ private def resolveExcerpt (client : Client) (index : Nat) (excerpt : SourceExce
   | .symbol name container? =>
     let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
     let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
-    return { index, excerpt, uri := symbol.uri, slice := .clamped symbol.range }
+    let canonicalKey? ← canonicalCacheKey? symbol.uri
+    return { excerpt, uri := symbol.uri, canonicalKey?, slice := .clamped symbol.range }
   | .file relPath range? =>
     let candidate := client.config.root / relPath
     let canonical ← match ← (IO.FS.realPath candidate).toBaseIO with
@@ -522,11 +529,14 @@ private def resolveExcerpt (client : Client) (index : Nat) (excerpt : SourceExce
         throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
     | .error err => throw <| ClientError.io err
     let uri := (System.Uri.pathToUri canonical : String)
-    return { index, excerpt, uri, slice := .exact range? }
+    return {
+      excerpt, uri, canonicalKey? := some ("canon:" ++ canonical.toString)
+      slice := .exact range? }
   | .definition _ extraLines =>
     let some target := resolvedDefs[excerpt.key]?
       | throw <| ClientError.protocol s!"missing resolved definition target for excerpt: {excerpt.key}"
-    return { index, excerpt, uri := target.uri, slice := .defLines target.range extraLines }
+    let canonicalKey? ← canonicalCacheKey? target.uri
+    return { excerpt, uri := target.uri, canonicalKey?, slice := .defLines target.range extraLines }
 
 private def resolveExcerptRange (docIndex : SourceIndex) (slice : ExcerptSlice) :
     EIO ClientError (Option Lsp.Range) :=
@@ -545,52 +555,64 @@ private def resolveExcerptRange (docIndex : SourceIndex) (slice : ExcerptSlice) 
     let endCol := (docIndex.lineLength? endLine).getD 0
     pure (some ⟨⟨startLine, 0⟩, ⟨endLine, endCol⟩⟩)
 
-/-- Capture all excerpts for a context, grouping by target document URI so each
-target file is opened and analyzed once per context while preserving excerpt order. -/
+private structure CachedExcerptDoc where
+  doc : Document
+  docIndex : SourceIndex
+  evidence : DiagnosticEvidence
+
+private def lookupCachedExcerptDoc (cache : Std.HashMap String CachedExcerptDoc)
+    (uriKey : String) (canonicalKey? : Option String) : Option CachedExcerptDoc :=
+  cache[uriKey]? <|> canonicalKey?.bind (cache[·]?)
+
+private def insertCachedExcerptDoc (cache : Std.HashMap String CachedExcerptDoc)
+    (uriKey : String) (canonicalKey? : Option String) (entry : CachedExcerptDoc) :
+    Std.HashMap String CachedExcerptDoc :=
+  let cache := cache.insert uriKey entry
+  match canonicalKey? with
+  | some key => cache.insert key entry
+  | none => cache
+
+/-- Capture all excerpts for a context strictly in requested order, caching each
+opened/borrowed target document inside its lexical `withSourceDocument` scope so
+repeated excerpts on the same file open and analyze it once while preserving
+earliest-request error precedence and admission-time `.file` validation. -/
 private def captureExcerpts (client : Client) (profile : ContextProfile)
     (excerpts : Array SourceExcerptRequest) (resolvedDefs : Std.HashMap String DefinitionTarget)
     (options : AnalysisOptions) : EIO ClientError (Array SourceExcerptSnapshot) := do
-  if excerpts.isEmpty then return #[]
-  let mut groupOrder : Array (String × String) := #[]
-  let mut groups : Std.HashMap String (List ResolvedExcerpt) := {}
-  for idx in [:excerpts.size] do
-    let resolved ← resolveExcerpt client idx excerpts[idx]! resolvedDefs options
-    let key := documentUriKey resolved.uri
-    unless groups.contains key do
-      groupOrder := groupOrder.push (key, resolved.uri)
-    groups := prependFor groups key resolved
-  let mut byIndex : Std.HashMap Nat SourceExcerptSnapshot := {}
-  for (key, groupUri) in groupOrder do
-    options.checkCancelled
-    let items := (groups[key]?.getD []).reverse
-    let groupResults ← client.withSourceDocument groupUri profile.languageId fun doc => do
-      options.checkCancelled
-      let docIndex := SourceIndex.ofString (← doc.text)
-      let mut preparedItems : Array (Nat × SourceExcerptRequest × Option Lsp.Range) := #[]
-      for item in items do
-        options.checkCancelled
-        let range? ← resolveExcerptRange docIndex item.slice
-        preparedItems := preparedItems.push (item.index, item.excerpt, range?)
-      let mut evidence ← profile.collectDiagnostics doc options.cancel?
-      if preparedItems.size > 1 && evidence.tokens?.isNone then
-        let caps ← client.capabilities
-        unless supportsSemanticTokenRange caps do
-          let fullTokens ← collectTokens doc docIndex options (some evidence)
-          evidence := { evidence with tokens? := some fullTokens }
-      let mut results : Array (Nat × SourceExcerptSnapshot) := #[]
-      for (idx, excerpt, range?) in preparedItems do
-        let snapshot ← snapshotSource doc range? options (some evidence) (docIndex? := some docIndex)
-        results := results.push (idx, {
-          key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot })
-      return results
-    for (idx, snap) in groupResults do
-      byIndex := byIndex.insert idx snap
-  let mut captured := Array.mkEmpty excerpts.size
-  for idx in [:excerpts.size] do
-    let some snap := byIndex[idx]?
-      | throw <| ClientError.protocol "internal error: missing captured source excerpt"
-    captured := captured.push snap
-  return captured
+  let rec go (idx : Nat) (cache : Std.HashMap String CachedExcerptDoc)
+      (acc : Array SourceExcerptSnapshot) : EIO ClientError (Array SourceExcerptSnapshot) := do
+    if h : idx < excerpts.size then
+      let excerpt := excerpts[idx]
+      let resolved ← resolveExcerpt client excerpt resolvedDefs options
+      let uriKey := documentUriKey resolved.uri
+      if let some cached := lookupCachedExcerptDoc cache uriKey resolved.canonicalKey? then
+        let range? ← resolveExcerptRange cached.docIndex resolved.slice
+        let snapshot ← snapshotSource cached.doc range? options (some cached.evidence)
+          (docIndex? := some cached.docIndex)
+        let saved : SourceExcerptSnapshot := {
+          key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
+        go (idx + 1) cache (acc.push saved)
+      else
+        client.withSourceDocument resolved.uri profile.languageId fun doc => do
+          options.checkCancelled
+          let docIndex := SourceIndex.ofString (← doc.text)
+          let range? ← resolveExcerptRange docIndex resolved.slice
+          let mut evidence ← profile.collectDiagnostics doc options.cancel?
+          if let .exact (some r) := resolved.slice then
+            discard <| EIO.ofExcept <| (Projection.slice docIndex doc.uri r).mapError ClientError.invalidInput
+          if evidence.tokens?.isNone then
+            let caps ← client.capabilities
+            unless supportsSemanticTokenRange caps do
+              let fullTokens ← collectTokens doc docIndex options (some evidence)
+              evidence := { evidence with tokens? := some fullTokens }
+          let snapshot ← snapshotSource doc range? options (some evidence) (docIndex? := some docIndex)
+          let saved : SourceExcerptSnapshot := {
+            key := excerpt.key, context := excerpt.context, target := excerpt.target, snapshot }
+          let cache := insertCachedExcerptDoc cache uriKey resolved.canonicalKey? { doc, docIndex, evidence }
+          go (idx + 1) cache (acc.push saved)
+    else
+      return acc
+  go 0 {} (Array.mkEmpty excerpts.size)
 
 private structure ContextPlan where
   profile : ContextProfile

@@ -318,8 +318,8 @@ through `formatUriLocation?` / `formatDefinitionTarget?` /
 `formatSnapshotDefinitionLocation?` (used automatically for `Block.lspSource`'s
 `data-rosetta-location` attribute; un-enriched `Block.lspSource` placeholders
 carry `data-rosetta-pending="true"`); callers publishing bundles to public
-repositories should rewrite structured `uri` and `completion` fields if host
-paths must not appear in the JSON artifact itself.
+repositories should rewrite structured `uri`, `completion`, and `provenance`
+fields if host paths must not appear in the JSON artifact itself.
 
 In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
 `VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,
