@@ -74,7 +74,7 @@ private def stripTrailingNewline (text : String) : String :=
 mutual
   -- Input AST is already normalized, URL-stripped, and host-path-sanitized by `parseSanitizedMarkdown?`.
   private partial def renderMarkdownText : MD4Lean.Text → Html
-    | .normal s => .text s
+    | .normal s | .html s => .text s
     | .nullchar => .text "\uFFFD"
     | .br _ => Html.element "br" #[] .empty
     | .softbr _ => .text "\n"

@@ -54,7 +54,7 @@ mutual
   -- after path detection so adjacent labels (e.g. `[open](url)[/home/a/B.lean](url)`)
   -- retain their start boundary during detection.
   private partial def normalizeInline : MD4Lean.Text → Array MD4Lean.Text
-    | .normal s => if s.isEmpty then #[] else #[.normal s]
+    | .normal s | .html s => if s.isEmpty then #[] else #[.normal s]
     | .nullchar => #[.normal "\uFFFD"]
     | .br s => #[.br s]
     | .softbr s => #[.softbr s]

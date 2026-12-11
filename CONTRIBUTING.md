@@ -23,7 +23,7 @@ probes are opt-in. The root README covers the core probes and the Verso README
 covers live analysis and offline replay of a Manual. Blueprint-specific
 rendering acceptance belongs to the consuming VBP project.
 
-CI builds and tests both packages with their checked-in Lean v4.37.0-rc1
+CI builds and tests both packages with their checked-in Lean v4.37.0-rc2
 toolchain. The bridge pins the matching Verso release. The core job also builds
 the real prover acceptance targets and exercises the runner with mock tools.
 The Verso job compiles the real prover Manual example.
