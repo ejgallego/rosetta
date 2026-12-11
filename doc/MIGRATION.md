@@ -14,12 +14,12 @@ when the caller stops waiting. Rosetta owns teardown while startup is in
 progress. `Client.withSession` accepts the same optional argument, and
 `analyze` now forwards `AnalysisOptions.cancel?` to each session it starts.
 
-## Lean and Verso v4.37.0-rc1
+## Lean and Verso v4.37.0-rc2
 
 When moving to this Rosetta revision, set your project's `lean-toolchain` to
-`leanprover/lean4:v4.37.0-rc1` and update your Rosetta dependency pins. If you
+`leanprover/lean4:v4.37.0-rc2` and update your Rosetta dependency pins. If you
 pin both packages, use the same Rosetta commit for the core and bridge. If you
-also require Verso directly, update its pin to `v4.37.0-rc1` to match the
+also require Verso directly, update its pin to `v4.37.0-rc2` to match the
 bridge. Run `lake update`, then rebuild and run your tests. If your project
 needs an earlier Lean toolchain, keep a Rosetta revision built for it.
 
