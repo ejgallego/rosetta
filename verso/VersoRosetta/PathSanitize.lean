@@ -9,24 +9,25 @@ namespace VersoRosetta
 
 namespace Internal
 
-private structure TextEdit where
+public structure TextEdit where
   start : Nat
   stop : Nat
   replacement : String
-deriving Inhabited
+deriving Inhabited, Repr, BEq
 
 private def isPathBoundaryBefore : Option Char → Bool
   | none => true
   | some c =>
-    c.isWhitespace || c == '"' || c == '\'' || c == '`' || c == '(' || c == '[' || c == '{' ||
-    c == '<' || c == '=' || c == ',' || c == ';' || c == ':' || c == '“' || c == '‘' || c == '«'
+    c.isWhitespace || c == '"' || c == '\'' || c == '`' || c == '*' ||
+    c == '(' || c == '[' || c == '{' || c == '<' || c == '=' ||
+    c == ',' || c == ';' || c == ':' || c == '“' || c == '‘' || c == '«'
 
 private def isUriStop (c : Char) : Bool :=
   c.isWhitespace || c == '"' || c == '`' || c == '<' || c == '>' || c == '{' || c == '}' ||
   c == '”' || c == '’' || c == '»'
 
 private def isUnquotedTokenStop (c : Char) : Bool :=
-  isUriStop c || c == '\'' || c == ')' || c == ']' || c == ',' || c == ';'
+  isUriStop c || c == '\'' || c == '*' || c == ')' || c == ']' || c == ',' || c == ';'
 
 private def isTrailingPunct (c : Char) : Bool :=
   c == ':' || c == '.' || c == ',' || c == ';'
@@ -36,6 +37,18 @@ private def peelTrailingPunct (raw : String) : String × String := Id.run do
   while stop.byteIdx > 0 do
     let prev := stop.prev raw
     if isTrailingPunct (prev.get raw) then stop := prev
+    else break
+  return (String.Pos.Raw.extract raw 0 stop, String.Pos.Raw.extract raw stop raw.rawEndPos)
+
+private def peelClosingDelim (raw : String) (delim : Char) (maxCount : Nat) : String × String := Id.run do
+  if maxCount == 0 then return (raw, "")
+  let mut stop := raw.rawEndPos
+  let mut peeled := 0
+  while peeled < maxCount && stop.byteIdx > 0 do
+    let prev := stop.prev raw
+    if prev.get raw == delim then
+      stop := prev
+      peeled := peeled + 1
     else break
   return (String.Pos.Raw.extract raw 0 stop, String.Pos.Raw.extract raw stop raw.rawEndPos)
 
@@ -131,13 +144,19 @@ private def startsWithUnixPathAt (text : String) (start : String.Pos.Raw) : Bool
     let (c0, p) ← peek? text start; guard (c0 == '/')
     let (c1, _) ← peek? text p; guard (c1 != '/' && !isUnquotedTokenStop c1)).isSome
 
+private def startsWithAnyPathAt (text : String) (start : String.Pos.Raw) : Bool :=
+  startsWithFileUriAt text start || startsWithWindowsPathAt text start ||
+  startsWithUncPathAt text start || startsWithSlashUncPathAt text start ||
+  startsWithUnixPathAt text start
+
 private def scanUriEnd (text : String) (start : String.Pos.Raw) (prev? : Option Char)
-    (uriStopByte? : Option Nat := none) : String.Pos.Raw := Id.run do
+    (limitByte? : Option Nat := none) : String.Pos.Raw := Id.run do
   let mut j := start
   let mut parenDepth := 0
   let mut bracketDepth := 0
   while !j.atEnd text do
-    if uriStopByte?.any (fun limit => j.byteIdx ≥ limit) then break
+    if let some limit := limitByte? then
+      if j.byteIdx ≥ limit then break
     let c := j.get text
     if isUriStop c then break
     if c == '(' then parenDepth := parenDepth + 1
@@ -181,112 +200,23 @@ private def scanTokenEnd (text : String) (start : String.Pos.Raw) (quotedWith : 
     j := j.next text
   return (j, misses)
 
-private def addPathEdits (edits : Array TextEdit) (tokenStart tokenStop : Nat)
-    (token : String) (isUri : Bool) : Array TextEdit := Id.run do
-  let (withoutPunct, trailingPunct) := peelTrailingPunct token
-  let (core, lineCol) := peelLineColSuffix withoutPunct
-  let editStop := tokenStop - trailingPunct.utf8ByteSize
-  -- Strip query/fragment only for URIs; `#` and `?` are valid filename characters on disk.
-  let mut coreEnd := core.rawEndPos
-  if isUri then
-    let mut p : String.Pos.Raw := 0
-    while !p.atEnd core do
-      let c := p.get core
-      if c == '#' || c == '?' then
-        coreEnd := p
-        break
-      p := p.next core
-  if coreEnd.byteIdx == 0 ||
-      (let last := (coreEnd.prev core).get core; last == '/' || last == '\\') then
-    return edits.push { start := tokenStart, stop := editStop, replacement := "<path>" ++ lineCol }
-  -- Delete only the directory prefix (and any URI query/fragment) so inline formatting
-  -- on the retained basename (e.g. `/home/alice/**Book.lean**:12`) is preserved.
-  let mut basePos := coreEnd
+private def stripUriQueryFragment (text : String) : String := Id.run do
+  let mut p : String.Pos.Raw := 0
+  while !p.atEnd text do
+    let c := p.get text
+    if c == '?' || c == '#' then
+      return String.Pos.Raw.extract text 0 p
+    p := p.next text
+  return text
+
+private def pathBasename (text : String) : String := Id.run do
+  let mut basePos := text.rawEndPos
   while basePos.byteIdx > 0 do
-    let prev := basePos.prev core
-    let c := prev.get core
+    let prev := basePos.prev text
+    let c := prev.get text
     if c == '/' || c == '\\' then break
     basePos := prev
-  let mut out := edits
-  if basePos.byteIdx > 0 then
-    out := out.push { start := tokenStart, stop := tokenStart + basePos.byteIdx, replacement := "" }
-  if coreEnd.byteIdx < core.utf8ByteSize then
-    out := out.push {
-      start := tokenStart + coreEnd.byteIdx
-      stop := tokenStart + core.utf8ByteSize
-      replacement := "" }
-  return out
-
-private def findPathEdits (text : String) (extraBoundaries : Array Nat := #[])
-    (uriStops : Array Nat := #[]) : Array TextEdit := Id.run do
-  let mut edits : Array TextEdit := #[]
-  let mut quoteMisses : Array (Char × Nat) := #[]
-  let mut i : String.Pos.Raw := 0
-  let mut prev? : Option Char := none
-  let mut bIdx := 0
-  let mut uIdx := 0
-  while !i.atEnd text do
-    while bIdx < extraBoundaries.size && extraBoundaries[bIdx]! < i.byteIdx do
-      bIdx := bIdx + 1
-    while uIdx < uriStops.size && uriStops[uIdx]! ≤ i.byteIdx do
-      uIdx := uIdx + 1
-    let atExtraBoundary := bIdx < extraBoundaries.size && extraBoundaries[bIdx]! == i.byteIdx
-    let nextBoundary? :=
-      let nextIdx := if atExtraBoundary then bIdx + 1 else bIdx
-      extraBoundaries[nextIdx]?
-    let nextUriStop? := uriStops[uIdx]?
-    if atExtraBoundary || isPathBoundaryBefore prev? then
-      if startsWithNonFileUriAt text i nextBoundary? then
-        let stop := scanUriEnd text i prev? nextUriStop?
-        let stoppedAtLabelEdge := nextUriStop?.any (fun limit => stop.byteIdx == limit)
-        prev? := if stoppedAtLabelEdge then none
-          else if stop > i then some ((stop.prev text).get text) else prev?
-        i := stop
-        continue
-      let quoted? := match prev? with
-        | some '"' => some '"'
-        | some '\'' => some '\''
-        | some '`' => some '`'
-        | some '“' => some '”'
-        | some '‘' => some '’'
-        | some '«' => some '»'
-        | _ => none
-      let (matched?, nextMisses) :=
-        if startsWithFileUriAt text i then
-          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
-          (some (stop, true), misses)
-        else if startsWithWindowsPathAt text i then
-          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
-          (some (stop, false), misses)
-        else if startsWithUncPathAt text i then
-          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
-          (if hasAtLeastChar text i stop '\\' 3 then some (stop, false) else none, misses)
-        else if startsWithSlashUncPathAt text i then
-          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
-          (if hasAtLeastChar text i stop '/' 3 then some (stop, false) else none, misses)
-        else if startsWithUnixPathAt text i then
-          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
-          (if hasAtLeastChar text i stop '/' 2 then some (stop, false) else none, misses)
-        else (none, quoteMisses)
-      quoteMisses := nextMisses
-      if let some (stop, isUri) := matched? then
-        let token := String.Pos.Raw.extract text i stop
-        edits := addPathEdits edits i.byteIdx stop.byteIdx token isUri
-        prev? := if stop > i then some ((stop.prev text).get text) else prev?
-        i := stop
-        continue
-    prev? := some (i.get text)
-    i := i.next text
-  return edits
-
-private def applyTextEdits (text : String) (edits : Array TextEdit) : String := Id.run do
-  if edits.isEmpty then return text
-  let mut out := ""
-  let mut copyStart := 0
-  for edit in edits do
-    out := out ++ String.Pos.Raw.extract text ⟨copyStart⟩ ⟨edit.start⟩ ++ edit.replacement
-    copyStart := edit.stop
-  return out ++ String.Pos.Raw.extract text ⟨copyStart⟩ text.rawEndPos
+  return String.Pos.Raw.extract text basePos text.rawEndPos
 
 private def hexNibble? (b : UInt8) : Option UInt8 :=
   if 0x30 ≤ b && b ≤ 0x39 then some (b - 0x30)
@@ -309,15 +239,6 @@ private def percentDecodeUtf8? (text : String) : Option String := Id.run do
     i := i + 1
   return String.fromUTF8? out
 
-private def stripUriQueryFragment (text : String) : String := Id.run do
-  let mut p : String.Pos.Raw := 0
-  while !p.atEnd text do
-    let c := p.get text
-    if c == '?' || c == '#' then
-      return String.Pos.Raw.extract text 0 p
-    p := p.next text
-  return text
-
 /-- Extract a safe, path-sanitized filename from a `file:` URI (ignoring non-`file:`
 schemes and raw non-URI strings). Strips query/fragment and authority (`//host`),
 UTF-8 percent-decodes `%XX` sequences *before* splitting on `/` and `\` so encoded
@@ -334,26 +255,141 @@ public def sanitizedFileUriBasename? (raw : String) : Option String := do
       pure tail.copy
     else pure rest
   let decoded ← percentDecodeUtf8? uriPath
-  if decoded.isEmpty then failure
-  let lastChar := (decoded.rawEndPos.prev decoded).get decoded
-  if lastChar == '/' || lastChar == '\\' then failure
-  let mut basePos := decoded.rawEndPos
-  while basePos.byteIdx > 0 do
-    let prev := basePos.prev decoded
-    let c := prev.get decoded
-    if c == '/' || c == '\\' then break
-    basePos := prev
-  let base := String.Pos.Raw.extract decoded basePos decoded.rawEndPos
+  let base := pathBasename decoded
   guard (!base.isEmpty && base != "." && base != ".." && !base.contains ':')
   guard (!base.any fun c => c.toNat < 0x20 || (0x7f ≤ c.toNat && c.toNat ≤ 0x9f))
   return base
 
+/-- Compute the minimal redaction edit `(stopOffset, replacement)` relative to the token
+start. For non-URI paths with a non-empty basename, deletes only the directory prefix
+in place so inline formatting on the retained basename (e.g. `/home/alice/**Book.lean**:12`)
+is preserved. -/
+private def sanitizePathEdit? (token : String) (isUri : Bool)
+    (openDelim? : Option (Char × Nat) := none) : Option (Nat × String) :=
+  let (withoutPunct, trailingPunct) := peelTrailingPunct token
+  let (withoutClose, closingDelim) := match openDelim? with
+    | some (delim, count) => peelClosingDelim withoutPunct delim count
+    | none => (withoutPunct, "")
+  let suffixLen := closingDelim.utf8ByteSize + trailingPunct.utf8ByteSize
+  if isUri then
+    -- Strip query/fragment first so `:digits` inside fragments are not treated as `:line:col`,
+    -- then decode percent-encoded separators (`%2F`, `%5C`) via `sanitizedFileUriBasename?`.
+    let (core, lineCol) := peelLineColSuffix (stripUriQueryFragment withoutClose)
+    let base := (sanitizedFileUriBasename? core).getD "<path>"
+    let editStop := token.utf8ByteSize - suffixLen
+    let repl := base ++ lineCol
+    if repl == String.Pos.Raw.extract token 0 ⟨editStop⟩ then none else some (editStop, repl)
+  else
+    let (core, _) := peelLineColSuffix withoutClose
+    let base := pathBasename core
+    if base.isEmpty then
+      some (core.utf8ByteSize, "<path>")
+    else
+      let prefixLen := core.utf8ByteSize - base.utf8ByteSize
+      if prefixLen == 0 then none else some (prefixLen, "")
+
+/-- Compute sorted, non-overlapping path redaction edits in one linear pass over `text`.
+Optional sorted `extraBoundaries` mark additional byte offsets (such as Markdown inline
+span openings) where path tokens may begin, and `uriStops` bound non-`file:` URIs from
+swallowing adjacent inline spans. -/
+public def findPathEdits (text : String) (extraBoundaries : Array Nat := #[])
+    (uriStops : Array Nat := #[]) : Array TextEdit := Id.run do
+  let mut edits : Array TextEdit := #[]
+  let mut quoteMisses : Array (Char × Nat) := #[]
+  let mut boundaryIdx := 0
+  let mut stopIdx := 0
+  let mut i : String.Pos.Raw := 0
+  let mut prev? : Option Char := none
+  while !i.atEnd text do
+    while boundaryIdx < extraBoundaries.size && extraBoundaries[boundaryIdx]! < i.byteIdx do
+      boundaryIdx := boundaryIdx + 1
+    let atExtraBoundary :=
+      boundaryIdx < extraBoundaries.size && extraBoundaries[boundaryIdx]! == i.byteIdx
+    let nextBoundary? :=
+      let nextIdx := if atExtraBoundary then boundaryIdx + 1 else boundaryIdx
+      extraBoundaries[nextIdx]?
+    if isPathBoundaryBefore prev? || atExtraBoundary then
+      -- Recognize Markdown emphasis/strikethrough openers (`_path_`, `__path__`, `~~path~~`)
+      -- only when the opener itself starts at a boundary (requiring at least `~~` for tilde
+      -- so home-relative `~/src/F.lean` stays intact, and keeping `packages/__tests__/fixtures`
+      -- and ordinary `~` inside filenames/directories intact).
+      let mut openDelim? : Option (Char × Nat) := none
+      let ch := i.get text
+      if ch == '_' || ch == '~' then
+        let mut u := i
+        let mut count := 0
+        while !u.atEnd text && u.get text == ch do
+          u := u.next text
+          count := count + 1
+        let validOpener := ch == '_' || count ≥ 2
+        if validOpener && !u.atEnd text && startsWithAnyPathAt text u then
+          prev? := some ch
+          i := u
+          openDelim? := some (ch, count)
+      if openDelim?.isNone && startsWithNonFileUriAt text i nextBoundary? then
+        while stopIdx < uriStops.size && uriStops[stopIdx]! ≤ i.byteIdx do
+          stopIdx := stopIdx + 1
+        let limit? := uriStops[stopIdx]?
+        let stop := scanUriEnd text i prev? limit?
+        let stoppedAtEdge := limit?.any (fun limit => stop.byteIdx == limit)
+        prev? := if stoppedAtEdge then none
+          else if stop > i then some ((stop.prev text).get text) else prev?
+        i := stop
+        continue
+      let quoted? :=
+        if openDelim?.isSome then none
+        else match prev? with
+          | some '"' => some '"'
+          | some '\'' => some '\''
+          | some '`' => some '`'
+          | some '“' => some '”'
+          | some '‘' => some '’'
+          | some '«' => some '»'
+          | _ => none
+      let (matched?, nextMisses) :=
+        if startsWithFileUriAt text i then
+          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
+          (some (stop, true), misses)
+        else if startsWithWindowsPathAt text i then
+          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
+          (some (stop, false), misses)
+        else if startsWithUncPathAt text i then
+          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
+          (if hasAtLeastChar text i stop '\\' 3 then some (stop, false) else none, misses)
+        else if startsWithSlashUncPathAt text i then
+          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
+          (if hasAtLeastChar text i stop '/' 3 then some (stop, false) else none, misses)
+        else if startsWithUnixPathAt text i then
+          let (stop, misses) := scanTokenEnd text i quoted? quoteMisses
+          (if hasAtLeastChar text i stop '/' 2 then some (stop, false) else none, misses)
+        else (none, quoteMisses)
+      quoteMisses := nextMisses
+      if let some (stop, isUri) := matched? then
+        let token := String.Pos.Raw.extract text i stop
+        if let some (stopOffset, replacement) := sanitizePathEdit? token isUri openDelim? then
+          edits := edits.push { start := i.byteIdx, stop := i.byteIdx + stopOffset, replacement }
+        prev? := if stop > i then some ((stop.prev text).get text) else prev?
+        i := stop
+        continue
+    prev? := some (i.get text)
+    i := i.next text
+  return edits
+
+private def applyTextEdits (text : String) (edits : Array TextEdit) : String := Id.run do
+  if edits.isEmpty then return text
+  let mut out := ""
+  let mut copyStart : String.Pos.Raw := 0
+  for edit in edits do
+    out := out ++ String.Pos.Raw.extract text copyStart ⟨edit.start⟩ ++ edit.replacement
+    copyStart := ⟨edit.stop⟩
+  return out ++ String.Pos.Raw.extract text copyStart text.rawEndPos
+
 end Internal
 
 /-- Strip host filesystem paths (`file:` URIs, multi-segment Unix absolute paths,
-Windows drive paths, and Windows UNC paths, including quoted or backtick-quoted spans)
-from plain-text diagnostics, hovers, and feature-failure messages, preserving basenames
-and `:line[:col]` suffixes. -/
+Windows drive paths, and Windows UNC paths, including quoted, backtick-quoted, and
+Markdown-emphasized spans) from plain-text diagnostics, hovers, and feature-failure
+messages, preserving basenames and `:line[:col]` suffixes. -/
 public def sanitizeDiagnosticText (text : String) : String :=
   Internal.applyTextEdits text (Internal.findPathEdits text)
 

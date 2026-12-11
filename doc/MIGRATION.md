@@ -550,3 +550,14 @@ spans for live editor integrations and custom Verso extensions.
   display from `file:` URIs (ignoring non-`file:` schemes, percent-decoding before
   separator splitting, rejecting `:` and control characters in basenames, and
   suppressing synthetic scratch overlay targets when `localTargets` is non-empty).
+
+## Streamlined hover Markdown sanitization
+
+- Removed public `VersoRosetta.MarkdownSanitize` (`parseSanitizedMarkdown?`) and
+  the CommonMark round-trip re-serializer from `VersoRosetta.Sanitize`.
+  `VersoRosetta.Sanitize`, `VersoRosetta.Render`, and `VersoRosetta.Editor` now
+  share one compact `MD4Lean` hover sanitizer (disabling raw HTML, stripping
+  link/image destinations, decoding entities, and redacting host paths across
+  inline boundaries), while `PathSanitize` reuses `sanitizedFileUriBasename?`
+  for `file:` URI tokens (decoding `%2F`/`%5C`), handles Markdown emphasis /
+  `~~...~~` wrappers, and deletes non-URI directory prefixes in place.

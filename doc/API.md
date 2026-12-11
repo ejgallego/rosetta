@@ -515,14 +515,15 @@ projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
 - Checks `snapshot.matchesRequest request` first and silently returns if the
   snapshot does not match the current request (guarding against live-edit
   races).
-- Sanitizes diagnostics (including `relatedInformation`) and hovers via
-  `sanitizeSnapshot` before emitting them.
+- Sanitizes diagnostics (including `relatedInformation`) via `sanitizeSnapshot`
+  and sanitizes Markdown hovers (stripping raw HTML, link/image destinations,
+  and cross-inline host paths) before emitting them.
 - Maps diagnostic start and end positions directly through `request.origins`
   (preferring Lean's projected `fullRange?` when present and falling back to
   `range`) so single-line, multiline, and newline-only spans resolve to exact
   authored offsets (falling back to `fallbackRef` only if a range cannot be
   mapped).
-- Projects Markdown hovers directly and wraps plaintext hovers in a dynamic
+- Projects sanitized Markdown hovers and wraps plaintext hovers in a dynamic
   backtick fence; Verso's Lean LSP `textDocument/hover` handler serves them
   natively.
 - When projecting multiple snapshots in the same buffer, construct
@@ -600,20 +601,21 @@ client after canonicalizing `root`.
   [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean)
   for a runnable example you can open directly in VS Code.
 
-`VersoRosetta` strips host filesystem paths (`file:` URIs, multi-segment Unix
-absolute paths, Windows drive paths, and Windows UNC paths) at the rendering
-boundary across `codeHtml`, `referenceHtml`, `snapshotHtml`, `diagnosticsHtml`,
+`VersoRosetta` strips host filesystem paths (`file:` URIs, including
+percent-encoded separators, multi-segment Unix absolute paths, Windows drive
+paths, and Windows UNC paths) at the rendering boundary across `codeHtml`,
+`referenceHtml`, `snapshotHtml`, `diagnosticsHtml`, `projectSnapshotToEditor`,
 and Manual HTML/TeX output (`lspCode`, `lspRef`, and `lspContexts`), preserving
 basenames, `:line[:col]` suffixes, and structured `DefinitionTarget` URIs for
-`externalLink`. Markdown hovers are parsed with `MD4Lean` (dropping untrusted
-link/image destinations) and sanitized across inline formatting, entity, and
-code boundaries via `parseSanitizedMarkdown?`. `VersoRosetta.enrich` leaves
-stored snapshots unchanged; callers that want sanitized data before writing or
-inspecting bundles can call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
-`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle`
-(which also sanitizes `bundle.excerpts`),
-which also sanitize `diagnostic.relatedInformation` messages (preserving their
-structured locations) and re-serialize Markdown hovers as sanitized CommonMark.
+`externalLink`. Markdown hovers are parsed with `MD4Lean` at the HTML and live
+editor rendering boundaries (keeping raw HTML disabled, dropping untrusted
+link/image destinations, decoding HTML entities, and stripping host paths across
+inline formatting, link, entity, and code boundaries). `VersoRosetta.enrich` leaves stored snapshots unchanged; callers that want
+sanitized data before writing or inspecting bundles can call
+`sanitizeDiagnosticText`, `sanitizeSnapshot`, `sanitizeSourceSnapshot`,
+`sanitizeContextObservation`, or `sanitizeBundle` (which also sanitizes
+`bundle.excerpts`, `diagnostic.relatedInformation` messages, and Markdown hovers
+via the same `MD4Lean` hover sanitizer while preserving structured locations).
 For path-sanitized `<basename>:<1-based line>` display strings from `file:` URIs
 (ignoring non-`file:` schemes, UTF-8 percent-decoding `%XX` before splitting `/`
 and `\` so Windows `%5C` and UNC paths work across platforms, and rejecting
