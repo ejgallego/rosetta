@@ -103,6 +103,7 @@ private structure LiveSessionState where
 
 private structure SessionSlot where
   inUse : Std.Mutex Bool
+  released : Std.Condvar
   retired : IO.Ref Bool
   stateRef : IO.Ref (Option LiveSessionState)
 
@@ -116,10 +117,19 @@ private def getOrCreateSlot (context : String) : BaseIO SessionSlot :=
       return slot
     let slot : SessionSlot := {
       inUse := ← Std.Mutex.new false
+      released := ← Std.Condvar.new
       retired := ← IO.mkRef false
       stateRef := ← IO.mkRef none }
     set (map.insert context slot)
     return slot
+
+private def isEitherCancelled (coreCancel? : Option IO.CancelToken)
+    (userCancel? : Option Std.CancellationToken) : BaseIO Bool := do
+  if let some tk := coreCancel? then
+    if ← tk.isSet then return true
+  if let some u := userCancel? then
+    if ← u.isCancelled then return true
+  return false
 
 private def checkCancelled (cancel? : Option Std.CancellationToken) : EIO ClientError Unit := do
   if let some token := cancel? then
@@ -132,23 +142,37 @@ private def tryAcquireSlot (slot : SessionSlot) : BaseIO Bool :=
     set true
     return true
 
-private partial def acquireSlot (slot : SessionSlot) (cancel? : Option Std.CancellationToken) :
-    EIO ClientError Unit := do
-  checkCancelled cancel?
-  if ← tryAcquireSlot slot then return ()
-  IO.sleep 5
-  acquireSlot slot cancel?
+private def releaseSlot (slot : SessionSlot) : BaseIO Unit :=
+  slot.inUse.atomically do
+    set false
+    slot.released.notifyAll
 
-private partial def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit := do
-  if ← tryAcquireSlot slot then return ()
-  IO.sleep 5
-  acquireSlotBlocking slot
+private def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit :=
+  slot.inUse.atomicallyOnce slot.released (return !(← get)) (set true)
 
-private def withSlotLock (slot : SessionSlot) (cancel? : Option Std.CancellationToken)
+private def acquireSlot (slot : SessionSlot) (coreCancel? : Option IO.CancelToken)
+    (userCancel? : Option Std.CancellationToken) : EIO ClientError Unit := do
+  if ← isEitherCancelled coreCancel? userCancel? then
+    throw <| ClientError.cancelled "analysis"
+  if ← tryAcquireSlot slot then return ()
+  if coreCancel?.isNone && userCancel?.isNone then
+    acquireSlotBlocking slot
+  else
+    -- Check both original cancellation sources directly (avoiding worker-pool-dispatched
+    -- `Selectable.one` / `CancellationToken.wait`) so `-j1` cancellation always completes
+    -- before slot release regardless of which token fires.
+    repeat
+      IO.sleep 5
+      if ← isEitherCancelled coreCancel? userCancel? then
+        throw <| ClientError.cancelled "analysis"
+      if ← tryAcquireSlot slot then return ()
+
+private def withSlotLock (slot : SessionSlot) (coreCancel? : Option IO.CancelToken)
+    (userCancel? : Option Std.CancellationToken)
     (action : EIO ClientError α) : EIO ClientError α := do
-  acquireSlot slot cancel?
+  acquireSlot slot coreCancel? userCancel?
   try action
-  finally slot.inUse.atomically (set false)
+  finally releaseSlot slot
 
 private def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport) := do
   acquireSlotBlocking slot
@@ -159,7 +183,7 @@ private def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport
       return some (← state.client.close)
     return none
   finally
-    slot.inUse.atomically (set false)
+    releaseSlot slot
 
 /-- Close and retire the persistent live Rosetta session for `context`, if open,
 returning its `CloseReport` so teardown failures remain observable. -/
@@ -249,15 +273,16 @@ private def withCancelBridge (coreCancel? : Option IO.CancelToken)
 
 private def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     (requests : Array Request) (focusKey : String) (coreCancel? : Option IO.CancelToken)
-    (startupFailedRef : IO.Ref (Option String)) :
-    EIO ClientError CachedPrefix := do
+    (startupFailedRef : IO.Ref (Option String)) (profileCheckedRef : IO.Ref Bool)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) :
+    EIO ClientError (Except String CachedPrefix) := do
   let options := registered.config.options
   withCancelBridge coreCancel? options.cancel? fun cancel? => do
     let runOptions := { options with cancel?, includeDefinitions := false }
     repeat
       checkCancelled cancel?
       let slot ← getOrCreateSlot context
-      let outcome ← withSlotLock slot cancel? do
+      let outcome ← withSlotLock slot coreCancel? options.cancel? do
         if ← slot.retired.get then
           return none
         checkCancelled cancel?
@@ -265,6 +290,10 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
         unless profile.key == context do
           throw <| ClientError.invalidInput
             s!"live profile key '{profile.key}' does not match registered context '{context}'"
+        if let some checkProfile := checkProfile? then
+          if let .error msg := checkProfile profile then
+            return some (.error msg)
+        profileCheckedRef.set true
         let cacheKey? : Option PrefixCacheKey := providerCacheKey?.map fun providerKey => {
           providerKey
           languageId := profile.languageId
@@ -280,7 +309,7 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
                 checkCancelled cancel?
                 if let some cacheKey := cacheKey? then
                   if let some hit := existing.cache[cacheKey]? then
-                    return some hit
+                    return some (.ok hit)
                 pure existing
               else
                 pure { existing with
@@ -324,7 +353,7 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
           | some cacheKey => cacheInsert activeState cacheKey entry
           | none => activeState
         slot.stateRef.set (some updated)
-        return some entry
+        return some (.ok entry)
       if let some result := outcome then
         return result
     throw <| ClientError.protocol "unreachable live session loop"
@@ -339,24 +368,23 @@ private def projectGeneratedErrors {m : Type → Type} [Monad m] [MonadLog m] [A
 registered for `request.context`, analyze the document's request prefix up to
 `request` in a persistent warm Rosetta session and project `request`'s
 diagnostics and hovers onto Lean's `MessageLog` and Verso's `CustomHover`
-`InfoTree`. Never fails document elaboration: cancellations return silently and
-other server errors emit a warning at `fallbackRef`. -/
+`InfoTree`. When `checkProfile?` is supplied, it runs after resolving the
+profile and before client startup, prefix-cache lookup, or prefix recording;
+returning `.error msg` logs a warning at `fallbackRef` and returns early.
+Never fails document elaboration: cancellations return silently and other
+server errors emit a warning at `fallbackRef`. -/
 def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
     (request : Request) (fallbackRef : Syntax)
-    (sourceIndex? : Option EditorSourceIndex := none) : m Unit := do
+    (sourceIndex? : Option EditorSourceIndex := none)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
   let env ← getEnv
   let some registered := (liveContextsExt.getState env)[request.context]? | return ()
   let coreCancel? := (← readThe Core.Context).cancelTk?
-  let isCancelledNow : BaseIO Bool := do
-    if let some tk := coreCancel? then
-      if ← tk.isSet then return true
-    if let some u := registered.config.options.cancel? then
-      if ← u.isCancelled then return true
-    return false
+  let isCancelledNow : BaseIO Bool := isEitherCancelled coreCancel? registered.config.options.cancel?
   if ← isCancelledNow then return ()
   let (existingPrefix, prevGenErrorJson, startupFailed) :=
     (livePrefixExt.getState env)[request.context]?.getD (#[], #[], false)
@@ -371,18 +399,37 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
     | none =>
       pure (existingPrefix.push request, false)
   if startupFailed then
+    if let some checkProfile := checkProfile? then
+      match ← registered.config.resolve.toBaseIO with
+      | .error (.cancelled _) => return ()
+      | .error err =>
+        if !(← isCancelledNow) then
+          Lean.logWarningAt fallbackRef s!"[rosetta:{request.context}] live analysis failed: {err}"
+        return ()
+      | .ok (profile, _) =>
+        if ← isCancelledNow then return ()
+        unless profile.key == request.context do
+          Lean.logWarningAt fallbackRef
+            s!"[rosetta:{request.context}] live analysis failed: live profile key '{profile.key}' does not match registered context '{request.context}'"
+          return ()
+        if let .error msg := checkProfile profile then
+          Lean.logWarningAt fallbackRef s!"[rosetta:{request.context}] {msg}"
+          return ()
     unless isDuplicate do
       modifyEnv fun env =>
         livePrefixExt.setState env ((livePrefixExt.getState env).insert request.context (nextPrefix, prevGenErrorJson, true))
     return ()
   let startupFailedRef ← (IO.mkRef (none : Option String) : BaseIO _)
-  match ← (analyzeLivePrefix request.context registered nextPrefix request.key coreCancel? startupFailedRef).toBaseIO with
+  let profileCheckedRef ← (IO.mkRef checkProfile?.isNone : BaseIO _)
+  match ← (analyzeLivePrefix request.context registered nextPrefix request.key coreCancel?
+      startupFailedRef profileCheckedRef checkProfile?).toBaseIO with
   | .error (.cancelled _) => return ()
   | .error err =>
     let cancelled ← isCancelledNow
     let failedCmd? ← (startupFailedRef.get : BaseIO _)
     let failedStartup := failedCmd?.isSome
-    if !cancelled && (!isDuplicate || failedStartup) then
+    let profileChecked ← (profileCheckedRef.get : BaseIO _)
+    if !cancelled && profileChecked && (!isDuplicate || failedStartup) then
       modifyEnv fun env =>
         livePrefixExt.setState env ((livePrefixExt.getState env).insert request.context (nextPrefix, prevGenErrorJson, failedStartup))
     if !cancelled || err matches .cleanup .. then
@@ -390,7 +437,10 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
         | some cmd => s!"could not start '{cmd}': {err}"
         | none => s!"{err}"
       Lean.logWarningAt fallbackRef s!"[rosetta:{request.context}] live analysis failed: {detail}"
-  | .ok result =>
+  | .ok (.error msg) =>
+    if ← isCancelledNow then return ()
+    Lean.logWarningAt fallbackRef s!"[rosetta:{request.context}] {msg}"
+  | .ok (.ok result) =>
     if ← isCancelledNow then return ()
     let newGenErrors := result.generatedErrors.filter fun d => !prevGenErrorJson.contains (toJson d)
     let allGenErrorJson := result.generatedErrors.map toJson

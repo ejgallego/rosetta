@@ -3,14 +3,14 @@
 Experimental APIs for the standalone Rosetta core and VersoRosetta bridge.
 See the [package overview](../README.md) for installation, toolchain, and runtime requirements.
 
-## The retained surface
+## Core analysis surface (`import Rosetta`)
 
-`import Rosetta` exposes the Lean/Std core. Call `analyze profiles requests`
-to start and close one language server for each context used in the request
-list, or `analyzeSharedSession profiles requests` to run multiple contexts
-sharing a single compatible `ClientConfig` inside one session. If you already
-own an initialized client, pass it to `analyzeWithClient` to run one profile's
-requests on that server.
+Call `analyze profiles requests` to start and close one language server per used
+context, `analyzeSharedSession profiles requests` to run multiple contexts
+sharing a compatible `ClientConfig` (compared via `ClientConfig.matches`) in one
+session, `analyzeWithClient client profile requests` to reuse a caller-owned
+initialized session, or `analyzeWithDocument client profile requests ownedRef`
+to keep a persistent `OwnedDocument` warm across edits.
 
 ```lean
 import Rosetta
@@ -24,739 +24,313 @@ def analyzeInSession (client : Client) (profile : ContextProfile)
     cancel? := some cancel }
 ```
 
-Both calls return a portable `Bundle`. The request list describes authored
-code blocks and references. The profile supplies the project document,
-reference syntax, and a `collectDiagnostics` callback. For live errors, callers
-can match on `ClientError`. Saved feature failures carry diagnostic text in
-`Outcome.failed`.
+All four return a validated, portable `Bundle` (format revision 3). Optional
+feature server errors degrade into `Outcome.failed` and missing capabilities
+into `Outcome.unsupported`; transport, protocol, version, cancellation,
+deadline, IO, and cleanup failures abort with a typed `ClientError`.
 
-### Session ownership
+### Session and overlay ownership
 
-`analyzeWithClient` requires every request to use the profile's context key.
-The profile's client configuration must match the initialized client's
-configuration after resolving the project root. The composed text is sent
-as an unsaved LSP overlay. A relative profile document path is resolved under
-the initialized client's project root.
+- `analyzeWithClient` and `analyzeWithDocument` require every request (and
+  excerpt) to match `profile.key` and `client.matchesConfig profile.client`
+  (comparing configs after canonicalizing `root`). Relative
+  `AnalysisOverlay.document` paths resolve under `client.config.root`.
+- `client.withDocument` opens a temporary exclusive overlay or borrows an
+  already-open overlay matching `languageId` and `text` (resolving local paths
+  and symlinks, keeping hard-link names distinct, rejecting dangling symlinks
+  with `invalidInput`, and preserving the caller's original wire URI). Borrowed
+  scopes verify the version at release without closing the overlay; concurrent
+  edits or closes surface as `ClientError.documentCleanup`.
+- If a temporary scope times out waiting to enqueue `didClose`, it returns
+  `documentCleanup uri version cause original?` and keeps the overlay reserved
+  until `client.retryDocumentClose uri version` succeeds.
+- `analyzeWithDocument` updates `ownedRef` via `OwnedDocument.change` (falling
+  back to close + reopen if document sync is unsupported or the URI/language
+  changes, updating `ownedRef` immediately before waits). Pass `focusKey? :=
+  some key` to elaborate the full prefix while querying and returning only that
+  request.
 
-If the caller has that file open, Rosetta uses the URI from the caller's
-original `didOpen`. For example, a profile naming `./src/lib.rs` can borrow
-an overlay opened as `src/lib.rs`. A symlink to the file works the same way.
-Rosetta compares resolved local paths, so separate hard-link names remain
-distinct. An unsaved file can also be found through a symlink to its existing
-directory. If the path includes a dangling symlink, opening it returns
-`ClientError.invalidInput`. Use the target path to open the unsaved file.
-The language and composed text must match. A mismatch returns
-`ClientError.invalidInput` before Rosetta sends another `didOpen` or any
-feature requests. After analysis the caller can keep using the borrowed
-overlay. Rosetta sends `didClose` only for a document it opened itself.
-
-Borrowing checks the document version again when the callback returns. To run
-overlapping analyses on the same file, open the matching overlay yourself
-before starting either analysis. A temporary overlay belongs exclusively to
-the scope that opened it. A competing scope fails before its callback runs.
-Both kinds of callback receive a query-only `Document`. Use
-`snapshotRange document range` inside the callback to read and analyze that
-version. To edit a file, retain the `OwnedDocument` returned by
-`client.openDocument`. Each successful `owner.change text` returns the owner
-of the new version. An edit or close invalidates borrowers of the old version.
-
-When the writer queue is full, a temporary scope waits up to the configured
-client timeout to enqueue `didClose`. If that expires, analysis returns
-`documentCleanup` and the client keeps the overlay reserved for cleanup.
-The error carries the wire URI and version of that scope. Once the queue drains,
-pass both directly to `client.retryDocumentClose uri version`. A later version of
-the same URI stays open if the caller retries an old error.
-
-### Analysis options
-
-Both analysis calls accept an optional `AnalysisOptions` argument.
+### Analysis options and profiles
 
 | Option | Effect |
 | --- | --- |
-| `maxQueriesPerCodeBlock` | Select up to this many eligible semantic token positions per code block for hover and definition requests. The default is 32. Zero still collects diagnostics and coloring, and authored references are queried separately. |
-| `requestTimeoutMs?` | Set a fresh deadline in milliseconds for each semantic token, hover, or definition request. The default uses the client's request timeout. |
-| `cancel?` | Check cancellation between phases and pass the token to the diagnostic callback and feature requests. `analyze` also passes it to each session it starts. A pre-cancelled call exits before launching a server. |
+| `maxQueriesPerCodeBlock` | Max eligible semantic-token positions queried per code block (default `32`). `0` still collects diagnostics, tokens, and explicit references. |
+| `queryTokenTypes` | Semantic token types eligible for eager hover/definition queries (default `defaultQueryTokenTypes`). |
+| `includeDefinitions` | Whether to request `textDocument/definition` during analysis (default `true`). |
+| `requestTimeoutMs?` | Fresh per-RPC deadline in ms (default: `client.config.timeoutMs`). |
+| `cancel?` | Checked between phases and forwarded to session startup, `collectDiagnostics`, and feature RPCs. |
 
-A profile supplies `collectDiagnostics document cancel?`. Forward `cancel?`
-to diagnostic requests, `snapshotRange` when reading highlighted source,
-and `client.waitForNotification` when waiting for server readiness. A profile
-with its own polling loop must check the token in that loop. The profile chooses
-its diagnostic deadline. Server initialization and cleanup use their own
-lifecycle timeouts. Cancellation between phases reports
-`ClientError.cancelled "analysis"`. A cancelled feature request reports its
-LSP method. A document release failure preserves any original error inside
-`ClientError.documentCleanup`.
-
-A direct call to `Document.semanticTokens` with a pre-cancelled token returns
-`ClientError.cancelled "textDocument/semanticTokens"` before choosing the
-server's full or range method.
-
-Diagnostics use an exact wire URI when present. For other URIs, versioned
-diagnostics require a unique overlay at that version with either the same
-decoded local path or the canonical path captured when it opened.
-Unversioned diagnostics require a unique match on the decoded path,
-including percent-encoded spellings such as `%2B` for `+`. This match uses
-no filesystem resolution or dot-segment normalization.
+- `ContextProfile.overlay` produces the `AnalysisOverlay` (`document`,
+  `preamble`, `postamble`, and optional overlay-scoped `collectDiagnostics?`).
+  Use `AnalysisOverlay.static path` for a fixed project file.
+- `ContextProfile.referenceEnvelope` wraps each reference (index starts at 0 per
+  overlay); `validateSource` checks authored inputs before opening the overlay;
+  `provenance : Json` is caller-owned metadata copied verbatim into
+  `ContextObservation` without freshness interpretation.
+- `collectDiagnostics document cancel?` owns its diagnostic deadline and must
+  forward `cancel?` to RPCs/waits. Returning `DiagnosticEvidence.tokens? := some
+  ...` supplies spans directly (validated in full-overlay UTF-16 coordinates)
+  instead of calling `textDocument/semanticTokens`.
+- Diagnostics match exact wire URIs first; otherwise versioned diagnostics match
+  a unique overlay at that version by decoded or captured canonical path, and
+  unversioned diagnostics match a unique decoded path (including `%XX`
+  spellings, without filesystem resolution).
 
 ### Client and document operations
 
 | Entry point | Contract |
 | --- | --- |
-| `Client.withSession config action cancel?` | Start a client, run the action, and close the session on success or failure |
+| `Client.withSession config action cancel?` | Start a client, run `action`, and close on success or failure |
 | `Client.start config cancel?` | Acquire a manually owned client in `EIO ClientError` |
-| `client.request method params timeoutMs cancel?` | Workspace/session RPC (`"textDocument"` params and `textDocument/*` methods are rejected and require a versioned `Document` handle); return the JSON result or throw `ClientError` |
+| `ClientConfig.matches expected actual` | Compare two `ClientConfig`s (accepting identical configs immediately, otherwise canonicalizing both `root` paths) |
+| `client.matchesConfig config` | Always canonicalize `config.root` against the root captured when `client` started (detecting moved or re-symlinked workspaces) |
+| `client.isAlive` | `true` while transport is open and has no terminal failure (`BaseIO`) |
+| `client.request method params timeoutMs cancel?` | Workspace/session RPC (rejects `"textDocument"` params and `textDocument/*` methods) |
 | `client.notify method params` | Admit a workspace/session notification to the bounded queue |
-| `client.latestNotification method` | Observe retained params for a configured general notification method (`BaseIO`) |
-| `client.openDocument uri languageId text` | Return an editable `OwnedDocument` for the supplied URI. A second open of the same local file returns `invalidInput`, including through a path alias. |
-| `client.withDocument uri languageId text action` | Own a scoped document or borrow an open overlay with matching language and text |
-| `client.document? uri` | Return a query-only `Document` with its original wire URI, including when looking up a local file alias. |
-| `document.withBorrowed languageId action text?` | Run a callback on this exact admitted version and keep its overlay open. Optionally require matching text |
-| `document.text` | Read the exact text through a current versioned handle |
-| `document.request method params timeoutMs cancel?` | RPC with matching URI/version (`params.textDocument` when present, rejecting top-level `uri`/`version` alongside it, or top-level `params.{uri,version?}` when absent such as Lean's `textDocument/waitForDiagnostics`), checked at admission and delivery |
-| `document.hover position timeoutMs cancel?` | Decode hover contents from this version, including a successful empty result |
-| `document.languageId` | Read the language ID supplied when this version was admitted |
-| `owner.change text` | Admit an edit and return the owner for the new version |
-| `document.diagnostics` | Read the snapshot through a current handle |
-| `owner.close` | Close the owned version |
-| `document.isInitialVersion` | Return `true` when this admitted handle is the first open of its URI and canonical path in this session and has not been modified via `didChange` |
-| `client.retryDocumentClose uri version` | Retry release of a temporary scope whose close could not enter the writer queue |
-| `client.close` | Return a shared `CloseReport` in `BaseIO`, including incomplete cleanup |
+| `client.latestNotification method` | Observe latest retained params for a configured method (`BaseIO (Option Json)`) |
+| `client.waitForNotification method pred timeoutMs cancel?` | Wait on a configured retained method, independent of journal eviction |
+| `client.notifications` | Read the bounded 512-entry general notification journal + eviction count (`BaseIO`) |
+| `client.openDocument uri languageId text` | Open an editable `OwnedDocument` (rejects duplicate local file aliases with `invalidInput`) |
+| `client.withDocument uri languageId text action` | Own a scoped overlay or borrow a matching open overlay |
+| `client.document? uri` | Borrow a query-only `Document` with its original wire URI |
+| `document.withBorrowed languageId action text?` | Run on this exact admitted version without closing it |
+| `document.belongsTo client` / `document.languageId` | Check owning session / read admitted language ID |
+| `document.text` / `document.diagnostics` | Read exact text / latest diagnostic snapshot through a current version handle |
+| `document.isInitialVersion` | `true` if first open of its URI and canonical path and never edited via `didChange` |
+| `document.request method params timeoutMs cancel?` | Version-bound RPC (`params.textDocument` or top-level `params.{uri,version?}` when absent, e.g. `textDocument/waitForDiagnostics`) |
+| `document.hover pos timeoutMs cancel?` | Decode hover contents (including empty results) |
+| `document.definitions pos timeoutMs cancel?` | Return all server definition targets |
+| `document.semanticTokens range? timeoutMs cancel?` | Request range or full semantic tokens (pre-cancelled returns `cancelled "textDocument/semanticTokens"`) |
+| `owner.change text` / `owner.close` | Admit an edit (returning the new owner) / close the owned version |
+| `client.retryDocumentClose uri version` | Retry releasing a temporary scope whose close timed out |
+| `client.close` / `report.finish result` | Return shared `CloseReport` in `BaseIO` / combine cleanup with primary result |
 
-Pass `(cancel? := some token)` to either startup call to cancel the LSP
-handshake. If the token is already cancelled, Rosetta returns
-`ClientError.cancelled "initialize"` before spawning the prover. If Rosetta
-observes cancellation while the prover is still handling `initialize`, it
-closes the transport and terminates the still-running prover (on POSIX, its
-`setsid` process group; on Windows, the child process directly) before
-returning that error. The prover receives no further LSP requests or
-notifications during that wait. Incomplete teardown returns
-`ClientError.cleanup` with the close report and the original cancellation.
-Once startup succeeds, pass the token explicitly to any requests or waits you
-want to cancel.
+- Startup cancellation (`cancel? := some token`) returns `cancelled "initialize"`
+  before spawn if pre-cancelled, or closes the transport and terminates the
+  prover if cancelled during handshake (returning `cleanup` if teardown is
+  incomplete).
+- `Client.latestNotification` / `waitForNotification` require the method in
+  `ClientConfig.retainedNotificationMethods` (retaining one latest value across
+  init and journal eviction; `none` = unseen, `some .null` = null params).
+  Diagnostics remain in `Document.diagnostics`.
+- Session close is bounded: dropping stdin signals EOF, `CloseReport.workers`
+  records reader/writer/stderr/watchdog completion (`workersStopped` is derived),
+  and `CloseReport.complete` means the leader was reaped, Rosetta's IO workers
+  stopped, and zero teardown errors occurred. Forced teardown after the grace
+  period or write-watchdog timeout calls `IO.Process.Child.kill` (signaling the
+  `setsid` process group on POSIX, or the child directly on Windows); once
+  `tryWait` observes leader exit, Rosetta sends no signal and does not scan
+  `/proc`. See [uniform process teardown](MIGRATION.md#uniform-process-teardown).
 
-Fallible operations above use `EIO ClientError`. Deadlines and caller-owned
-cancellation tokens remain optional request parameters. The client-wide
-capabilities, stderr, and notification observations are `BaseIO` operations.
-`document.client` is a plain accessor for session-wide readiness observations;
-it does not replace versioned document admission.
+## Workspace symbols, source snapshots, and persisted excerpts
 
-A caller that manages its own session can inspect the close report, then use
-`report.finish result` to combine it with the action’s `Except ClientError α`.
-This preserves the original error if cleanup also failed, as `withSession` does. Workspace and document requests remain separate because
-only the latter carry a versioned document handle.
+- `client.workspaceSymbols query timeoutMs cancel?` returns all candidates
+  (rejecting reversed ranges or inconsistent `workspaceSymbol/resolve` replies).
+- `client.lookupSymbols name container? timeoutMs cancel?` filters by exact name
+  and optional `containerName`, resolving deferred ranges only for matches and
+  deduplicating identical locations. `client.lookupSymbol` requires a unique
+  location (reporting `invalidInput` on empty inputs, zero matches, or multiple
+  matches).
+- `snapshotRange doc range options evidence?` and `snapshotDocument doc options
+  evidence?` capture a `SourceSnapshot` from a live document. `snapshotLocation
+  client languageId location options collectDiagnostics?` and `snapshotSymbol
+  client languageId name container? options collectDiagnostics?` enter
+  `client.withSourceDocument` (borrowing an open overlay of matching
+  `languageId` or reading and temporarily opening an unopened local file URI),
+  clamping oversized UTF-16 columns and clipping tokens/diagnostics to
+  slice-relative coordinates. Validate/serialize via `SourceSnapshot.validate`,
+  `parseJson`, and `toJsonString`.
 
-Source composition (`compose`, `Projection.mapRange`), portable bundle
-validation/matching (`Bundle.validate`, `Bundle.find`), and the Verso bridge
-retain their existing responsibilities. `VersoRosetta.collect resolveSource part`
-and `VersoRosetta.enrich resolveSource bundle part` are pure operations on Manual
-parts. Both take a `SourceResolver` of type `Lean.Name → Except String String`.
+### Persisting excerpts in bundles
 
-## Workspace symbols and source snapshots
+Describe workspace or external library excerpts with a relocatable `SourceTarget`:
 
-To capture a named symbol, pass its name and optional container separately.
-The following call captures a Rust method after the server has indexed the project.
-
-```lean
-snapshotSymbol client "rust" "compress" (container? := some "EdwardsPoint")
-```
-
-The result is `(Lsp.Location, SourceSnapshot)` containing the indexed location
-and portable evidence for the selected slice (clamping oversized UTF-16 columns
-to their line ends). The server chooses the range. An index entry spanning
-`MyType measure();` yields that declaration. An entry spanning only `measure`
-yields only the name.
-
-Use `client.lookupSymbols "compress" (container? := some "EdwardsPoint")`
-for an array of distinct `Lsp.Location` values in server order. The array can
-be empty or contain several locations. Rosetta sends the name to `workspace/symbol`
-and filters candidates by exact name and optional server-reported
-`containerName`. It requests `workspaceSymbol/resolve` only for matching
-candidates with a deferred range. Duplicate hits at the same URI and range
-count as one location. Omitting the container searches across all containers.
-`client.lookupSymbol name container?` requires exactly one matching location.
-Both calls work on the index alone, including for an unopened non-file URI.
-For all search candidates, use `client.workspaceSymbols query`. Both search APIs
-reject reversed ranges and reject a resolve response that changes the candidate's
-name, kind, URI or previously supplied container.
-
-`workspaceSymbols`, `lookupSymbols`, and `lookupSymbol` take optional
-`timeoutMs` and `cancel?` arguments. For Go to Definition, call
-`document.definitions position` with the position of the reference you want to
-follow. In `MyType measure();`, asking at the start of the declaration can take
-you to the definition of `MyType`. Named lookup therefore uses only the indexed
-location. The direct definition request returns all targets from the server,
-including an empty array or several targets.
-
-Use `snapshotRange doc range options evidence?` for a slice of a live document,
-or `snapshotDocument doc options evidence?` for its full admitted text.
-`snapshotRange` requires a range in bounds on UTF-16 boundaries. Use
-`snapshotLocation client languageId location options collectDiagnostics?` when
-you have an `Lsp.Location` (e.g. from `lookupSymbols` or `definitions`), or
-`snapshotSymbol client languageId name container? options collectDiagnostics?`
-to resolve a unique workspace symbol and capture its indexed range. Both enter
-`client.withSourceDocument`: an already-open live overlay is borrowed (requiring
-the same `languageId`), and an unopened local file URI without a query or
-fragment is read from disk and opened for the duration of the capture. Other
-URIs require an open overlay. A competing temporary scope returns
-`ClientError.invalidInput`, and a concurrent edit or close that invalidates a
-borrowed version is reported at scope release. Both clamp oversized UTF-16
-columns on existing lines and reject reversed ranges, missing lines, or
-surrogate-pair splits with `ClientError.protocol`.
-
-The resulting `SourceSnapshot` stores the workspace URI, selected range, exact
-text (including Unicode and CR, LF, or CRLF line endings), and language ID. It
-clips tokens and intersecting diagnostics to the slice and records their ranges
-relative to the captured text. The stored workspace range must span exactly the
-text's line breaks and UTF-16 columns. Query ranges are also slice-relative.
-Definition locations retain their server coordinates. Standalone snapshots have
-no request keys or `localTargets`.
-
-Snapshots use the same `AnalysisOptions` as composed analysis, including
-`queryTokenTypes`, `maxQueriesPerCodeBlock`, `requestTimeoutMs?` and `cancel?`.
-Pass `{ maxQueriesPerCodeBlock := 0 }` when only text, tokens, and diagnostics
-are needed. By default they request semantic tokens for the selected range when
-the server supports range tokens, fall back to full-document tokens when
-available, and use the latest diagnostics admitted for the document version.
-Missing token support yields `Outcome.unsupported` and server errors on optional
-features yield `Outcome.failed`; explicit `document.semanticTokens range?` calls
-still return `ClientError.unsupported` or `ClientError.server`. Supply
-`DiagnosticEvidence` (or `collectDiagnostics?`) from a readiness collector for
-that version to control diagnostics and optionally supply tokens.
-
-Exact lookup reports `ClientError.invalidInput` if the name or supplied
-container is empty. `lookupSymbol` and `snapshotSymbol` also report it when the
-server returns zero or several distinct matching locations. Malformed replies,
-timeouts, disconnections and source-reading failures propagate.
-
-Initialization options remain caller-owned. For example, rust-analyzer needs
-`workspace.symbol.search.kind = "all_symbols"` to include methods. Workspace
-indexing readiness is also server-specific. For rust-analyzer, enable status
-notifications and retain the latest status before starting the session.
-
-```lean
-Client.withSession { config with
-    experimentalCapabilities := config.experimentalCapabilities.mergeObj
-      (Json.mkObj [("serverStatusNotification", toJson true)])
-    retainedNotificationMethods := config.retainedNotificationMethods.push "experimental/serverStatus" } fun client => do
-  let _ ← client.waitForNotification "experimental/serverStatus" (fun status =>
-    (status.getObjValAs? Bool "quiescent").toOption == some true) 30000
-  snapshotSymbol client "rust" "compress" (container? := some "EdwardsPoint")
-```
-
-`Client.latestNotification method : BaseIO (Option Json)` returns the latest
-params for a configured general notification method. `none` means no retained
-value (including an unconfigured method); `some Json.null` means a notification
-with null params arrived. Each configured method retains one value, including
-updates received during initialization. A newer busy status replaces an older
-ready status. The default retains no methods. There is no Rust-specific status
-field or API in the core.
-
-`Client.waitForNotification method predicate timeoutMs cancel?` requires that method in
-`retainedNotificationMethods`; otherwise it fails with `ClientError.invalidInput`.
-It returns the retained JSON params that satisfied the predicate, independent
-of journal eviction. It reports `ClientError.cancelled method` when the
-supplied token is cancelled and `ClientError.deadline` when the predicate
-misses its deadline. The caller configures the method before startup and supplies
-its readiness predicate and any experimental capabilities. The returned params
-describe the observed status at the time of the wait.
-
-`Client.notifications` independently retains the latest 512 general notifications
-with an eviction count. Diagnostics remain in `Document.diagnostics`, outside
-both general-notification stores. The generic API accepts server-reported symbol
-names and containers without parsing language-specific syntax.
-
-`SourceSnapshot.validate`, `SourceSnapshot.parseJson` and
-`SourceSnapshot.toJsonString` check the stored range and slice-relative evidence.
-`VersoRosetta.snapshotHtml snapshot` renders a standalone panel using the same
-styles and hover table as Manual replay and displays diagnostics with
-one-based workspace line numbers.
-
-### Persisting workspace and library excerpts in bundles
-
-To capture and replay `SourceSnapshot` excerpts from existing workspace or
-external library files alongside authored snippets without embedding host
-filesystem paths, describe each excerpt with a relocatable `SourceTarget`:
-
-- `SourceTarget.symbol name container?` resolves via `snapshotSymbol`.
-- `SourceTarget.file path range?` resolves a workspace-relative POSIX file path
-  (validating against absolute paths, backslashes, `.`/`..` segments, directory
-  targets, and symlink escapes outside `client.config.root`).
-- `SourceTarget.definition reference extraLines` probes a standalone reference
+- `SourceTarget.symbol name container?` — resolves via `snapshotSymbol`.
+- `SourceTarget.file path range?` — resolves a workspace-relative POSIX path
+  (rejecting absolute paths, backslashes, `.`/`..`, directories, and symlink
+  escapes outside `client.config.root`).
+- `SourceTarget.definition reference extraLines` — probes a standalone reference
   using the profile's overlay preamble, `referenceEnvelope`, and
   `textDocument/definition`, rejects self-hits on the analysis overlay
-  (including canonical symlink aliases), validates the server's returned range,
-  and opens the target file (including external library/toolchain sources)
-  covering full lines
+  (including symlink aliases), and captures full lines
   `[target.range.start.line, min (target.range.end.line + extraLines) lastLine]`.
 
 Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
-Source excerpt capture processes excerpts in requested order and calls
-`profile.collectDiagnostics` on the opened target document
-(for composed overlays, a profile may also attach an overlay-scoped
-`AnalysisOverlay.collectDiagnostics?` collector; `isabelleProfile` uses that
-together with `Document.isInitialVersion` so marker-verified PIDE readiness runs
-only on the initial open of its generated scratch theory, while existing `.thy`
-files validate against bare CR and return `completion.complete := false` with
-`tokens := .unsupported` because Isabelle's unversioned `PIDE/decoration`
-notifications cannot certify freshness across edits without the trailer marker).
-Captured excerpts
-are validated by `Bundle.validate` (including checking `.file` range matches),
-serialized in `Bundle.excerpts` (optional in rev-3 JSON for compatibility with
-bundles containing no excerpts), and looked up via `Bundle.findExcerpt`. Note
-that while `SourceTarget` / `SourceExcerptRequest` selectors are relocatable and
-replay works offline without a prover, the captured `SourceSnapshot.uri`,
-structured `DefinitionTarget.uri`, and machine-facing `ContextObservation`
-`completion`/`provenance` JSON retain the capture machine's coordinates—including
-after `sanitizeBundle`, which sanitizes display text while preserving structured
-URIs and machine metadata for `externalLink` matching and auditing. Render
-display locations
-through `formatUriLocation?` / `formatDefinitionTarget?` /
-`formatSnapshotDefinitionLocation?` (used automatically for `Block.lspSource`'s
-`data-rosetta-location` attribute; un-enriched `Block.lspSource` placeholders
-carry `data-rosetta-pending="true"`); callers publishing bundles to public
-repositories should rewrite structured `uri`, `completion`, and `provenance`
-fields if host paths must not appear in the JSON artifact itself.
+Excerpts are captured in order using `profile.collectDiagnostics` on the opened
+target document, validated in `Bundle.validate`, stored in `Bundle.excerpts`
+(optional in rev-3 JSON), and looked up via `Bundle.findExcerpt`. Note that
+captured `SourceSnapshot.uri`, `DefinitionTarget.uri`, and `ContextObservation`
+`completion`/`provenance` retain capture-machine metadata even after
+`sanitizeBundle`; display locations should be formatted via `formatUriLocation?`
+/ `formatDefinitionTarget?` / `formatSnapshotDefinitionLocation?` (and callers
+publishing JSON artifacts should rewrite structured `uri`/`completion`/`provenance`
+fields if host paths must not appear in JSON).
 
-In `VersoRosetta`, custom extensions can build relocatable excerpt blocks with
-`VersoRosetta.pendingSourceExcerpt context target key?` and `Block.lspSource`,
-collect them across a Manual with `VersoRosetta.collectExcerpts part`, and
-attach their saved snapshots offline via `VersoRosetta.enrich` (which validates
-excerpt identities, resolves `externalLink`s on excerpt queries, includes
-excerpt-only contexts in `Block.lspContexts`, and renders `data-rosetta-location`
-using `formatUriLocation?`).
-
-## Error contract
-
-`ClientError` is the machine-facing failure interface:
+## Error contract (`ClientError`)
 
 | Constructor | Meaning |
 | --- | --- |
 | `cancelled method` | Caller cancellation |
-| `deadline method` | The operation's monotonic deadline elapsed |
+| `deadline method` | Monotonic deadline elapsed |
 | `closed` | Closing/closed client rejected work |
-| `staleDocument uri expected actual?` | Handle version differs; `none` means the URI is closed |
-| `invalidInput detail` | Invalid local input, query ownership, plan, or saved-data validation |
-| `queueFull` / `pendingFull` | Outbound admission or pending-request capacity exhausted |
-| `unsupported feature` | A required feature such as document synchronization is unsupported |
+| `staleDocument uri expected actual?` | Handle version differs (`none` = closed) |
+| `invalidInput detail` | Invalid local input, ownership, plan, or saved-data validation |
+| `queueFull` / `pendingFull` | Outbound or pending-request capacity exhausted |
+| `unsupported feature` | Required LSP feature unsupported |
 | `disconnected` | Transport EOF or retirement |
-| `protocol detail` | Malformed framing, JSON-RPC, or server feature data, including incompatible `positionEncoding` or `offsetEncoding` |
-| `io cause` | Original `IO.Error`, preserving its constructor and fields |
-| `server code message data?` | A valid server error response; arbitrary integer codes survive |
-| `documentCleanup uri version cause original?` | Scoped document release failed, retaining any primary failure |
-| `cleanup report original?` | Incomplete scoped cleanup, retaining any original typed failure |
+| `protocol detail` | Malformed framing, JSON-RPC, feature data, or non-UTF-16 encoding |
+| `io cause` | Original `IO.Error` |
+| `server code message data?` | Valid server error response (does not poison transport) |
+| `documentCleanup uri version cause original?` | Scoped document release failed, retaining primary failure |
+| `cleanup report original?` | Incomplete scoped cleanup, retaining primary failure |
 
-Absent server error data is `none`; explicit JSON null is `some Json.null`.
-A successful JSON null result stays a successful result. A valid server error
-does not poison the transport or cancel an already completed request. Malformed
-responses fail the transport as protocol errors.
+Lift `IO` into `EIO ClientError` via `ClientError.io`, and convert back at the
+application boundary with `.toIO (IO.userError ∘ toString)` or `EIO.toBaseIO`.
+Rendered error text is diagnostic prose, not a machine interface.
 
-Normal `IO` actions lift into `EIO ClientError` using `ClientError.io`, including
-inside session/profile callbacks. Converting back to `IO` is explicit at the
-application boundary. For example, a command-line entry point can choose:
+## Bundles, coordinates, and Verso bridge (`import VersoRosetta`)
 
-```lean
-import Rosetta
-open Rosetta
+- **Portable bundles**: Bundle revision 3 stores `RequestSnapshot` records
+  (`key`, `context`, `kind`, `text`, `languageId`, `tokens`, `diagnostics`,
+  `queries`) with no authored `origins`, projecting diagnostics (including
+  Lean's `fullRange?` when representable inside one request) and clamping
+  oversized line columns. `SourceRange` shares an immutable `SourceIndex` across
+  slices (`CR`, `LF`, `CRLF` each count as one line break). Validate/serialize
+  with `Bundle.validate`, `Bundle.parseJson`, `Bundle.toJsonString`, and match
+  live requests via `RequestSnapshot.matchesRequest` / `Bundle.find`.
+- **Manual syntax & keys**: Use `lspCode (context := "...")` blocks and
+  `` {lspRef (context := "...")}[`expr`] `` roles (with an optional leading
+  positional string key). Keyless requests require a named Lean module and
+  derive a compact content/occurrence hash key disjoint from explicit keys.
+  Custom extensions can call `pendingCodeRequest`, `pendingReferenceRequest`
+  (single-line raw or unescaped quoted literals), `pendingSourceExcerpt`,
+  `Block.lspSource`, `collectExcerpts`, and `PendingRequest.toRequest`.
+- **Relocatable source resolution**: Compiled Manuals record `AuthoredSource`
+  (module components, 64-bit CRLF-normalized `sourceContentHash`, optional
+  `packageId?` from `Environment.getModulePackage?`) and compact UTF-16 line
+  starts without embedding filesystem paths.
+  - `resolveModuleSourcesWith locate part` verifies authored metadata, rejects
+    conflicting hashes for one module, requires absolute regular files, and
+    checks `sourceContentHash` against disk (the caller's `locate` owns any
+    workspace/package containment policy).
+  - `resolveModuleSources srcDirs part` builds on `resolveModuleSourcesWith` to
+    resolve uniquely within canonical absolute `srcDirs` and reject missing,
+    ambiguous, stale, or symlink-escaping files.
+- **Collection, enrichment, and HTML rendering**:
+  - `VersoRosetta.collect resolveSource part` and `VersoRosetta.enrich
+    resolveSource bundle part (externalLink := ...)` are pure. `enrich`
+    validates per-context distinct request order and membership (preserving
+    first-occurrence order across repeated placements), attaches snapshots and
+    `Block.lspSource` excerpts (`data-rosetta-location` via
+    `formatUriLocation?`; un-enriched placeholders carry
+    `data-rosetta-pending="true"`), and resolves `externalLink` only for unique
+    definitions without a local link (local links always take precedence).
+  - `sourceHtml`, `codeHtml`, `referenceHtml`, `diagnosticsHtml`, and
+    `snapshotHtml` render ranged overlays, Verso hover tables, and diagnostics
+    (pass live `origins` to `codeHtml`/`diagnosticsHtml` for `(source line N)`
+    labels). `lspContexts` HTML asides omit `information`/`hint` generated
+    diagnostics.
 
-def analyzeIO (profiles : Array ContextProfile) (requests : Array Request) : IO Bundle :=
-  (analyze profiles requests).toIO (IO.userError ∘ toString)
-```
+### Sanitization and safe location formatters
 
-Library callers can instead catch and match `ClientError`, or use the standard
-`EIO.toBaseIO` to obtain `Except ClientError α`. `EIO.asTask` preserves the error
-type across concurrent operations. Rendered error wording is diagnostic text,
-not a machine interface. The API remains subject to the project's normal
-no-compatibility policy between revisions.
-
-## Analysis, snapshots and rendering
-
-The analysis and lookup operations have distinct roles:
-
-- `lspCode` records authored source to analyze in a registered context.
-- `lspRef` queries an expression in that context's composed scope, using the
-  profile's language-specific wrapper. It does not search a workspace index.
-- `lookupSymbols` finds all distinct indexed locations for an exact symbol name
-  and optional container. `lookupSymbol` requires one location.
-- `snapshotRange` captures reusable evidence for a live workspace slice.
-  `snapshotDocument` captures the full document. `snapshotLocation` captures an
-  `Lsp.Location` (borrowing an open overlay or opening a local file), and
-  `snapshotSymbol` combines indexed lookup and location capture.
-
-`analyze` degrades explicit optional-feature server errors into `Outcome.failed`
-and unavailable capabilities into `Outcome.unsupported`. Transport, protocol,
-version, cancellation, deadline, IO and cleanup failures abort with their typed
-`ClientError`.
-
-Set `AnalysisOptions.queryTokenTypes` to choose which semantic token types
-receive eager hover and definition queries in code blocks. It
-defaults to `defaultQueryTokenTypes` and works alongside
-`maxQueriesPerCodeBlock`. Explicit references are queried independently.
-
-`QuerySnapshot.definitions` preserves the ranges returned by the prover.
-For a definition in the composed document, `analyze` maps its selection range
-back to the request keys in `localTargets`. Source projection and authored
-locations recognize CR, LF and CRLF line endings. A live diagnostic or
-definition selection that extends past the end of a line is clamped to that
-line. Diagnostics on generated text retain normalized coordinates in the
-composed document.
-
-Bundle revision 3 stores portable `RequestSnapshot` records (`key`, `context`,
-`kind`, `text`, `languageId`, `tokens`, `diagnostics`, `queries`) with no
-authored file `origins` and diagnostics (including Lean's optional `fullRange?`,
-cleared when it cannot be represented inside a single request) in request
-coordinates.
-Use `request.authoredLocations diagnostic.range` with the live `Request` to
-recover locations in the authored file.
-`Bundle.parseJson` and `Bundle.toJsonString` validate bundles when decoding and
-encoding JSON strings. Callers handle reading and writing those strings.
-Live semantic tokens and replay share `validateSemanticSpans`: ranges must be
-positive, single-line, ordered, non-overlapping and on valid UTF-16 boundaries.
-
-A profile can supply tokens in `DiagnosticEvidence.tokens?`. The default
-`none` requests standard LSP semantic tokens. A supplied `Outcome.ok` must
-contain valid spans in the full overlay's UTF-16 coordinates. Rosetta validates
-them before projecting them into each request. Explicit `Outcome.failed` and
-`Outcome.unsupported` are carried to the request snapshots. The same saved
-token representation supports offline replay.
-
-Set `ContextProfile.overlay` to an action that supplies the document,
-preamble and postamble during analysis preparation. Use
-`AnalysisOverlay.static path` for a fixed document, with optional preamble and
-postamble arguments. Relative paths resolve under the client's project root.
-The envelope can produce generated diagnostics outside the authored request
-ranges. Set `ContextProfile.validateSource` to check
-each authored input during preparation. A failed check returns
-`ClientError.invalidInput` before the overlay opens.
-
-`ContextProfile.referenceEnvelope` supplies the text before and after each
-reference. Its index starts at zero in each overlay and advances only for
-reference requests. The default supplies two empty strings.
-
-Each `SourceRange` stores its immutable `SourceIndex`. To split a file into
-many pieces, construct that index once and pass it to each slice. A second
-version of the file gets its own index, even if the URI is the same.
-
-`ContextProfile.provenance : Json` is caller-owned evidence copied into the
-context observation. It can record project revision, server version and profile
-identity. Rosetta does not verify these values or infer external project freshness.
-Replay matches the request key, context, kind and exact text via
-`RequestSnapshot.matchesRequest`. `Bundle.find` validates the live line map and
-returns the matching portable snapshot.
-Both pending and already-enriched Manual parts resolve their compiled intent
-using the current resolver. A checkout move or a prose edit that shifts authored
-line starts does not alter `RequestSnapshot` request fields, so an existing
-bundle can be replayed directly without re-running analysis.
-`request.authoredLocations` then reports the current URI and lines. Workspace
-definition targets and provenance retain their captured values (and fresh
-analysis from a moved checkout can still record new workspace target URIs).
-Callers remain responsible for dependency freshness.
-Live analysis and Manual enrichment both reject distinct authored requests
-with a shared key. Repeated inclusions of the same request are allowed.
-
-Compiled Manuals store an `AuthoredSource` (the exact string components of the
-Lean module name, a compact 64-bit `sourceContentHash`, and optional Lake
-package identity `packageId?` captured from `Environment.getModulePackage?`
-without embedding filesystem paths) and compact maps of UTF-16 line starts.
-During elaboration, a physical source path must match the suffix for its named
-Lean module. The supplied path or its resolved symlink target can provide that
-match. This works for sibling Lake dependencies and non-Lake source layouts.
-Angle-bracket placeholders, `untitled:` names, and non-file URIs beginning
-with `scheme:/` use `authored:///<input>`. Single-letter prefixes such as
-`C:/` and `z://` are reserved for drive paths.
-
-`resolveModuleSourcesWith locate part` builds a pure `SourceResolver` in
-`ExceptT String IO` using a caller-supplied `AuthoredSource → ExceptT String IO
-System.FilePath` locator (for example backed by a Lake workspace or target
-graph). It validates authored metadata, rejects conflicting compiled hashes or
-metadata for a single module, requires each located path to be an absolute
-regular file, canonicalizes it, and verifies each module's `sourceContentHash`
-against the file on disk (normalizing CRLF to LF to match Lean's `FileMap`). A
-custom locator remains responsible for any workspace or directory containment
-policy beyond regular-file and content-hash verification.
-
-`resolveModuleSources srcDirs part (packageSrcDirs? := none)` builds on
-`resolveModuleSourcesWith` to enforce filesystem directory containment and
-uniqueness. Supply the current absolute source directories, including the
-directories of contributing modules. When `packageSrcDirs?` is supplied
-(`Array (String × System.FilePath)`), modules recording `packageId?` resolve
-strictly within the source directories registered for that package, while
-modules without a package identity fall back to `srcDirs`. `resolveModuleSources`
-canonicalizes the configured directories, finds one regular source file per
-referenced module, checks that canonical files remain within their source
-directories, and rejects missing, ambiguous, or stale modules and symlink
-escapes. Repeated matches to the same canonical file count once.
-
-`VersoRosetta.enrich` is pure and trusts its `SourceResolver`: it resolves
-compiled authored modules through the supplied resolver, validates request
-content and per-context distinct request order/membership (preserving
-first-occurrence order across repeated placements), and attaches matching
-snapshots for offline replay. A custom `file:` URI must decode to an absolute
-local path. Encode whitespace and control characters with percent escapes. Lake's
-artifact cache can reuse the compiled Manual across checkouts and
-source-directory moves.
-
-Custom Verso code-block and reference extensions can call
-`VersoRosetta.pendingCodeRequest` (for code blocks) or
-`VersoRosetta.pendingReferenceRequest config text stx` (for single-line inline
-references; requires `stx`'s raw source to match `text` directly or the
-unescaped quoted literal `"<text>"`, rejecting escaped literals whose source
-positions cannot map to a single line start) to build a `PendingRequest` using
-the same authored source hash, line-start encoding, and automatic key rules as
-`lspCode` / `lspRef`, and convert it into a `Request` via
-`PendingRequest.toRequest`.
-
-### Editor projection primitive
-
-`VersoRosetta.projectSnapshotToEditor request snapshot fallbackRef (sourceIndex? := none)`
-projects a `RequestSnapshot` onto Lean's `MessageLog` and Verso's
-`Verso.Hover.CustomHover` `InfoTree` at exact authored source spans:
-
-- Checks `snapshot.matchesRequest request` first and silently returns if the
-  snapshot does not match the current request (guarding against live-edit
-  races).
-- Sanitizes diagnostics (including `relatedInformation`) via `sanitizeSnapshot`
-  and sanitizes Markdown hovers (stripping raw HTML, link/image destinations,
-  and cross-inline host paths) before emitting them.
-- Maps diagnostic start and end positions directly through `request.origins`
-  (preferring Lean's projected `fullRange?` when present and falling back to
-  `range`) so single-line, multiline, and newline-only spans resolve to exact
-  authored offsets (falling back to `fallbackRef` only if a range cannot be
-  mapped).
-- Projects sanitized Markdown hovers and wraps plaintext hovers in a dynamic
-  backtick fence; Verso's Lean LSP `textDocument/hover` handler serves them
-  natively.
-- When projecting multiple snapshots in the same buffer, construct
-  `EditorSourceIndex.ofString (← getFileMap).source` once and pass it as
-  `sourceIndex?` to avoid rescanning the file for line offsets or bare CR
-  bytes.
-- Because Lean's `FileMap` splits lines only on LF, any bare CR (`\r`)
-  surviving in `FileMap.source` misaligns Lean's diagnostic and hover
-  coordinates against LSP clients; `projectSnapshotToEditor` suppresses spans
-  at or after the first surviving `\r`. Note an upstream Lean server limitation:
-  in live `lean --server`, `Watchdog` and `FileWorker` each apply `crlfToLf`,
-  reducing raw `\r\r\n` to `\n` before Rosetta receives `FileMap.source`. Use
-  standard LF or CRLF line endings.
-
-### Opt-in live editor mode
-
-`Rosetta.analyzeWithDocument client profile requests ownedRef options focusKey?`
-analyzes one context in a persistent caller-owned document slot (`IO.Ref (Option
-OwnedDocument)`), opening the overlay once and updating it via
-`OwnedDocument.change` across edits (falling back to close + reopen when a
-server does not support document synchronization, and updating `ownedRef`
-immediately so cancellations never leave a stale handle). Pass
-`focusKey? := some key` to elaborate the full prefix while querying and
-returning only the focused snapshot, and `AnalysisOptions.includeDefinitions := false`
-to skip `textDocument/definition` RPCs when only diagnostics and hovers are needed.
-Use `Client.matchesConfig` to check whether a `ClientConfig` matches a running
-client after canonicalizing `root`.
-
-`VersoRosetta` layers opt-in live editing on top of `analyzeWithDocument` and
-`projectSnapshotToEditor`:
-
-- Set `set_option rosetta.live true` (default `false`) and register a provider
-  with `VersoRosetta.registerLiveProfile context mkProfile options` for static
-  profiles (writing `context` once) or `VersoRosetta.registerLiveContext context config`
-  for dynamic providers (stored in a non-persistent `EnvExtension`, never
-  written to `.olean` files). Use `LiveContextConfig.ofProfile profile options`
-  for static configs, or `{ resolve, options }` when dynamic inputs (such as
-  `preamble` or `imports`) can change without re-running `registerLiveContext`
-  so the `ContextProfile` and its optional cache partition key (`some key`, or
-  `none` to disable memoization) are derived atomically from one read.
-- Live analysis runs **only** when both `rosetta.live = true` and
-  `Elab.inServer = true`; batch `lake build` never spawns a prover.
-- **Session pool & caching**: one warm `Rosetta.Client` per registered context
-  per Lean file-worker process. Persistent `OwnedDocument`s are reused via
-  `didChange` when `profile.overlay` returns a stable document path (e.g.
-  `LeanConfig.document? := some "_RosettaLive.lean"`), while preserving fresh
-  overlay URIs for profiles that need them (such as Isabelle). Each live request
-  queries only the focused placement with `includeDefinitions := false`, and
-  caches exact `(providerKey, profile, focusKey, ordered prefix)` entries
-  (bounded to 256 entries per context).
-- **Lifecycle, cancellation & failure handling**: validates transport health
-  (`Client.isAlive`) and canonical `ClientConfig` (`Client.matchesConfig`)
-  before cache lookup; invalidates cached prefixes on re-registration or config
-  changes; bridges `Core.Context.cancelTk?` via event-driven
-  `IO.CancelToken.onSet` (zero polling/sleep overhead on cache hits); latches
-  server startup failures once per context for the remainder of the document
-  elaboration pass (warning once with the failing executable on the first block
-  while continuing to record subsequent blocks in the prefix; re-registering,
-  editing the registration or first block, or restarting the file triggers a
-  fresh launch);
-  evicts retired transports so subsequent requests restart cleanly; and
-  propagates incomplete `CloseReport`s via `ClientError.cleanup` even under
-  concurrent cancellation.
-- **Prefix semantics**: each `lspCode`/`lspRef` block is analyzed against the
-  document prefix ending at that block, so authors should finish each foreign
-  command within one block.
-- `lspCode` and `lspRef` call `VersoRosetta.projectLivePendingRequest`
-  automatically (reusing the cached `EditorSourceIndex` for the current
-  `FileMap.source`); custom Verso extensions can call
-  `projectLivePendingRequest` or `projectLiveRequest` directly.
-- Call `VersoRosetta.closeLiveSession context` (`BaseIO (Option CloseReport)`)
-  or `VersoRosetta.closeLiveSessions` (`BaseIO (Array (String × CloseReport))`)
-  to retire and shut down warm sessions explicitly with observable teardown
-  reports. Sessions otherwise stay warm until the Lean file worker exits. See
-  [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean)
-  for a runnable example you can open directly in VS Code.
-
-`VersoRosetta` strips host filesystem paths (`file:` URIs, including
-percent-encoded separators, multi-segment Unix absolute paths, Windows drive
-paths, and Windows UNC paths) at the rendering boundary across `codeHtml`,
-`referenceHtml`, `snapshotHtml`, `diagnosticsHtml`, `projectSnapshotToEditor`,
-and Manual HTML/TeX output (`lspCode`, `lspRef`, and `lspContexts`), preserving
-basenames, `:line[:col]` suffixes, and structured `DefinitionTarget` URIs for
-`externalLink`. Markdown hovers are parsed with `MD4Lean` at the HTML and live
-editor rendering boundaries (keeping raw HTML disabled, dropping untrusted
-link/image destinations, decoding HTML entities, and stripping host paths across
-inline formatting, link, entity, and code boundaries). `VersoRosetta.enrich` leaves stored snapshots unchanged; callers that want
-sanitized data before writing or inspecting bundles can call
+`VersoRosetta` strips host filesystem paths (`file:` URIs including `%2F`/`%5C`,
+multi-segment Unix paths, Windows drive/UNC paths) at the HTML rendering, live
+editor, and bundle-export boundaries while preserving basenames, `:line[:col]`
+suffixes, and structured `DefinitionTarget` URIs for `externalLink`. Untrusted
+Markdown hovers are parsed with `MD4Lean` (CommonMark + strikethrough, raw HTML
+disabled, link/image destinations stripped, entities decoded, cross-inline host
+paths redacted, with direct-vs-replayed HTML equivalence). Call
 `sanitizeDiagnosticText`, `sanitizeSnapshot`, `sanitizeSourceSnapshot`,
-`sanitizeContextObservation`, or `sanitizeBundle` (which also sanitizes
-`bundle.excerpts`, `diagnostic.relatedInformation` messages, and Markdown hovers
-via the same `MD4Lean` hover sanitizer while preserving structured locations).
-For path-sanitized `<basename>:<1-based line>` display strings from `file:` URIs
-(ignoring non-`file:` schemes, UTF-8 percent-decoding `%XX` before splitting `/`
-and `\` so Windows `%5C` and UNC paths work across platforms, and rejecting
-empty, `.`, `..`, `:`-containing, and control-character basenames), use
-`formatUriLocation?`, `formatDefinitionTarget?`, and
-`formatSnapshotDefinitionLocation?` (which skips queries with non-empty
-`localTargets` so synthetic scratch overlay paths are never surfaced).
+`sanitizeContextObservation`, or `sanitizeBundle` to sanitize data explicitly
+before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
+`formatSnapshotDefinitionLocation?` (skipping queries with non-empty
+`localTargets`) for safe `<basename>:<1-based line>` strings from `file:` URIs.
 
-For Manual syntax, write `lspCode (context := "rust")` on a code fence or
-`` {lspRef (context := "rust")}[`step`] `` in prose. Both accept an optional
-positional string key before the context. A reference body is one nonempty,
-single-line inline code span or plain-text inline with exact authored text.
-Use inline code for prover escapes.
+### Editor projection and opt-in live mode
 
-Explicit keys encode `(context, key)`. Automatic keys store a compact hash
-of the module, context, kind and exact text together with the zero-based
-occurrence index among matching keyless snippets. Keyless requests require a
-named Lean module; unnamed virtual buffers such as `_stdin` must supply an
-explicit key. Their JSON shape keeps automatic keys disjoint from explicit keys.
-Repeated inclusions share analysis and receive unique Verso IDs. Local
-definition links select the first occurrence in traversal order across pages.
+- `VersoRosetta.projectSnapshotToEditor request snapshot fallbackRef
+  (sourceIndex? := none)` checks `snapshot.matchesRequest request`, sanitizes
+  diagnostics (including `relatedInformation`) and hovers (sanitizing Markdown
+  hovers via `MD4Lean` and fencing plaintext), maps ranges through
+  `request.origins` (preferring `fullRange?`), and emits `Lean.MessageLog`
+  entries and `Verso.Hover.CustomHover` leaves. Construct
+  `EditorSourceIndex.ofString (← getFileMap).source` once per buffer; spans at
+  or after a surviving bare `\r` are suppressed.
+- **Opt-in live mode**: Set `set_option rosetta.live true` and register a
+  provider via `registerLiveProfile context mkProfile options` or
+  `registerLiveContext context config` (`LiveContextConfig.ofProfile` or dynamic
+  `{ resolve, options }`, stored in a non-persistent `EnvExtension`). For
+  dynamic providers, `resolve` returns `(profile, cacheKey?)` atomically: derive
+  `some key` from the same inputs as the resolved profile (e.g. preamble or
+  imports), or return `none` to disable caching so dynamic edits never serve
+  stale hovers. Live analysis runs only when both `rosetta.live = true` and
+  `Elab.inServer = true` (never during batch `lake build`):
+  - Maintains one warm `Client` per context per file worker (`Std.Condvar`
+    uncontended/blocking slot serialization, keeping cancellable slot waits
+    responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
+    overlay path is stable, focused single-request queries (`includeDefinitions
+    := false`), and a 256-entry prefix cache.
+  - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
+    bridges `Core.Context.cancelTk?` via `IO.CancelToken.onSet`, latches prover
+    startup failures once per elaboration pass (warning once while recording
+    subsequent prefix blocks), evicts retired transports, and surfaces
+    incomplete `CloseReport`s via `ClientError.cleanup`.
+  - `lspCode` / `lspRef` call `projectLivePendingRequest` automatically; custom
+    extensions can call `projectLivePendingRequest` or `projectLiveRequest`
+    with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
+    := none)` evaluated after profile resolution and before client startup,
+    cache lookup, or prefix recording (logging a warning and returning early on
+    `.error msg`).
+  - Close warm sessions explicitly via `closeLiveSession context` or
+    `closeLiveSessions`. See
+    [`verso/examples/LiveLeanManual.lean`](../verso/examples/LiveLeanManual.lean).
 
-`VersoRosetta.enrich` and the generic renderers accept
-`externalLink : DefinitionTarget → Option String` for a unique definition whose
-local link cannot be resolved. Saved bundles remain renderer-neutral; `enrich`
-resolves and attaches only the site URLs for that render pass. Supply URLs
-trusted by your application. Local links always take precedence.
-Markdown hovers are parsed with `MD4Lean` (CommonMark with strikethrough, raw
-HTML disabled, and links/images rendered as plain text),
-escaping all hover text. Ordinary code shows definition
-footers for failed lookups and multiple targets. Explicit references also
-report unresolved and unsupported lookups, and show a success footer when
-there is no hover content.
+## Prover profiles (`import RosettaProverProfiles`)
 
-Session close is bounded. The writer owns stdin exclusively and dropping it
-signals EOF. `CloseReport.workers` records reader, writer, stderr and watchdog
-completion sampled after cleanup; `workersStopped` is computed from those fields.
-`CloseReport.complete` means the server leader was reaped, Rosetta's own IO
-workers stopped, and no teardown errors occurred.
-Close waits for the server leader to exit via `IO.Process.Child.tryWait`. If
-the leader is still observed running when the grace period expires (or when the
-write watchdog claims termination), forced termination invokes
-`IO.Process.Child.kill` (signaling the `setsid` process group on POSIX; on
-Windows Lean ignores `setsid` and terminates the child directly). Once Rosetta
-observes leader exit via `tryWait`, it sends no signal and does not scan `/proc`
-(a narrow OS-level race remains if the leader exits between `tryWait` and
-`kill`). Termination errors appear in `CloseReport.errors`. A descendant that
-outlives the leader (or leaves its process group) and keeps stdio pipes open
-causes `CloseReport` to report incomplete worker cleanup (`reaped := true`,
-`workersStopped := false`). A descendant that outlives a voluntarily exited
-leader with redirected stdio does not hold Rosetta's pipes open, so
-`CloseReport.complete` can be `true` while that descendant is still alive;
-callers requiring strict descendant containment after voluntary leader exit
-should supervise Rosetta under an OS supervisor (such as a Linux subreaper).
-See the [uniform process teardown notes](MIGRATION.md#uniform-process-teardown).
+Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
+`rustClientConfig` / `rustDiagnostics`, `coqClientConfig` / `coqDiagnostics`,
+`clangdClientConfig` / `clangdDiagnostics`, `leanClientConfig` /
+`leanDiagnostics`, and `isabelleClientConfig`. Composed profiles: `rustProfile`,
+`coqProfile`, `clangdProfile`, `leanProfile`, and `isabelleProfile`.
 
-## Prover profiles
-
-Import `RosettaProverProfiles` and open `Rosetta.ProverProfiles`. For direct
-requests on real project files, use `rustClientConfig`, `coqClientConfig`,
-`clangdClientConfig`, `leanClientConfig`, or `isabelleClientConfig` to configure
-a session. The `rustDiagnostics`, `coqDiagnostics`, `clangdDiagnostics`, and
-`leanDiagnostics` functions take an admitted document plus an optional timeout
-and cancellation token. Rocq and clangd wait for a push matching the admitted
-document version, including an empty diagnostic set. Rocq then requests its
-completion result. Lean calls `textDocument/waitForDiagnostics` for the admitted
-document version so all `textDocument/publishDiagnostics` pushes and command
-snapshots have finished, and records `$/lean/fileProgress` fatal-error status
-when observed. Rust and Rocq each share one diagnostic deadline across readiness
-and the subsequent request.
-
-For composed analysis, use `rustProfile key config`, `coqProfile key config`,
-`clangdProfile key config`, `leanProfile key config`, or `isabelleProfile key
-config`. The Rust, Rocq and clangd configs extend `Config` with the path to a
-project member. `LeanConfig` extends `Config` with optional `document?` (leave `none` to open a
-fresh virtual scratch `.lean` overlay per analysis without writing to disk, or
-pass a fixed path such as `some "_RosettaLive.lean"` so live sessions reuse one
-warm Lean file worker via `didChange`) and optional
-`preamble` (for example shared `import`/`open` lines; leaving `preamble` empty
-allows `import` statements in the first authored block). `leanClientConfig`
-forces `initializationOptions.hasWidgets := false` so standard LSP diagnostics
-and hovers are preserved, and retains `$/lean/fileProgress`. `leanProfile`
-rejects bare CR line endings (including `\r\r\n`) in both `preamble` and
-authored sources, wraps references in `#check …`, and queries the final
-identifier segment for simple dot-qualified names (including dot-notation field
-projections). Configure clangd's compilation database with
-`compileCommandsDir?` and control its index with `backgroundIndex`. The client
-builder owns those CLI flags and sets `--offset-encoding=utf-16`. Rosetta
-rejects non-UTF-16 encodings reported during initialization, including the
-clangd extension. Use `preamble` to add generated text before the authored
-blocks. Supported clangd language IDs are `c`, `cpp`, `objective-c`, and
-`objective-cpp`. The profile wraps each reference in an indexed static function,
-so it can contain ordinary expressions and multiple references can share an
-authored `#line`. For simple C++ qualified names, Rosetta queries the final
-identifier.
+- **Rust**: Enable `experimentalCapabilities.serverStatusNotification := true`
+  and retain `"experimental/serverStatus"` for quiescence waits; set
+  `workspace.symbol.search.kind = "all_symbols"` to include methods in workspace
+  symbol search.
+- **Rocq**: Waits for version-matching diagnostics, then requests completion.
+- **clangd**: Supports `c`, `cpp`, `objective-c`, `objective-cpp`, owns
+  `compileCommandsDir?`, `backgroundIndex`, and `--offset-encoding=utf-16`,
+  supports `preamble`, wraps references in indexed static functions, and queries
+  the final identifier of simple C++ qualified names.
+- **Lean 4**: `LeanConfig` accepts optional `document?` (`none` = fresh virtual
+  scratch `.lean` overlay; e.g. `some "_RosettaLive.lean"` for live `didChange`
+  reuse) and optional `preamble`. Forces `hasWidgets := false`, retains
+  `$/lean/fileProgress`, rejects bare CR, waits on
+  `textDocument/waitForDiagnostics`, wraps references in `#check …`, and queries
+  the final identifier of dot-qualified names.
 
 ## Isabelle profile
 
-Import `RosettaProverProfiles` and register the result of
-`Rosetta.ProverProfiles.isabelleProfile key config` with `analyze` or
-`analyzeWithClient`. `IsabelleConfig` takes the `executable` and project `root`
-and defaults to `logic := "HOL"`, `imports := #["Main"]` and `noBuild := true`.
-Set `sessionDirectories` for Isabelle's repeatable `-d` flag. Build the target
-session before running with `noBuild := true`, or set `noBuild := false` to allow
-Isabelle to build it at startup. For multi-context Isabelle documents (facts
-and optional term references), use `IsabelleSessionConfig` (`validateContexts`,
-`resolveExecutable`, `toProverConfig`, `toProfiles`) and
-`analyzeIsabelleRequests requests cfg options workspaceRoot?` to validate all
-inputs up front and run both contexts inside a single shared
-`isabelle vscode_server` session.
+`isabelleProfile key config` (`IsabelleConfig`: `executable`, `root`,
+`logic := "HOL"`, `sessionDirectories`, `imports := #["Main"]`,
+`termReferences := false`, `noBuild := true`, `readinessTimeoutMs := 30000`)
+analyzes theory-body commands in a synthetic `theory … imports … begin … end`
+overlay at a fresh URI under `root` without writing to disk. For multi-context
+documents (fact `thm` and optional `term \<open>…\<close>` contexts), use
+`IsabelleSessionConfig` (`validateContexts`, `resolveExecutable`,
+`toProverConfig`, `toProfiles`) and `analyzeIsabelleRequests` to validate
+inputs up front and share one `isabelle vscode_server` session via
+`analyzeSharedSession`.
 
-Each context analysis sends its code and reference commands in a synthetic
-`theory … imports … begin … end` overlay at a fresh URI below `root`. The
-profile creates no theory file. Isabelle2025-2 keeps these models after
-`didClose`, so repeated `analyzeWithClient` calls accumulate theories until
-the server exits. Use bounded sessions for repeated analysis.
-
-Supply body commands in `lspCode` and keep local declarations in scope for
-later references. The profile accepts LF and CRLF and rejects bare CR before
-opening the theory. A reference is passed
-to `thm` by default, so a qualified fact name such as `HOL.if_True` works.
-A context with `termReferences := true` passes references to
-`term \<open>…\<close>`, for example `Suc`. These queries use the syntax and
-scope of the composed theory. LSP definition links within the same overlay
-project to their authored blocks, and imported definitions keep their LSP
-locations.
-
-The profile merges changes to each `PIDE/decoration` class for that URI. It
-requires idle indicators and a unique semantic marker in the generated trailer
-before returning a completed analysis. Isabelle can report proof errors in a
-theory it has processed through the trailer. If the trailer cannot be checked
-before `readinessTimeoutMs` and Isabelle has published diagnostics, the profile
-returns those diagnostics with `completion.complete := false` and a failed
-token outcome. With no diagnostics it reports a deadline. `completion.uri`
-identifies the analyzed overlay. Isabelle2025-2 publishes some diagnostics
-without a version or severity, which Rosetta leaves absent. Semantic color
-spans come from the PIDE text classes, split on lines and validated in UTF-16.
-
-The launcher enables PIDE extensions and sets caret perspective to zero for
-headless analysis. On Linux, Poly/ML can run in a separate process group from
-the JVM. `Client.close` is bounded and scopes forced teardown to the JVM's
-group. Callers that need fault containment for escaped descendants can launch
-within their own supervisor or cgroup. The opt-in Linux acceptance uses a
-subreaper for this reason. [Run the Isabelle acceptance](../README.md#build-and-test).
+- Rejects bare CR before opening. Merges `PIDE/decoration` classes for the
+  overlay URI and waits for idle indicators plus a unique trailer semantic
+  marker (returning diagnostics with `completion.complete := false` and failed
+  tokens if diagnostics arrive before a trailer timeout). Existing `.thy` files
+  opened for `SourceExcerptRequest` validate against bare CR and report
+  `completion.complete := false` with `tokens := .unsupported`.
+- Isabelle2025-2 retains closed theory models until server exit; use bounded
+  sessions for repeated `analyzeWithClient` calls. On Linux, Poly/ML can run in
+  a separate process group from the JVM; run under an OS supervisor/subreaper if
+  strict descendant containment is required. See
+  [Run the Isabelle acceptance](../README.md#build-and-test).
