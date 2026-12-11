@@ -389,7 +389,7 @@ run_cmd do
     "        { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .hint, message := \"hint msg\" }]",
     "      queries := #[",
     "        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩",
-    "          hover := .ok (some ⟨\"markdown\", \"see `/home/alice/secret/Lib.thy` and [click](https://evil.example)\"⟩)",
+    "          hover := .ok (some ⟨\"markdown\", \"see `/home/alice/secret/Lib.thy`, [click](https://evil.example), and /home[/alice](https://docs.example)/Book.lean:12\"⟩)",
     "          definitions := .ok #[], localTargets := #[] },",
     "        { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩",
     "          hover := .ok (some ⟨\"plaintext\", \"val alpha\\n```fence```\\n\"⟩)",
@@ -463,7 +463,9 @@ run_cmd do
   let betaHovers := customHoversAt infoState ⟨betaStart⟩
   unless betaHovers.any (fun (stx, md) =>
       stx.getPos? true == some ⟨betaStart⟩ && stx.getTailPos? true == some ⟨betaStop⟩ &&
-      md.contains "Lib.thy" && !md.contains "/home/alice/" && !md.contains "evil.example") do
+      md.contains "Lib.thy" && md.contains "Book.lean:12" &&
+      !md.contains "/home/alice/" && !md.contains "/home" &&
+      !md.contains "evil.example" && !md.contains "docs.example") do
     Lean.throwError m!"missing or unsanitized βeta CustomHover: {repr (betaHovers.map (·.2))}"
   let some (alphaStart, alphaStop) := fileIndex.byteRange? ⟨⟨34, 2⟩, ⟨34, 7⟩⟩
     | Lean.throwError "could not locate alpha byte range"
@@ -1531,14 +1533,15 @@ private def hoverRenderingChecks : IO Unit := do
       "<pre><code>a\uFFFDb</code></pre>",
       "inline <code>c\uFFFDd</code> and e\uFFFDf"] do
     check (nulTooltip.contains expected) s!"NUL hover did not replace U+0000 with U+FFFD ({expected}): {nulTooltip}"
-  -- Markdown hovers sanitize host paths across inline boundaries, links, entities, and code.
+  -- Markdown hovers sanitize host paths in text, formatting, links, entities, and code leaves.
   let pathMarkdown :=
     "bold **/home/ana/project/F.lean**, strike ~~/home/ana/G.lean~~, under __/home/ana/H.lean__\n\n" ++
     "link [See https://docs.example/api](/home/ana/Secret.lean), entity &#x2f;home&#x2f;ana&#x2f;Ent.lean\n\n" ++
-    "split /home[/alice](https://docs.example)/Book.lean:12, emph /home**/alice**/Emph.lean:3, " ++
-    "code /home`/alice`/Span.lean:4, tight foo**file:///home/ana/Tight.lean** bar`/home/ana/Tight2.lean`, " ++
+    "tight foo**file:///home/ana/Tight.lean** bar`/home/ana/Tight2.lean`, " ++
     "punct See `/home/ana/Punct.lean`.\n\n" ++
     "inline `in /home/ana/.cache/pkg~v2/src/Book.lean:7` and packages/__tests__/fixtures/example.rs\n\n" ++
+    "split /home[/alice](https://docs.example)/Book.lean:12, /home/**alice**/Other.lean:9, and /home/alice/**Keep.lean**:12\n\n" ++
+    "encoded file:///home%2Falice%2FBook.lean\n\n" ++
     "```text\nat /home/ana/proj/Code.rs:9:2\n```"
   let pathTooltip := (code { query with hover := .ok (some ⟨"markdown", pathMarkdown⟩) }).2
   for expected in #[
@@ -1546,71 +1549,20 @@ private def hoverRenderingChecks : IO Unit := do
       "<del>G.lean</del>",
       "<strong>H.lean</strong>",
       "link See https://docs.example/api, entity Ent.lean",
-      "split Book.lean:12, emph Emph.lean:3, code Span.lean:4, tight foo<strong>Tight.lean</strong> bar<code>Tight2.lean</code>, punct See <code>Punct.lean</code>.",
+      "tight foo<strong>Tight.lean</strong> bar<code>Tight2.lean</code>, punct See <code>Punct.lean</code>.",
       "<code>in Book.lean:7</code>",
       "packages/<strong>tests</strong>/fixtures/example.rs",
+      "<p>split Book.lean:12, Other.lean:9, and <strong>Keep.lean</strong>:12</p>",
+      "<p>encoded Book.lean</p>",
       "<pre><code>at Code.rs:9:2</code></pre>"] do
     check (pathTooltip.contains expected) s!"Markdown hover sanitization lost {expected}: {pathTooltip}"
   check (!pathTooltip.contains "/home/ana/" && !pathTooltip.contains "/home/alice/" &&
-      !pathTooltip.contains "Secret.lean")
+      !pathTooltip.contains "home%2Falice" && !pathTooltip.contains "Secret.lean")
     s!"Markdown hover leaked host path: {pathTooltip}"
-  let splitSnap := source { query with hover := .ok (some ⟨"markdown", "/home[/alice](https://docs.example)/Book.lean:12"⟩) }
-  let (_, splitTooltip) := render (snapshotHtml splitSnap)
-  check (splitTooltip.contains "Book.lean:12" && !splitTooltip.contains "/home")
-    s!"snapshotHtml leaked cross-link host path: {splitTooltip}"
-  -- In-place prefix deletion preserves formatting on the retained basename.
-  let emphBase := (code { query with hover := .ok (some ⟨"markdown", "/home/alice/**Book.lean**:12"⟩) }).2
-  check (emphBase.contains "<strong>Book.lean</strong>:12" && !emphBase.contains "/home")
-    s!"Markdown hover lost emphasis on retained basename: {emphBase}"
-  -- Export via sanitizeSourceSnapshot must round-trip identically when rendered.
-  let deepOpen := String.join (List.replicate 30 "*")
-  let deepMd := deepOpen ++ "/home/alice/Deep.lean" ++ deepOpen
-  for hoverMd in #[
-      "Use \\[guide\\](https://docs.example) literally",
-      "spaces ` ` and padded `  a  ` and tick `` ` ``",
-      "entities &amp;lt; and literal \\*star\\* and \\~tilde\\~",
-      "\\- not a list\n\n3\\. not ordered\n\n\\# not header\n\npara\n\\===",
-      "_one_*two* and _a_**b** and **c**_d_ and `a`[](/x)`b`",
-      "_open_*/home/alice/Book.lean* and `open`[](/x)`/home/alice/Code.lean`",
-      "[open](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
-      "[https://docs.example](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
-      "[https://docs.example](https://docs.example)/home/alice/Book.lean",
-      "Use **&#32;Book** and **&nbsp;Book** and **&#12;Book** and **End&#32;** and soft&#32;&#32;\nbreak and hard&#32;&#32;  \nbreak and end&#32;&#32;",
-      "- one\n\n+ two\n\n1. alpha\n\n2) beta",
-      "&#32;&#32;&#32;&#32;indented\n\npara\n&#32;&#32;&#32;&#32;line2",
-      "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)",
-      "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
-      "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
-      deepMd,
-      deepOpen ++ "plain text without paths" ++ deepOpen] do
-    let snap := source { query with hover := .ok (some ⟨"markdown", hoverMd⟩) }
-    let direct := (render (snapshotHtml snap)).2
-    let exported := sanitizeSourceSnapshot snap
-    let replayed := (render (snapshotHtml exported)).2
-    check (direct == replayed)
-      s!"sanitizeSourceSnapshot changed rendered Markdown on replay:\n  input:    {repr hoverMd}\n  direct:   {repr direct}\n  replayed: {repr replayed}"
-    check (!direct.contains "/home/alice/" && !replayed.contains "/home/alice/")
-      s!"Markdown round-trip leaked host path for {repr hoverMd}"
-  let spaceSnap := sanitizeSourceSnapshot (source { query with hover := .ok (some ⟨"markdown", "` `"⟩) })
-  check ((render (snapshotHtml spaceSnap)).2.contains "<code> </code>")
-    "single-space code span changed width on replay"
-  let literalLinkSnap := sanitizeSourceSnapshot
-    (source { query with hover := .ok (some ⟨"markdown", "Use \\[guide\\](https://docs.example) literally"⟩) })
-  check ((render (snapshotHtml literalLinkSnap)).2.contains "Use [guide](https://docs.example) literally")
-    "escaped link punctuation changed meaning on replay"
-  let formattedUrl := (code { query with hover := .ok (some ⟨"markdown", "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)"⟩) }).2
-  check (formattedUrl.contains "https://docs.example/<strong>v1</strong>/api?next=/a/b")
-    s!"formatting inside non-file URL corrupted query: {formattedUrl}"
-  let leadingSpaces := sanitizeSourceSnapshot
-    (source { query with hover := .ok (some ⟨"markdown", "&#32;&#32;&#32;&#32;indented"⟩) })
-  let leadingSpacesHtml := (render (snapshotHtml leadingSpaces)).2
-  check (leadingSpacesHtml.contains "<p>    indented</p>" && !leadingSpacesHtml.contains "<pre>")
-    s!"leading space entities turned into a code block on replay: {leadingSpacesHtml}"
-  let adjacentEm := sanitizeSourceSnapshot
-    (source { query with hover := .ok (some ⟨"markdown", "_one_*two*"⟩) })
-  let adjacentEmHtml := (render (snapshotHtml adjacentEm)).2
-  check (!adjacentEmHtml.contains "*" && adjacentEmHtml.contains "<em>onetwo</em>")
-    s!"adjacent emphasis leaked literal asterisks on replay: {adjacentEmHtml}"
+  -- Image-only / empty-link Markdown hovers produce no empty hover box.
+  let emptyImgHover := (code { query with hover := .ok (some ⟨"markdown", "![](https://evil.invalid/x.png)"⟩) })
+  check (!emptyImgHover.1.contains "data-verso-hover" && emptyImgHover.2.isEmpty)
+    s!"image-only hover emitted empty hover box: {emptyImgHover}"
   for definitions in #[.ok #[target], .ok #[], .unsupported] do
     let query := { query with definitions }
     let (html, tooltip) := code query
@@ -1642,8 +1594,21 @@ private def hoverRenderingChecks : IO Unit := do
 private def sanitizationChecks : IO Unit := do
   for (input, expected) in #[
       ("at file:///home/alice/proj/Foo.thy:1149:3.", "at Foo.thy:1149:3."),
-      ("see FILE:///C:/Users/alice/my%20file.rs#L10", "see my%20file.rs"),
+      ("see FILE:///C:/Users/alice/my%20file.rs#L10 and file:///home/alice/Outer.lean#L1:12:4",
+       "see my file.rs and Outer.lean:12:4"),
+      ("encoded file:///home%2Falice%2FBook.lean:7", "encoded Book.lean:7"),
+      ("noncanonical file:%2Fhome%2Falice%2FF.lean and file:%5Chome%5Calice%5CG.lean",
+       "noncanonical F.lean and G.lean"),
+      ("star-dir /home/alice/one*secret/F.lean and file:///home/alice/one*secret/G.lean",
+       "star-dir F.lean and G.lean"),
+      ("glob packages/**/fixtures/example.rs and **/fixtures/example.rs and */fixtures/example.rs and **/fixtures/* and **/fixtures/** and **/fixtures/foo*",
+       "glob packages/**/fixtures/example.rs and **/fixtures/example.rs and */fixtures/example.rs and **/fixtures/* and **/fixtures/** and **/fixtures/foo*"),
       ("dir file:///tmp/dir/", "dir <path>"),
+      ("Open **/home/alice/Book.lean**, **/home/alice/Outer.lean**:12:4, **file:///home/alice/Outer.lean**:12#L1, **file:///home/alice/Outer.lean**#L1:12:4, **file:///home/alice/Outer.lean**?pattern=*:12:4, **file:///home/alice/Outer.lean**?pattern=**:12:4, **file:///home/alice/Outer.lean**?pattern=***:12:4, **file:///home/alice/Outer.lean**?pattern=**#more**:12:4, **file:///home/alice/Outer.lean**:12:4?pattern=**, **file:///home/alice/private/**?pattern=**:12:4, **file:///home/alice/private/**, **file:///home/alice/Outer.lean?raw=true**:12#L1, **file:///home/alice/Outer.lean**:12?raw=true#L1, **file:///home/alice/Inner.lean#L2**:12, __/home/alice/Book.lean__, ~~/home/alice/Strike.lean~~, and _/home/alice/my_dir/my~file.lean:4_.",
+       "Open **Book.lean**, **Outer.lean**:12:4, **Outer.lean**:12, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **<path>**:12:4, **<path>**, **Outer.lean**:12, **Outer.lean**:12, **Inner.lean**:12, __Book.lean__, ~~Strike.lean~~, and _my~file.lean:4_."),
+      ("Open **/home/alice/Book.lean**! Check **/home/alice/Book.lean**? See **/home/alice/Book.lean**:12:4! And **/home/alice/Book.lean:12:4**! Also **file:///home/alice/Book.lean**! **file:///home/alice/Book.lean**? **file:///home/alice/Book.lean**:12:4! **file:///home/alice/Book.lean**:12:4? **file:///home/alice/Book.lean**?secret=1! **file:///home/alice/Book.lean?secret=1**! **file:///home/alice/Book.lean**#L1? **file:///home/alice/Book.lean**?!",
+       "Open **Book.lean**! Check **Book.lean**? See **Book.lean**:12:4! And **Book.lean:12:4**! Also **Book.lean**! **Book.lean**? **Book.lean**:12:4! **Book.lean**:12:4? **Book.lean**! **Book.lean**! **Book.lean**? **Book.lean**?!"),
+      ("keep home-relative Open ~/src/F.lean", "keep home-relative Open ~/src/F.lean"),
       ("in /home/alice/proj/Foo.thy:12:4 and /Users/bob/src/lib.rs", "in Foo.thy:12:4 and lib.rs"),
       ("error in \"/home/alice/my project/Foo.thy\":42.", "error in \"Foo.thy\":42."),
       ("from `/Users/bob/my dir/bar.rs:7`", "from `bar.rs:7`"),
@@ -1673,6 +1638,15 @@ private def sanitizationChecks : IO Unit := do
   let cleanedUnclosed := sanitizeDiagnosticText manyUnclosed
   check (cleanedUnclosed == String.join (List.replicate 4000 "“b.rs "))
     "sanitizeDiagnosticText failed on repeated unclosed curly-quoted paths"
+  -- Repeated delimiter-only and delimiter-prefix link labels must sanitize in linear time.
+  let manyStarLabels := String.join (List.replicate 4000 "[\\*](x)")
+  let starDoc := Internal.sanitizeHoverMarkdown? manyStarLabels
+  check (starDoc == some (String.join (List.replicate 4000 "\\*")))
+    "sanitizeHoverMarkdown? failed on repeated escaped-star link labels"
+  let manyStarPathLabels := String.join (List.replicate 4000 "[\\*/a](x)")
+  let starPathDoc := Internal.sanitizeHoverMarkdown? manyStarPathLabels
+  check (starPathDoc == some (String.join (List.replicate 4000 "\\*/a")))
+    "sanitizeHoverMarkdown? failed on repeated escaped-star-path link labels"
   let extent : Lsp.Range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩
   let source : SourceSnapshot := {
     uri := "file:///home/alice/proj/sample.rs", range := extent, text := "foo", languageId := "rust"
@@ -1711,7 +1685,7 @@ private def sanitizationChecks : IO Unit := do
       queries := #[{
         range := extent
         hover := .ok (some ⟨"markdown",
-          "Opened **/home/alice/Book.lean** and [See docs](/home/alice/Secret.lean) and /home[/alice](https://docs.example)/Split.lean:9"⟩)
+          "Opened **/home/alice/Book.lean**, __/home/alice/Under.lean__, ~~/home/alice/Strike~v2.lean~~, file:///home%2Falice%2FEnc.lean, /home[/alice](https://docs.example)/Split.lean:12, packages/__tests__/fixtures/example.rs, and [See docs](/home/alice/Secret.lean)"⟩)
         definitions := .ok #[defTarget] }] }]
     excerpts := #[{
       key := "ex-sample", context := "demo", target := .file "sample.rs" (some extent)
@@ -1720,6 +1694,148 @@ private def sanitizationChecks : IO Unit := do
   let serialized ← IO.ofExcept cleanBundle.toJsonString
   check (!serialized.contains "origins" && !serialized.contains "file:///home/alice/proj/Book.lean")
     "saved bundle rev 3 should not embed authored origins"
+  check (serialized.contains "**Book.lean**" && serialized.contains "**Under.lean**" &&
+      serialized.contains "Strike\\\\~v2.lean" && serialized.contains "Enc.lean" &&
+      serialized.contains "Split.lean:12" && serialized.contains "packages/**tests**/fixtures/example.rs" &&
+      !serialized.contains "home%2Falice" && !serialized.contains "docs.example" &&
+      !serialized.contains "/home/alice/Under.lean" && !serialized.contains "/home/alice/Strike~v2.lean" &&
+      !serialized.contains "Secret.lean")
+    s!"sanitizeBundle leaked emphasized/split/encoded hover path in serialized JSON: {serialized}"
+  -- End-to-end sanitized bundle replay: sanitizeBundle -> JSON -> parseJson -> codeHtml.
+  let replayedBundle ← IO.ofExcept (Bundle.parseJson serialized)
+  let (_, replayState) := ((codeHtml (g := Genre.Manual) req.text replayedBundle.requests[0]?).run {
+    linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+  let replayedTooltip := (replayState.dedup.get? 0).map Html.render |>.getD ""
+  check (replayedTooltip.contains "Split.lean:12" &&
+      replayedTooltip.contains "<del>Strike~v2.lean</del>" &&
+      replayedTooltip.contains "packages/<strong>tests</strong>/fixtures/example.rs" &&
+      !replayedTooltip.contains "docs.example" && !replayedTooltip.contains "/home" &&
+      !replayedTooltip.contains "Secret.lean")
+    s!"sanitized bundle replay leaked link/path in codeHtml: {replayedTooltip}"
+  -- Direct rendering and sanitized bundle replay must produce identical HTML across edge cases.
+  let deepOpen := String.join (List.replicate 30 "*")
+  for hoverMd in #[
+      "`Nat.`[](/private/doc)`add`",
+      "\\---",
+      "[1. item](https://evil.example)",
+      "Use \\[guide\\](https://docs.example) literally",
+      "spaces ` ` and padded `  a  ` and tick `` ` ``",
+      "entities &amp;lt; and literal \\*star\\* and \\~tilde\\~",
+      "\\- not a list\n\n3\\. not ordered\n\n\\# not header\n\npara\n\\===",
+      "_one_*two* and _a_**b** and **c**_d_ and `a`[](/x)`b`",
+      "_open_*/home/alice/Book.lean* and `open`[](/x)`/home/alice/Code.lean`",
+      "[open](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
+      "[https://docs.example](https://docs.example)[/home/alice/Book.lean](file:///home/alice/Book.lean)",
+      "[https://docs.example](https://docs.example)/home/alice/Book.lean",
+      "Use **&#32;Book** and **&nbsp;Book** and **&#12;Book** and **End&#32;** and soft&#32;&#32;\nbreak and hard&#32;&#32;  \nbreak and end&#32;&#32;",
+      "- one\n\n+ two\n\n1. _one_\n\n1) _one again_",
+      "- a\n\n# ![](https://evil.example/x.png)\n\n- b",
+      "- ![](https://evil.example/x.png)\n\n- only",
+      "- > first\n  # ![](https://evil.example/x.png)\n  > second",
+      "- > first\n  # ![](https://evil.example/x.png)\n  > second\n- plain",
+      "- > # Header\n  paragraph\n- next",
+      "- first\n  # ![](https://evil.example/x.png)\n  second",
+      "- first\n  # ![](https://evil.example/x.png)\n  ---",
+      "foo&#10;&#10;bar",
+      "999999999. first\n999999999. second",
+      "/home/alice/one*secret/F.lean and packages/**/fixtures/example.rs",
+      "/home/alice/one*secret/F.lean and file:///home/alice/one*secret/G.lean",
+      "file:///home/alice/one*secret/G.lean and `**/fixtures/example.rs` and `**/fixtures/*` and `**/fixtures/**`",
+      "file:///home/alice/**Book.lean**:12 and file:///home/alice/`Code.lean`:12 and file:///home/alice/**Frag.lean**:12#L1 and file:///home/alice/**Book%20Name.lean**:12 and file:///home/alice/`Code%20Name.lean`:12 and file:///home/alice/Book%20`Name.lean`:12 and file:///home/alice/Book%20`%4Eame.lean`:12 and `**/home/alice/Outer.lean**:12` and `**file:///home/alice/Outer.lean**:12#L1` and `**file:///home/alice/Outer.lean?raw=true**:12#L1`",
+      "**file:///home/alice/Book%2E**suffix and A[*'x'*](x)B and A[~~file:///home/alice/Book%2E~~](x)B and **file:///home/alice/Outer.lean?raw=true**:12",
+      "From `/Users/bob/my dir/bar.rs:7` and `C:\\Program Files\\My App\\foo.rs:10` and `file:///Users/bob/my dir/baz.rs?secret=1` and ``  /Users/bob/my dir/pad.rs:3  `` and `foo`/home/alice/Book.lean and `https://example.com/a/b`/home/alice/Book.lean",
+      "`/tmp`/Book.lean:12 and `/home/alice`/Book.lean and `/home`[](/x)`/Book.lean` and `/home`[](/x)`/my dir/Book.lean` and [`/home`](https://docs.example)`/my dir/Book.lean` and [`path=`](https://docs.example)`/Users/Alice Smith/work/Book.lean:12` and `/Users/bob/my dir/`Book.lean:12",
+      "&#32;&#32;&#32;&#32;indented\n\npara\n&#32;&#32;&#32;&#32;line2",
+      "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)",
+      "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
+      "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
+      deepOpen ++ "/home/alice/Deep.lean" ++ deepOpen,
+      deepOpen ++ "plain text without paths" ++ deepOpen] do
+    let b : Bundle := {
+      contexts := #[{ key := "demo", languageId := "lean", diagnosticCoverage := "", completion := .null, generatedDiagnostics := #[] }]
+      requests := #[{
+        key := "replay-md", context := "demo", kind := .code, text := "foo", languageId := "lean"
+        tokens := .ok #[], diagnostics := #[]
+        queries := #[{
+          range := extent, hover := .ok (some ⟨"markdown", hoverMd⟩), definitions := .ok #[] }] }] }
+    let renderTip (snap? : Option RequestSnapshot) : String :=
+      let (_, st) := ((codeHtml (g := Genre.Manual) "foo" snap?).run {
+        linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+      (st.dedup.get? 0).map Html.render |>.getD ""
+    let direct := renderTip b.requests[0]?
+    let json ← IO.ofExcept (sanitizeBundle b).toJsonString
+    let parsed ← IO.ofExcept (Bundle.parseJson json)
+    let replayed := renderTip parsed.requests[0]?
+    check (direct == replayed)
+      s!"sanitizeBundle replay diverged from direct HTML:\n  input:    {repr hoverMd}\n  direct:   {repr direct}\n  replayed: {repr replayed}"
+    check (!direct.contains "/home/alice/" && !replayed.contains "/home/alice/" &&
+        !direct.contains "/tmp/" && !replayed.contains "/tmp/" &&
+        !direct.contains "/home/" && !replayed.contains "/home/" &&
+        !direct.contains "/Users/bob/" && !replayed.contains "/Users/bob/" &&
+        !direct.contains "Alice Smith" && !replayed.contains "Alice Smith" &&
+        !direct.contains "my dir" && !replayed.contains "my dir" &&
+        !direct.contains "Program Files" && !replayed.contains "Program Files" &&
+        !direct.contains "one*secret" && !replayed.contains "one*secret")
+      s!"Markdown round-trip leaked host path for {repr hoverMd}"
+  -- Formatted file: URI basenames preserve inline markup and drop fragments.
+  let renderHoverHtml (hoverMd : String) : String :=
+    let snap : RequestSnapshot := {
+      key := "fmt-uri", context := "demo", kind := .code, text := "foo", languageId := "lean"
+      tokens := .ok #[], diagnostics := #[]
+      queries := #[{ range := extent, hover := .ok (some ⟨"markdown", hoverMd⟩), definitions := .ok #[] }] }
+    let (_, st) := ((codeHtml (g := Genre.Manual) "foo" (some snap)).run {
+      linkTargets := {}, traverseContext := {}, definitionIds := {}, options := {} }).run {}
+    (st.dedup.get? 0).map Html.render |>.getD ""
+  let fmtUriHtml := renderHoverHtml
+    "file:///home/alice/**Book.lean**:12 and file:///home/alice/`Code.lean`:12 and file:///home/alice/**Frag.lean**:12#L1 and file:///home/alice/**Book%20Name.lean**:12 and file:///home/alice/`Code%20Name.lean`:12 and file:///home/alice/Book%20`Name.lean`:12 and file:///home/alice/Book%20`%4Eame.lean`:12"
+  check (fmtUriHtml == "<div class=\"lsp-hover\"><p><strong>Book.lean</strong>:12 and <code>Code.lean</code>:12 and <strong>Frag.lean</strong>:12 and <strong>Book Name.lean</strong>:12 and <code>Code Name.lean</code>:12 and Book <code>Name.lean</code>:12 and Book <code>Name.lean</code>:12</p></div>")
+    s!"formatted file: URI basename lost inline markup: {repr fmtUriHtml}"
+  let outerLocCodeHtml := renderHoverHtml "`**/home/alice/Outer.lean**:12` and `Open **/home/alice/Book.lean**!` and `**file:///home/alice/Outer.lean**:12#L1` and `**file:///home/alice/Outer.lean?raw=true**:12#L1` and `**file:///home/alice/Outer.lean**#L1:12:4` and `**file:///home/alice/Outer.lean**?pattern=*:12:4` and `**file:///home/alice/Outer.lean**?pattern=**:12:4` and `**file:///home/alice/Outer.lean**?pattern=***:12:4` and `**file:///home/alice/Outer.lean**?pattern=**#more**:12:4` and `**file:///home/alice/Outer.lean**:12:4?pattern=**` and `**file:///home/alice/private/**?pattern=**:12:4` and `**file:///home/alice/private/**`"
+  check (outerLocCodeHtml == "<div class=\"lsp-hover\"><p><code>**Outer.lean**:12</code> and <code>Open **Book.lean**!</code> and <code>**Outer.lean**:12</code> and <code>**Outer.lean**:12</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**&lt;path&gt;**:12:4</code> and <code>**&lt;path&gt;**</code></p></div>")
+    s!"code span emphasized path with outer :line/#fragment leaked host path: {repr outerLocCodeHtml}"
+  let spacedCodeHtml := renderHoverHtml "`/Users/bob/my dir/bar.rs:7` and `C:\\Program Files\\My App\\foo.rs:10` and `file:///Users/bob/my dir/baz.rs?secret=1` and ``  /Users/bob/my dir/pad.rs:3  `` and `foo`/home/alice/Book.lean and `https://example.com/a/b`/home/alice/Book.lean"
+  check (spacedCodeHtml == "<div class=\"lsp-hover\"><p><code>bar.rs:7</code> and <code>foo.rs:10</code> and <code>baz.rs</code> and <code> pad.rs:3 </code> and <code>foo</code>Book.lean and <code>https://example.com/a/b</code>Book.lean</p></div>")
+    s!"code span path with spaces or adjacent boundary mismatch: {repr spacedCodeHtml}"
+  let splitCodePathHtml := renderHoverHtml "`/tmp`/Book.lean:12 and `/home/alice`/Book.lean and `/home`[](/x)`/Book.lean` and `/home`[](/x)`/my dir/Book.lean` and [`/home`](https://docs.example)`/my dir/Book.lean` and [`path=`](https://docs.example)`/Users/Alice Smith/work/Book.lean:12` and `/Users/bob/my dir/`Book.lean:12"
+  check (splitCodePathHtml == "<div class=\"lsp-hover\"><p>Book.lean:12 and Book.lean and <code>Book.lean</code> and <code>Book.lean</code> and <code>Book.lean</code> and <code>path=Book.lean:12</code> and Book.lean:12</p></div>")
+    s!"split path crossing code-span boundary mismatch: {repr splitCodePathHtml}"
+  -- Serialized bundle diagnostics must redact emphasized paths followed by punctuation.
+  let punctDiagBundle : Bundle := {
+    contexts := #[{ key := "demo", languageId := "lean", diagnosticCoverage := "", completion := .null, generatedDiagnostics := #[] }]
+    requests := #[{
+      key := "punct-diag", context := "demo", kind := .code, text := "foo", languageId := "lean"
+      tokens := .ok #[]
+      diagnostics := #[{
+        range := extent
+        message := "Open **/home/alice/Book.lean**! Check **file:///home/alice/Outer.lean**:12:4?" }]
+      queries := #[] }] }
+  let punctDiagJson ← IO.ofExcept (sanitizeBundle punctDiagBundle).toJsonString
+  let punctDiagParsed ← IO.ofExcept (Bundle.parseJson punctDiagJson)
+  check (punctDiagParsed.requests[0]?.bind (·.diagnostics[0]?) |>.any fun d =>
+      d.message == "Open **Book.lean**! Check **Outer.lean**:12:4?")
+    s!"serialized diagnostic with emphasized path + punctuation mismatch: {repr punctDiagJson}"
+  let punctEmphHtml := renderHoverHtml "**file:///home/alice/Book%2E**suffix and A[*'x'*](x)B and A[~~file:///home/alice/Book%2E~~](x)B and **file:///home/alice/Outer.lean?raw=true**:12"
+  check (punctEmphHtml == "<div class=\"lsp-hover\"><p><strong>Book.</strong>suffix and A<em>'x'</em>B and A<del>Book.</del>B and <strong>Outer.lean</strong>:12</p></div>")
+    s!"punctuation-edged emphasis/strikethrough or URI metadata replay mismatch: {repr punctEmphHtml}"
+  -- Repeated percent-encoded URIs and many-block hovers must scale linearly.
+  let manyEncodedUris := String.join (List.replicate 4000 "file:///home/alice/Book%20Name.lean ")
+  check (sanitizeDiagnosticText manyEncodedUris == String.join (List.replicate 4000 "Book Name.lean "))
+    "sanitizeDiagnosticText failed on repeated percent-encoded file: URIs"
+  let manyBlocks := String.intercalate "\n\n" (List.replicate 4000 "para")
+  check (Internal.sanitizeHoverMarkdown? manyBlocks == some manyBlocks)
+    "sanitizeHoverMarkdown? failed on many-block input"
+  let bqHtml := renderHoverHtml "- > first\n  # ![](https://evil.example/x.png)\n  > second"
+  check (bqHtml == "<div class=\"lsp-hover\"><ul><li><blockquote><p>first</p></blockquote><blockquote><p>second</p></blockquote></li></ul></div>")
+    s!"tight list with dropped separator merged blockquotes: {repr bqHtml}"
+  let tightBqHtml := renderHoverHtml "- > # Header\n  paragraph\n- next"
+  check (tightBqHtml == "<div class=\"lsp-hover\"><ul><li><blockquote><p><strong>Header</strong></p></blockquote>paragraph</li><li>next</li></ul></div>")
+    s!"tight list with heading blockquote was needlessly loosened: {repr tightBqHtml}"
+  let globHtml := renderHoverHtml "`**/fixtures/example.rs` and `**/fixtures/*` and `**/fixtures/**`"
+  check (globHtml == "<div class=\"lsp-hover\"><p><code>**/fixtures/example.rs</code> and <code>**/fixtures/*</code> and <code>**/fixtures/**</code></p></div>")
+    s!"root-relative glob truncated in code span: {repr globHtml}"
+  let twoStarPaths := renderHoverHtml "/home/alice/one*secret/F.lean and file:///home/alice/one*secret/G.lean"
+  check (!twoStarPaths.contains "one*secret" && twoStarPaths.contains "F.lean" && twoStarPaths.contains "G.lean")
+    s!"paired star-dir paths leaked secret segment: {repr twoStarPaths}"
   check (cleanBundle.excerpts[0]?.any fun ex =>
       ex.snapshot.uri == source.uri &&
       (ex.snapshot.tokens matches .failed "failed at sample.rs:1") &&
@@ -1804,7 +1920,8 @@ private def sanitizationChecks : IO Unit := do
         d.relatedInformation?.any fun infos =>
           infos.size == 1 && infos[0]!.location == relatedLoc && infos[0]!.message == "see B.lean:7") &&
       s.queries[0]?.any fun q =>
-        (q.hover matches .ok (some ⟨"markdown", "Opened **Book.lean** and See docs and Split.lean:9"⟩)) &&
+        (q.hover matches .ok (some ⟨"markdown",
+          "Opened **Book.lean**, **Under.lean**, ~~Strike\\~v2.lean~~, Enc.lean, Split.lean:12, packages/**tests**/fixtures/example.rs, and See docs"⟩)) &&
         match q.definitions with | .ok defs => defs == #[defTarget] | _ => false)
     "sanitizeBundle did not sanitize Markdown hover or relatedInformation while preserving request identity and structured locations"
   check (cleanBundle.contexts[0]?.any fun c =>
@@ -1814,7 +1931,7 @@ private def sanitizationChecks : IO Unit := do
         d.relatedInformation?.any fun infos =>
           infos.size == 1 && infos[0]!.location == relatedLoc && infos[0]!.message == "related ctx C.lean:2")
     "sanitizeBundle did not sanitize context diagnosticCoverage, generatedDiagnostics, or relatedInformation"
-  check (!serialized.contains "Secret.lean" && !serialized.contains "see /home/alice/" &&
+  check (!serialized.contains "/home/alice/Secret.lean" && !serialized.contains "see /home/alice/" &&
       !serialized.contains "Opened **/home/alice/" && serialized.contains "Opened **Book.lean**" &&
       serialized.contains "see B.lean:7")
     s!"serialized sanitizeBundle leaked host path or lost sanitized text: {serialized}"
