@@ -22,7 +22,7 @@ The tests and mock example require Python 3.
 
 ## Live editor mode (VS Code)
 
-To try live diagnostics and hovers inside a Verso manual right away, open the
+To try live diagnostics, hovers, and semantic highlighting inside a Verso manual right away, open the
 `verso/` package and [LiveLeanManual.lean](examples/LiveLeanManual.lean) in VS Code:
 
 ```sh

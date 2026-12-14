@@ -104,7 +104,11 @@ and `kill`), with no Linux `/proc` scanning:
     `PendingRequest.toRequest`.
 - **Editor projection & opt-in live mode**:
   - `VersoRosetta.Editor` exports `EditorSourceIndex` and
-    `projectSnapshotToEditor` (preferring `fullRange?` when present).
+    `projectSnapshotToEditor` (now requiring `[MonadEnv m]`, preferring
+    `fullRange?` when present, and projecting `snapshot.tokens` into a
+    non-persistent `EnvExtension` merged into Lean/Verso's
+    `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range`
+    LSP handlers via `Verso.Doc.addSemanticTokens`).
   - `VersoRosetta.Live` adds `rosetta.live` (active only when both
     `rosetta.live = true` and `Elab.inServer = true`), `LiveContextConfig`,
     `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,

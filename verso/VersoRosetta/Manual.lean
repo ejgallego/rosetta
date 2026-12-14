@@ -531,9 +531,9 @@ def pendingSourceExcerpt [Monad m] [MonadError m] (context : String) (target : S
       (Json.arr #[toJson context, toJson "excerpt", toJson (hashHex (hash identity))]).compress
   return { key, context, target }
 
-/-- Project live Rosetta diagnostics and hovers for `pending` when `rosetta.live`
-and `Elab.inServer` are enabled and a live provider is registered for
-`pending.context`. Optional `checkProfile?` validates the resolved
+/-- Project live Rosetta diagnostics, hovers, and semantic tokens for `pending`
+when `rosetta.live` and `Elab.inServer` are enabled and a live provider is
+registered for `pending.context`. Optional `checkProfile?` validates the resolved
 `ContextProfile` before client startup, cache lookup, or prefix recording.
 Custom Verso extensions built on `pendingCodeRequest` can call this alongside
 `lspCode`. -/
@@ -550,7 +550,7 @@ def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax)
 /-- Experimental syntax: compilation records intent and never starts a server
 during batch builds. When `rosetta.live` is enabled in the Lean editor server
 and a live provider is registered for `config.context`, projects live
-diagnostics and hovers onto the editor buffer. -/
+diagnostics, hovers, and semantic tokens onto the editor buffer. -/
 @[code_block]
 def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do

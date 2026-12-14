@@ -252,13 +252,20 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
 ### Editor projection and opt-in live mode
 
 - `VersoRosetta.projectSnapshotToEditor request snapshot fallbackRef
-  (sourceIndex? := none)` checks `snapshot.matchesRequest request`, sanitizes
-  diagnostics (including `relatedInformation`) and hovers (sanitizing Markdown
-  hovers via `MD4Lean` and fencing plaintext), maps ranges through
-  `request.origins` (preferring `fullRange?`), and emits `Lean.MessageLog`
-  entries and `Verso.Hover.CustomHover` leaves. Construct
-  `EditorSourceIndex.ofString (← getFileMap).source` once per buffer; spans at
-  or after a surviving bare `\r` are suppressed.
+  (sourceIndex? := none)` (requiring `[MonadEnv m]`) checks
+  `snapshot.matchesRequest request`, sanitizes diagnostics (including
+  `relatedInformation`) and hovers (sanitizing Markdown hovers via `MD4Lean` and
+  fencing plaintext), maps ranges through `request.origins` (preferring
+  `fullRange?`), and emits `Lean.MessageLog` entries, `Verso.Hover.CustomHover`
+  leaves, and non-persistent, branch-local (`asyncMode := .local`) live semantic
+  tokens merged into Lean/Verso's `textDocument/semanticTokens/full` and
+  `textDocument/semanticTokens/range` handlers via `Verso.Doc.addSemanticTokens`
+  (mapping Lean's advertised LSP legend—standard LSP 3.17 types/modifiers plus
+  Lean-specific entries such as `leanSorryLike`—leaving surrounding Lean/Verso
+  tokens intact, and skipping unknown server-private types/modifiers). Callers
+  must ensure `request.origins` and any supplied `sourceIndex?` refer to the
+  current `FileMap.source`; construct `EditorSourceIndex.ofString (← getFileMap).source`
+  once per buffer. Spans at or after a surviving bare `\r` are suppressed.
 - **Opt-in live mode**: Set `set_option rosetta.live true` and register a
   provider via `registerLiveProfile context mkProfile options` or
   `registerLiveContext context config` (`LiveContextConfig.ofProfile` or dynamic
