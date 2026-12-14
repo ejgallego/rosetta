@@ -71,44 +71,44 @@ private def tokenClass (kind : String) : String :=
 private def stripTrailingNewline (text : String) : String :=
   if text.endsWith "\n" then (text.dropEnd 1).copy else text
 
-mutual
-  -- Input AST is already normalized, URL-stripped, and host-path-sanitized by `parseSanitizedMarkdown?`.
-  private partial def renderMarkdownText : MD4Lean.Text → Html
-    | .normal s | .html s => .text s
-    | .nullchar => .text "\uFFFD"
-    | .br _ => Html.element "br" #[] .empty
-    | .softbr _ => .text "\n"
-    | .entity e => .text e
-    | .em xs => Html.element "em" #[] (renderMarkdownTexts xs)
-    | .strong xs => Html.element "strong" #[] (renderMarkdownTexts xs)
-    | .del xs => Html.element "del" #[] (renderMarkdownTexts xs)
-    | .u xs | .wikiLink _ xs | .a _ _ _ xs | .img _ _ xs => renderMarkdownTexts xs
+private partial def renderMarkdownTexts (xs : Array MD4Lean.Text) : Array Html :=
+  xs.filterMap fun
+    | .normal s => some (.text s)
+    | .br _ => some (Html.element "br" #[] .empty)
+    | .softbr _ => some (.text "\n")
+    | .em ys => some (Html.element "em" #[] (.seq (renderMarkdownTexts ys)))
+    | .strong ys => some (Html.element "strong" #[] (.seq (renderMarkdownTexts ys)))
+    | .del ys => some (Html.element "del" #[] (.seq (renderMarkdownTexts ys)))
     | .code chunks | .latexMath chunks | .latexMathDisplay chunks =>
-      Html.element "code" #[] (.text (String.join chunks.toList))
-
-  private partial def renderMarkdownTexts (xs : Array MD4Lean.Text) : Html :=
-    .seq (xs.map renderMarkdownText)
-end
+      some (Html.element "code" #[] (.text (String.join chunks.toList)))
+    | _ => none
 
 mutual
-  private partial def renderMarkdownBlock : MD4Lean.Block → Html
-    | .p xs => Html.element "p" #[] (renderMarkdownTexts xs)
-    | .header _ xs => Html.element "p" #[] (Html.element "strong" #[] (renderMarkdownTexts xs))
+  private partial def renderMarkdownBlock? : MD4Lean.Block → Option Html
+    | .p xs => some (Html.element "p" #[] (.seq (renderMarkdownTexts xs)))
+    | .header _ xs =>
+      some (Html.element "p" #[] (Html.element "strong" #[] (.seq (renderMarkdownTexts xs))))
     | .code _ _ _ chunks =>
-      Html.element "pre" #[]
-        (Html.element "code" #[] (.text (stripTrailingNewline (String.join chunks.toList))))
-    | .hr => Html.element "hr" #[] .empty
-    | .ul tight _ items => Html.element "ul" #[] (.seq (items.map (renderMarkdownListItem tight)))
+      let body := stripTrailingNewline (String.join chunks.toList)
+      some (Html.element "pre" #[] (Html.element "code" #[] (.text body)))
+    | .hr => some (Html.element "hr" #[] .empty)
+    | .ul tight _ items =>
+      some (Html.element "ul" #[] (.seq (items.map (renderMarkdownListItem tight))))
     | .ol tight start _ items =>
       let attrs := if start == 1 then #[] else #[("start", toString start)]
-      Html.element "ol" attrs (.seq (items.map (renderMarkdownListItem tight)))
-    | .blockquote bs => Html.element "blockquote" #[] (.seq (bs.map renderMarkdownBlock))
-    | .table .. | .html _ => .empty
+      some (Html.element "ol" attrs (.seq (items.map (renderMarkdownListItem tight))))
+    | .blockquote bs =>
+      some (Html.element "blockquote" #[] (.seq (bs.filterMap renderMarkdownBlock?)))
+    | .table .. | .html _ => none
 
-  private partial def renderMarkdownListItem (tight : Bool) (item : MD4Lean.Li MD4Lean.Block) : Html :=
-    Html.element "li" #[] (.seq (item.contents.map fun
-      | .p xs => if tight then renderMarkdownTexts xs else renderMarkdownBlock (.p xs)
-      | block => renderMarkdownBlock block))
+  private partial def renderMarkdownListItem (tight : Bool) (item : MD4Lean.Li MD4Lean.Block) :
+      Html :=
+    let rendered := item.contents.filterMap fun
+      | .p xs =>
+        let inner := renderMarkdownTexts xs
+        if tight then some (.seq inner) else some (Html.element "p" #[] (.seq inner))
+      | block => renderMarkdownBlock? block
+    Html.element "li" #[] (.seq rendered)
 end
 
 private def hoverBox (body : Html) : Html :=
@@ -116,12 +116,13 @@ private def hoverBox (body : Html) : Html :=
 
 private def markdownHover (text : String) : Option Html :=
   if text.trimAscii.isEmpty then none
-  else match parseSanitizedMarkdown? text with
+  else
+    match Internal.parseSanitizedMarkdown? text with
     | some doc =>
-      if doc.blocks.isEmpty then none
-      else some (hoverBox (.seq (doc.blocks.map renderMarkdownBlock)))
+      let blocks := doc.blocks.filterMap renderMarkdownBlock?
+      if blocks.isEmpty then none else some (hoverBox (.seq blocks))
     | none =>
-      let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n" |>.replace "\x00" "\uFFFD"
+      let normalized := Internal.normalizeHoverText text
       some (hoverBox (Html.element "pre" #[] (.text (sanitizeDiagnosticText normalized))))
 
 private def hoverContent (query : QuerySnapshot) (isReference : Bool) : Option Html := do

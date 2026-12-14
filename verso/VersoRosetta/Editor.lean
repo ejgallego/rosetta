@@ -38,8 +38,8 @@ def EditorSourceIndex.ofString (text : String) : EditorSourceIndex :=
 private def editorHoverMarkdown? (query : QuerySnapshot) : Option String := do
   let .ok (some hover) := query.hover | none
   if hover.text.trimAscii.isEmpty then none
-  else if hover.format == "markdown" then some hover.text
-  else some (Internal.formatFencedCodeBlock "text" hover.text)
+  else if hover.format == "markdown" then Internal.sanitizeHoverMarkdown? hover.text
+  else some (Internal.formatFencedCodeBlock "text" (sanitizeDiagnosticText hover.text))
 
 private def toLeanSeverity : Option Lsp.DiagnosticSeverity → MessageSeverity
   | some .error => .error
@@ -47,13 +47,14 @@ private def toLeanSeverity : Option Lsp.DiagnosticSeverity → MessageSeverity
   | some .information | some .hint | none => .information
 
 private def formatEditorDiagnostic (context : String) (diagnostic : Lsp.Diagnostic) : String :=
-  let base := s!"[rosetta:{context}] {diagnostic.message}"
+  let base := s!"[rosetta:{context}] {sanitizeDiagnosticText diagnostic.message}"
   let notes := match diagnostic.relatedInformation? with
     | none => []
     | some infos =>
       infos.toList.filterMap fun info =>
-        if info.message.trimAscii.isEmpty then none
-        else some s!"Note: {info.message}"
+        let msg := sanitizeDiagnosticText info.message
+        if msg.trimAscii.isEmpty then none
+        else some s!"Note: {msg}"
   if notes.isEmpty then base
   else base ++ "\n" ++ String.intercalate "\n" notes
 
@@ -91,7 +92,6 @@ def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m] [Mona
     (request : Request) (snapshot : RequestSnapshot) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none) : m Unit := do
   unless snapshot.matchesRequest request do return ()
-  let snapshot := sanitizeSnapshot snapshot
   let { index := fileIndex, firstCR? } ← match sourceIndex? with
     | some idx => pure idx
     | none =>
