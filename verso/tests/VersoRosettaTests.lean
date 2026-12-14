@@ -342,12 +342,12 @@ run_cmd do
   let env ← Lean.getEnv
   let opts ← Lean.getOptions
   let elabWithInfo (input : String) (fileName : String := "<input>") :
-      IO (Lean.MessageLog × Lean.Elab.InfoState) := do
+      IO (Lean.MessageLog × Lean.Elab.InfoState × Lean.Environment) := do
     let inputCtx := Lean.Parser.mkInputContext input fileName
     let cmdState := { Lean.Elab.Command.mkState env {} opts with
       infoState := { enabled := true } }
     let finalState ← Lean.Elab.IO.processCommands inputCtx {} cmdState
-    return (finalState.commandState.messages, finalState.commandState.infoState)
+    return (finalState.commandState.messages, finalState.commandState.infoState, finalState.commandState.env)
   let rec collectHovers (infoState : Lean.Elab.InfoState) :
       Lean.Elab.InfoTree → Array (Lean.Syntax × String) → Array (Lean.Syntax × String)
     | .context _ tree, acc => collectHovers infoState tree acc
@@ -383,7 +383,10 @@ run_cmd do
     "    let req ← IO.ofExcept <| pending.toRequest (fun _ => .ok \"authored:///<editor>\")",
     "    let snap : RequestSnapshot := {",
     "      key := req.key, context := req.context, kind := req.kind, text := req.text",
-    "      languageId := \"mock\", tokens := .ok #[]",
+    "      languageId := \"mock\", tokens := .ok #[",
+    "        { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := \"keyword\", modifiers := #[\"declaration\", \"unknownMod\"] },",
+    "        { range := ⟨⟨1, 0⟩, ⟨1, 2⟩⟩, tokenType := \"unknownCustomType\", modifiers := #[] },",
+    "        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩, tokenType := \"function\", modifiers := #[\"definition\", \"readonly\"] }]",
     "      diagnostics := #[",
     "        { range := ⟨⟨1, 2⟩, ⟨1, 6⟩⟩, severity? := some .error",
     "          message := \"boom in /home/alice/secret/Book.thy:7:2\"",
@@ -419,17 +422,18 @@ run_cmd do
     "  let srcIndex := EditorSourceIndex.ofString fileMap.source",
     "  let emojiReq : Request := {",
     "    key := \"emoji\", context := \"demo\", kind := .reference, text := \"emoji\"",
-    "    origins := #[⟨\"authored:///<editor>\", 39, 6⟩] }",
+    "    origins := #[⟨\"authored:///<editor>\", 42, 6⟩] }",
     "  let emojiSnap : RequestSnapshot := {",
     "    key := \"emoji\", context := \"demo\", kind := .reference, text := \"emoji\"",
-    "    languageId := \"mock\", tokens := .ok #[]",
+    "    languageId := \"mock\", tokens := .ok #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := \"variable\", modifiers := #[\"readonly\"] }]",
     "    diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .warning, message := \"emoji warn\" }]",
     "    queries := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, hover := .ok (some ⟨\"plaintext\", \"emoji : T\"⟩), definitions := .ok #[], localTargets := #[] }] }",
     "  projectSnapshotToEditor emojiReq emojiSnap (← Lean.getRef) (some srcIndex)",
-    "  -- Stale snapshot (mismatched text for same key/context) must emit neither diagnostics nor hovers.",
+    "  -- Stale snapshot (mismatched text for same key/context) must emit neither diagnostics, hovers, nor semantic tokens.",
     "  let staleSnap : RequestSnapshot := {",
     "    emojiSnap with",
     "    text := \"prior\"",
+    "    tokens := .ok #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := \"macro\", modifiers := #[] }]",
     "    diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .error, message := \"STALE MUST NOT APPEAR\" }]",
     "    queries := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, hover := .ok (some ⟨\"plaintext\", \"STALE HOVER\"⟩), definitions := .ok #[], localTargets := #[] }] }",
     "  projectSnapshotToEditor emojiReq staleSnap (← Lean.getRef) (some srcIndex)",
@@ -438,35 +442,35 @@ run_cmd do
     "    emojiSnap with diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, severity? := some .warning, message := \"fallback warn\" }] }",
     "  projectSnapshotToEditor badOriginsReq fallbackSnap (← Lean.getRef) (some srcIndex)",
     ""]
-  let (msgs, infoState) ← elabWithInfo editorFixture
+  let (msgs, infoState, editorEnv) ← elabWithInfo editorFixture
   let msgList ← msgs.toList.mapM fun m => do
     return (m.severity, m.pos, m.endPos, ← m.data.toString)
   let hasMsg (sev : Lean.MessageSeverity) (line col endLine endCol : Nat) (needle : String) : Bool :=
     msgList.any fun (s, p, ep?, txt) =>
       s == sev && p == ⟨line, col⟩ && ep? == some ⟨endLine, endCol⟩ && txt.contains needle
-  -- Line 34 (0-based) = 1-based line 35: "  alpha" (cols 2..7).
-  -- Line 35 (0-based) = 1-based line 36: "    βeta" (cols 4..8).
-  unless hasMsg .error 36 4 36 8 "[rosetta:demo] boom in Book.thy:7:2" &&
-      hasMsg .error 36 4 36 8 "Note: from Helper.thy" do
+  -- Line 37 (0-based) = 1-based line 38: "  alpha" (cols 2..7).
+  -- Line 38 (0-based) = 1-based line 39: "    βeta" (cols 4..8).
+  unless hasMsg .error 39 4 39 8 "[rosetta:demo] boom in Book.thy:7:2" &&
+      hasMsg .error 39 4 39 8 "Note: from Helper.thy" do
     Lean.throwError m!"missing or misplaced sanitized error diagnostic; got: {repr msgList}"
-  unless hasMsg .warning 35 3 36 5 "[rosetta:demo] multiline warn" do
+  unless hasMsg .warning 38 3 39 5 "[rosetta:demo] multiline warn" do
     Lean.throwError m!"missing or misplaced multiline warning; got: {repr msgList}"
-  unless hasMsg .error 35 2 36 8 "[rosetta:demo] fullrange err" do
+  unless hasMsg .error 38 2 39 8 "[rosetta:demo] fullrange err" do
     Lean.throwError m!"Editor projection did not prefer fullRange? for multiline error; got: {repr msgList}"
-  unless hasMsg .warning 35 7 36 2 "[rosetta:demo] newline diag" do
+  unless hasMsg .warning 38 7 39 2 "[rosetta:demo] newline diag" do
     Lean.throwError m!"missing or misplaced newline-only diagnostic; got: {repr msgList}"
-  unless hasMsg .information 35 2 35 7 "[rosetta:demo] hint msg" do
+  unless hasMsg .information 38 2 38 7 "[rosetta:demo] hint msg" do
     Lean.throwError m!"missing or misplaced hint diagnostic; got: {repr msgList}"
-  -- Line 39 (0-based) = 1-based line 40: "-- 😀 emoji line ..."
+  -- Line 42 (0-based) = 1-based line 43: "-- 😀 emoji line ..."
   -- "-- 😀 " is 6 UTF-16 code units (5 Unicode chars), so "emoji" is Unicode cols 5..10.
-  unless hasMsg .warning 40 5 40 10 "[rosetta:demo] emoji warn" do
+  unless hasMsg .warning 43 5 43 10 "[rosetta:demo] emoji warn" do
     Lean.throwError m!"missing or misplaced emoji-line warning; got: {repr msgList}"
   unless msgList.any (fun (s, _, _, txt) => s == .warning && txt.contains "[rosetta:demo] fallback warn") do
     Lean.throwError m!"missing invalid-origins fallback warning; got: {repr msgList}"
   unless msgList.all (fun (_, _, _, txt) => !txt.contains "/home/alice/" && !txt.contains "STALE MUST NOT APPEAR") do
     Lean.throwError m!"unsanitized host path or stale diagnostic leaked into editor message: {repr msgList}"
   let fileIndex := Rosetta.SourceIndex.ofString editorFixture
-  let some (betaStart, betaStop) := fileIndex.byteRange? ⟨⟨35, 4⟩, ⟨35, 8⟩⟩
+  let some (betaStart, betaStop) := fileIndex.byteRange? ⟨⟨38, 4⟩, ⟨38, 8⟩⟩
     | Lean.throwError "could not locate βeta byte range"
   let betaHovers := customHoversAt infoState ⟨betaStart⟩
   unless betaHovers.any (fun (stx, md) =>
@@ -475,30 +479,116 @@ run_cmd do
       !md.contains "/home/alice/" && !md.contains "/home" &&
       !md.contains "evil.example" && !md.contains "docs.example") do
     Lean.throwError m!"missing or unsanitized βeta CustomHover: {repr (betaHovers.map (·.2))}"
-  let some (alphaStart, alphaStop) := fileIndex.byteRange? ⟨⟨34, 2⟩, ⟨34, 7⟩⟩
+  let some (alphaStart, alphaStop) := fileIndex.byteRange? ⟨⟨37, 2⟩, ⟨37, 7⟩⟩
     | Lean.throwError "could not locate alpha byte range"
   let alphaHovers := customHoversAt infoState ⟨alphaStart⟩
   unless alphaHovers.any (fun (stx, md) =>
       stx.getPos? true == some ⟨alphaStart⟩ && stx.getTailPos? true == some ⟨alphaStop⟩ &&
       md.startsWith "````text\n" && md.contains "val alpha") do
     Lean.throwError m!"missing or improperly fenced alpha plaintext CustomHover: {repr (alphaHovers.map (·.2))}"
-  let some (emojiStart, emojiStop) := fileIndex.byteRange? ⟨⟨39, 6⟩, ⟨39, 11⟩⟩
+  let some (emojiStart, emojiStop) := fileIndex.byteRange? ⟨⟨42, 6⟩, ⟨42, 11⟩⟩
     | Lean.throwError "could not locate emoji byte range"
   let emojiHovers := customHoversAt infoState ⟨emojiStart⟩
   unless emojiHovers.any (fun (stx, md) =>
       stx.getPos? true == some ⟨emojiStart⟩ && stx.getTailPos? true == some ⟨emojiStop⟩ &&
       md.contains "emoji : T") && emojiHovers.all (fun (_, md) => !md.contains "STALE HOVER") do
     Lean.throwError m!"missing or stale emoji-line CustomHover: {repr (emojiHovers.map (·.2))}"
-  -- Surviving bare CR in FileMap.source suppresses affected spans (both diagnostics and CustomHover).
+  -- Projected semantic tokens: exact byte ranges, modifier filtering, unknown type skip,
+  -- no stale tokens, and Verso.Doc.addSemanticTokens merge splitting markupCodeBlock cleanly.
+  let editorToks := VersoRosetta.Internal.editorSemanticTokens editorEnv
+  let declMod : Lean.Lsp.SemanticTokenModifiers := {.declaration}
+  let defReadonlyMod : Lean.Lsp.SemanticTokenModifiers := ({.definition} : Lean.Lsp.SemanticTokenModifiers) ∪ {.readonly}
+  let readonlyMod : Lean.Lsp.SemanticTokenModifiers := {.readonly}
+  let hasEditorTok (startByte stopByte : Nat) (ty : Lean.Lsp.SemanticTokenType)
+      (mods : Lean.Lsp.SemanticTokenModifiers) : Bool :=
+    editorToks.any fun t =>
+      t.range.start == ⟨startByte⟩ && t.range.stop == ⟨stopByte⟩ &&
+      t.type == ty && t.modifiers.toBits == mods.toBits
+  unless editorToks.size == 3 &&
+      hasEditorTok alphaStart alphaStop .keyword declMod &&
+      hasEditorTok betaStart betaStop .function defReadonlyMod &&
+      hasEditorTok emojiStart emojiStop .variable readonlyMod &&
+      editorToks.all (fun t => t.type != .macro) do
+    Lean.throwError m!"unexpected projected editor semantic tokens (size {editorToks.size})"
+  let editorFileMap := Lean.FileMap.ofString editorFixture
+  let codeBlockTy := Lean.Lsp.SemanticTokenType.markupCodeBlock.toNat
+  -- Seed a response with Verso markupCodeBlock covering lines 37 ("  alpha", len 7) and 38 ("    βeta", len 8).
+  let baseResp : Lean.Lsp.SemanticTokens := {
+    data := #[37, 0, 7, codeBlockTy, 0, 1, 0, 8, codeBlockTy, 0] }
+  let mergedFull := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap none editorEnv baseResp
+  let decodeSemToks (data : Array Nat) : Array (Nat × Nat × Nat × Nat × Nat) := Id.run do
+    let mut line := 0
+    let mut col := 0
+    let mut out := #[]
+    for idx in [:data.size / 5] do
+      let o := idx * 5
+      let dl := data[o]!
+      line := line + dl
+      col := if dl == 0 then col + data[o + 1]! else data[o + 1]!
+      out := out.push (line, col, data[o + 2]!, data[o + 3]!, data[o + 4]!)
+    return out
+  let fullDecoded := decodeSemToks mergedFull.data
+  unless fullDecoded == #[
+      (37, 0, 2, codeBlockTy, 0),
+      (37, 2, 5, Lean.Lsp.SemanticTokenType.keyword.toNat, declMod.toBits),
+      (38, 0, 4, codeBlockTy, 0),
+      (38, 4, 4, Lean.Lsp.SemanticTokenType.function.toNat, defReadonlyMod.toBits),
+      (42, 6, 5, Lean.Lsp.SemanticTokenType.variable.toNat, readonlyMod.toBits)] do
+    Lean.throwError m!"unexpected merged full semantic tokens: {repr fullDecoded}"
+  -- Range merge covering only line 38 must include βeta and exclude alpha (line 37) and emoji (line 42).
+  let mergedRange := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨38, 0⟩, ⟨39, 0⟩⟩) editorEnv { data := #[38, 0, 8, codeBlockTy, 0] }
+  let rangeDecoded := decodeSemToks mergedRange.data
+  unless rangeDecoded == #[
+      (38, 0, 4, codeBlockTy, 0),
+      (38, 4, 4, Lean.Lsp.SemanticTokenType.function.toNat, defReadonlyMod.toBits)] do
+    Lean.throwError m!"unexpected merged range semantic tokens: {repr rangeDecoded}"
+  -- Narrow sub-line range inside `βeta` (cols 5..7) preserves the whole boundary token even when
+  -- Lean's native range response is empty; exact prefix range (cols 0..4) does not paint over `βeta`;
+  -- oversized/reversed/empty ranges clamp cleanly against line lengths instead of bleeding onto the next line.
+  let mergedInner := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨38, 5⟩, ⟨38, 7⟩⟩) editorEnv { data := #[] }
+  unless decodeSemToks mergedInner.data == #[
+      (38, 4, 4, Lean.Lsp.SemanticTokenType.function.toNat, defReadonlyMod.toBits)] do
+    Lean.throwError m!"narrow interior range omitted whole boundary token: {repr (decodeSemToks mergedInner.data)}"
+  let mergedPrefix := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨38, 0⟩, ⟨38, 4⟩⟩) editorEnv { data := #[38, 0, 8, codeBlockTy, 0] }
+  unless decodeSemToks mergedPrefix.data == #[(38, 0, 4, codeBlockTy, 0)] do
+    Lean.throwError m!"narrow prefix range leaked markup over later Rosetta token: {repr (decodeSemToks mergedPrefix.data)}"
+  let mergedEmpty := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨38, 5⟩, ⟨38, 5⟩⟩) editorEnv { data := #[38, 0, 8, codeBlockTy, 0] }
+  unless mergedEmpty.data.isEmpty do
+    Lean.throwError m!"empty range emitted tokens: {repr mergedEmpty.data}"
+  -- Line 37 (`  alpha`) has length 7: oversized columns clamp to col 7 (never jumping to line 38).
+  for r in (#[⟨⟨37, 7⟩, ⟨37, 10⟩⟩, ⟨⟨38, 0⟩, ⟨37, 10⟩⟩] : Array Lean.Lsp.Range) do
+    let mergedClamped := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+      (some r) editorEnv { data := #[38, 0, 8, codeBlockTy, 0] }
+    unless mergedClamped.data.isEmpty do
+      Lean.throwError m!"oversized/reversed clamped range leaked tokens: {repr (decodeSemToks mergedClamped.data)}"
+  let mergedClampedCross := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨37, 10⟩, ⟨38, 5⟩⟩) editorEnv { data := #[37, 0, 7, codeBlockTy, 0, 1, 0, 8, codeBlockTy, 0] }
+  unless decodeSemToks mergedClampedCross.data == #[
+      (38, 0, 4, codeBlockTy, 0),
+      (38, 4, 4, Lean.Lsp.SemanticTokenType.function.toNat, defReadonlyMod.toBits)] do
+    Lean.throwError m!"oversized start crossing to line 38 mismatch: {repr (decodeSemToks mergedClampedCross.data)}"
+  -- Clamped range on a line with no Rosetta tokens (line 36, before Rosetta line 37) must still filter out later lines.
+  let mergedClampedNoRosetta := VersoRosetta.Internal.addRosettaSemanticTokens editorFileMap
+    (some ⟨⟨36, 0⟩, ⟨36, 99⟩⟩) editorEnv { data := #[36, 0, 5, codeBlockTy, 0, 1, 0, 7, codeBlockTy, 0] }
+  unless decodeSemToks mergedClampedNoRosetta.data == #[(36, 0, 5, codeBlockTy, 0)] do
+    Lean.throwError m!"clamped range without Rosetta tokens leaked later lines: {repr (decodeSemToks mergedClampedNoRosetta.data)}"
+  -- Surviving bare CR in FileMap.source suppresses affected spans (diagnostics, CustomHover, and semantic tokens).
   for prefixCr in #["-- before\rcr\n", "-- before\r\r\n-- cr\n"] do
-    let (crMsgs, crInfo) ← elabWithInfo (prefixCr ++ editorFixture)
+    let (crMsgs, crInfo, crEnv) ← elabWithInfo (prefixCr ++ editorFixture)
     unless crMsgs.toList.isEmpty do
       let crTexts ← crMsgs.toList.mapM (·.data.toString)
       Lean.throwError m!"surviving bare CR ({repr prefixCr}) emitted shifted diagnostics: {repr crTexts}"
     let crHovers := crInfo.trees.foldl (init := #[]) fun acc t => collectHovers crInfo t acc
     unless crHovers.all (fun (_, md) => !md.contains "Lib.thy" && !md.contains "val alpha" && !md.contains "emoji : T") do
       Lean.throwError m!"surviving bare CR ({repr prefixCr}) emitted shifted CustomHover leaves"
-  -- Wide fullRange? crossing a later bare CR must fall back to the safe narrow diagnostic.range before the CR.
+    unless (VersoRosetta.Internal.editorSemanticTokens crEnv).isEmpty do
+      Lean.throwError m!"surviving bare CR ({repr prefixCr}) emitted shifted semantic tokens"
+  -- Wide fullRange? crossing a later bare CR falls back to safe narrow range, and semantic tokens
+  -- before the bare CR are kept while tokens after the bare CR are suppressed.
   let crWideBuf := "alpha\n\rbeta\n"
   let crWideCtx : Lean.Elab.Command.Context := {
     fileName := "<cr-wide>", fileMap := Lean.FileMap.ofString crWideBuf, snap? := none, cancelTk? := none }
@@ -507,7 +597,10 @@ run_cmd do
     origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 2, 0⟩] }
   let crWideSnap : Rosetta.RequestSnapshot := {
     key := "wide", context := "demo", kind := .code, text := "alpha\nbeta"
-    languageId := "mock", tokens := .ok #[], queries := #[]
+    languageId := "mock", queries := #[]
+    tokens := .ok #[
+      { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := "keyword", modifiers := #[] },
+      { range := ⟨⟨1, 0⟩, ⟨1, 4⟩⟩, tokenType := "variable", modifiers := #[] }]
     diagnostics := #[{
       range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, fullRange? := some ⟨⟨0, 0⟩, ⟨1, 4⟩⟩
       severity? := some .error, message := "narrow safe diag" }] }
@@ -517,6 +610,10 @@ run_cmd do
   let crWideMsgs ← stCrWide.messages.toList.mapM fun m => return (m.pos, m.endPos, ← m.data.toString)
   unless crWideMsgs.any (fun (p, ep?, t) => p == ⟨1, 0⟩ && ep? == some ⟨1, 5⟩ && t.contains "narrow safe diag") do
     Lean.throwError m!"wide fullRange? crossing bare CR hid safe narrow diagnostic range: {repr crWideMsgs}"
+  let crWideToks := VersoRosetta.Internal.editorSemanticTokens stCrWide.env
+  unless crWideToks.size == 1 && crWideToks[0]?.any (fun t =>
+      t.range.start == ⟨0⟩ && t.range.stop == ⟨5⟩ && t.type == .keyword) do
+    Lean.throwError m!"bare CR semantic token boundary mismatch (expected only pre-CR keyword, got {crWideToks.size})"
 
 -- Live persistent-server editor mode: inert off/outside server, live lean --server projection,
 -- prefix memoization, warm edit updates, graceful errors, and clean teardown.
@@ -524,12 +621,12 @@ run_cmd do
   let env ← Lean.getEnv
   let baseOpts ← Lean.getOptions
   let elabOpts (opts : Lean.Options) (input : String) :
-      IO (Lean.MessageLog × Lean.Elab.InfoState) := do
+      IO (Lean.MessageLog × Lean.Elab.InfoState × Lean.Environment) := do
     let inputCtx := Lean.Parser.mkInputContext input "<live-test>"
     let cmdState := { Lean.Elab.Command.mkState env {} opts with
       infoState := { enabled := true } }
     let finalState ← Lean.Elab.IO.processCommands inputCtx {} cmdState
-    return (finalState.commandState.messages, finalState.commandState.infoState)
+    return (finalState.commandState.messages, finalState.commandState.infoState, finalState.commandState.env)
   let rec collectHovers (infoState : Lean.Elab.InfoState) :
       Lean.Elab.InfoTree → Array (Lean.Syntax × String) → Array (Lean.Syntax × String)
     | .context _ tree, acc => collectHovers infoState tree acc
@@ -570,13 +667,17 @@ run_cmd do
       ":::::::",
       ""]
     for opts in #[serverOpts, liveBatchOpts] do
-      let (msgs, _) ← elabOpts opts neverLaunched
+      let (msgs, _, inertEnv) ← elabOpts opts neverLaunched
       unless msgs.toList.isEmpty do
         let texts ← msgs.toList.mapM (·.data.toString)
         Lean.throwError m!"inert live mode emitted unexpected messages: {repr texts}"
+      unless (VersoRosetta.Internal.editorSemanticTokens inertEnv).isEmpty do
+        Lean.throwError "inert live mode emitted unexpected semantic tokens"
     -- Graceful warning (not fatal error) when live server fails to launch under inServer + rosetta.live:
     -- startup failure latches so two blocks emit exactly ONE warning mentioning the failing executable.
-    let (failMsgs, _) ← elabOpts liveServerOpts neverLaunched
+    let (failMsgs, _, failEnv) ← elabOpts liveServerOpts neverLaunched
+    unless (VersoRosetta.Internal.editorSemanticTokens failEnv).isEmpty do
+      Lean.throwError "failed live startup emitted unexpected semantic tokens"
     let failList ← failMsgs.toList.mapM fun m => return (m.severity, ← m.data.toString)
     let startupWarns := failList.filter fun (s, t) =>
       s == .warning && t.contains "[rosetta:never] live analysis failed:" && t.contains "/nonexistent/rosetta-never-spawn"
@@ -610,7 +711,7 @@ run_cmd do
         ""]
       -- First pass: type error in proof block + unknown ref + valid ref-step.
       let erroredDoc := mkDoc "def broken : Nat := \"oops\"" "missing_ident_xyz"
-      let (errMsgs, errInfo) ← elabOpts liveServerOpts erroredDoc
+      let (errMsgs, errInfo, _) ← elabOpts liveServerOpts erroredDoc
       let errList ← errMsgs.toList.mapM fun m => return (m.severity, m.pos, m.endPos, ← m.data.toString)
       -- Line 15 (0-based) = 1-based line 16: `def broken : Nat := "oops"` (col 20..26 is `"oops"`).
       unless errList.any (fun (s, p, ep?, t) =>
@@ -625,9 +726,9 @@ run_cmd do
       unless errHovers.any (fun (_, md) => md.contains "step (n : Nat) : Nat") do
         Lean.throwError m!"missing live Lean CustomHover for ref-step: {repr (errHovers.map (·.2))}"
 
-      -- Second pass (warm session edit): fix proof and ref-extra -> zero errors + myBox.val hover!
+      -- Second pass (warm session edit): fix proof and ref-extra -> zero errors + myBox.val hover + semantic tokens!
       let fixedDoc := mkDoc "theorem ex : myBox.val = 2 := rfl" "myBox.val"
-      let (okMsgs, okInfo) ← elabOpts liveServerOpts fixedDoc
+      let (okMsgs, okInfo, okEnv) ← elabOpts liveServerOpts fixedDoc
       unless okMsgs.toList.isEmpty do
         let texts ← okMsgs.toList.mapM (·.data.toString)
         Lean.throwError m!"fixed live Lean doc still emitted diagnostics: {repr texts}"
@@ -635,6 +736,17 @@ run_cmd do
       unless okHovers.any (fun (_, md) => md.contains "step (n : Nat) : Nat") &&
           okHovers.any (fun (_, md) => md.contains "Box.val") do
         Lean.throwError m!"missing live Lean CustomHover after edit: {repr (okHovers.map (·.2))}"
+      let okSemToks := VersoRosetta.Internal.editorSemanticTokens okEnv
+      let fixedIdx := Rosetta.SourceIndex.ofString fixedDoc
+      let hasLiveTok (line colStart colEnd : Nat) (kind : Lean.Lsp.SemanticTokenType) : Bool :=
+        match fixedIdx.byteRange? ⟨⟨line, colStart⟩, ⟨line, colEnd⟩⟩ with
+        | some (s, e) => okSemToks.any fun t => t.range.start == ⟨s⟩ && t.range.stop == ⟨e⟩ && t.type == kind
+        | none => false
+      -- Line 8: `structure Box where`, Line 10: `def step (n : Nat) : Nat := succ n`, Line 15: `theorem ex : myBox.val = 2 := rfl`.
+      unless hasLiveTok 8 0 9 .keyword && hasLiveTok 10 0 3 .keyword &&
+          hasLiveTok 10 10 11 .variable && hasLiveTok 10 33 34 .variable &&
+          hasLiveTok 15 0 7 .keyword && hasLiveTok 15 19 22 .property do
+        Lean.throwError m!"missing expected live Lean semantic tokens (total {okSemToks.size})"
       unless (← dir.readDir).isEmpty do
         Lean.throwError "live Lean scratch overlay wrote files into root directory"
       let leanClose? ← VersoRosetta.closeLiveSession "live-lean"
@@ -2645,6 +2757,135 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let exStripHtml ← IO.FS.readFile (exStripOut / "html-single/index.html")
   check (!exStripHtml.contains "https://docs.example/HOL/Nat#add_0")
     "re-enriching Block.lspSource without externalLink kept stale external URL"
+  -- End-to-end live Lean LSP semanticTokens/full, semanticTokens/range (including Rosetta before
+  -- native ```lean with mid-line ends, oversized UTF-16 columns, surrogate-interior bounds,
+  -- later-command projection onto an earlier line, native-only ranges), and didChange shift check.
+  IO.FS.withTempDir fun semTmp => do
+    let semRoot ← IO.FS.realPath semTmp
+    let versoRoot ← IO.FS.realPath "."
+    let mkManual (extraPrefix bodyLine : String) : String := String.intercalate "\n" [
+      "import VersoManual",
+      "import VersoRosetta",
+      "import RosettaProverProfiles",
+      "open Verso Verso.Doc Verso.Genre Verso.Genre.Manual Verso.Genre.Manual.InlineLean VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      s!"run_cmd VersoRosetta.registerLiveProfile \"e2e-semtok\" (Rosetta.ProverProfiles.leanProfile · \{",
+      s!"    client := \{ command := \"lean\", args := #[\"--server\"], root := {repr semRoot.toString}, timeoutMs := 60000 }",
+      "    document? := some \"_RosettaE2ESemTok.lean\"",
+      "    preamble := \"open Nat\" })",
+      "-- 😀 emoji marker",
+      "#docs (Genre.Manual) e2eDoc \"Live Semantic Tokens E2E\" :=",
+      ":::::::",
+      extraPrefix ++ "```lspCode \"defs\" (context := \"e2e-semtok\")",
+      "def step (n : Nat) : Nat := succ n",
+      bodyLine,
+      "```",
+      "",
+      "```lean",
+      "theorem nativeLean (k : Nat) : k = k := rfl",
+      "```",
+      ":::::::",
+      "run_cmd do",
+      "  let req : Request := { key := \"late-emoji\", context := \"e2e-semtok\", kind := .reference, text := \"😀\", origins := #[⟨\"authored:///<e2e>\", 9, 3⟩] }",
+      "  let snap : RequestSnapshot := { key := req.key, context := req.context, kind := req.kind, text := req.text, languageId := \"mock\", tokens := .ok #[{ range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, tokenType := \"macro\", modifiers := #[] }], diagnostics := #[], queries := #[] }",
+      "  projectSnapshotToEditor req snap (← Lean.getRef)",
+      ""]
+    let v1 := mkManual "" "theorem ok : True := by sorry"
+    let v2 := mkManual "Intro line.\n\n" "theorem ok : True := by trivial"
+    let client ← IO.ofExcept <| (← (Rosetta.Client.start {
+      command := "lake", args := #["env", "lean", "--server"], root := versoRoot.toString, timeoutMs := 60000 }).toBaseIO).mapError toString
+    try
+      let docUri := System.Uri.pathToUri (versoRoot / "examples/LiveLeanManual.lean")
+      let doc ← IO.ofExcept <| (← (client.openDocument docUri "lean4" v1).toBaseIO).mapError toString
+      -- Cold-start request before diagnostics finish must succeed (partial or full) without error,
+      -- and the refreshed full request after elaboration completes must contain all live tokens.
+      discard <| IO.ofExcept <| (← (doc.semanticTokens (timeoutMs := 60000)).toBaseIO).mapError toString
+      let diagEv ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics doc.toDocument 60000 none).toBaseIO).mapError toString
+      let full1 ← IO.ofExcept <| (← (doc.semanticTokens (timeoutMs := 60000)).toBaseIO).mapError toString
+      let hasSpan (spans : Array Rosetta.SemanticSpan) (line c0 c1 : Nat) (ty : String) : Bool :=
+        spans.any fun s => s.range == ⟨⟨line, c0⟩, ⟨line, c1⟩⟩ && s.tokenType == ty
+      let fmtSpans (spans : Array Rosetta.SemanticSpan) : String :=
+        String.intercalate ", " <| (spans.filter (·.range.start.line ≥ 9)).toList.map fun s =>
+          s!"({s.range.start.line}:{s.range.start.character}-{s.range.end.character} {s.tokenType})"
+      let fmtDiags (ds : Array Lsp.Diagnostic) : String :=
+        String.intercalate "; " <| ds.toList.map fun d => s!"L{d.range.start.line}: {d.message}"
+      -- Line 9: `-- 😀 emoji marker` (token projected by later `run_cmd` at UTF-16 cols 3..5)
+      -- Line 13: live ```lspCode `def step (n : Nat) : Nat := succ n`
+      -- Line 14: live ```lspCode `theorem ok : True := by sorry`
+      -- Line 18: native ```lean `theorem nativeLean (k : Nat) : k = k := rfl`
+      check (hasSpan full1 18 0 7 "keyword" && hasSpan full1 18 20 21 "variable")
+        s!"native ```lean semantic tokens disturbed by VersoRosetta handler; diags=[{fmtDiags diagEv.diagnostics}]"
+      check (hasSpan full1 9 3 5 "macro" && hasSpan full1 13 0 3 "keyword" &&
+          hasSpan full1 13 10 11 "variable" && hasSpan full1 13 33 34 "variable" &&
+          hasSpan full1 14 0 7 "keyword" && hasSpan full1 14 21 23 "keyword" &&
+          hasSpan full1 14 24 29 "leanSorryLike")
+        s!"missing live Rosetta semantic tokens in textDocument/semanticTokens/full; spans=[{fmtSpans full1}]; diags=[{fmtDiags diagEv.diagnostics}]"
+      let v1Lines := (v1.splitOn "\n").toArray
+      let clampPos (p : Lsp.Position) : Lsp.Position :=
+        let lineCount := max 1 v1Lines.size
+        if p.line ≥ lineCount then
+          let last := lineCount - 1
+          let s := v1Lines[last]?.getD ""
+          let len := s.foldl (init := 0) fun acc c => acc + if c.toNat ≥ 0x10000 then 2 else 1
+          ⟨last, len⟩
+        else
+          let s := v1Lines[p.line]?.getD ""
+          let len := s.foldl (init := 0) fun acc c => acc + if c.toNat ≥ 0x10000 then 2 else 1
+          ⟨p.line, min p.character len⟩
+      let expectedSlice (r : Lsp.Range) : Array Rosetta.SemanticSpan :=
+        let sPos := clampPos r.start
+        let ePos := clampPos r.end
+        if compare sPos ePos != .lt then #[]
+        else full1.filter fun s =>
+          compare s.range.start ePos == .lt && compare sPos s.range.end == .lt
+      -- Verify sub-line, multi-line, mid-line-end-into-native-lean, oversized-column,
+      -- reversed, surrogate-interior, later-command, and native-only ranges all match
+      -- the exact intersecting slice of `semanticTokens/full`.
+      for r in (#[
+          ⟨⟨13, 0⟩, ⟨15, 0⟩⟩,
+          ⟨⟨13, 1⟩, ⟨13, 2⟩⟩,
+          ⟨⟨13, 0⟩, ⟨13, 3⟩⟩,
+          ⟨⟨13, 3⟩, ⟨13, 10⟩⟩,
+          ⟨⟨13, 4⟩, ⟨13, 8⟩⟩,
+          ⟨⟨13, 2⟩, ⟨13, 11⟩⟩,
+          ⟨⟨13, 10⟩, ⟨13, 11⟩⟩,
+          ⟨⟨13, 2⟩, ⟨14, 10⟩⟩,
+          ⟨⟨13, 0⟩, ⟨13, 0⟩⟩,
+          -- Rosetta block before native ```lean ending mid-line inside native Lean (col 10):
+          ⟨⟨13, 0⟩, ⟨18, 10⟩⟩,
+          ⟨⟨13, 2⟩, ⟨18, 10⟩⟩,
+          -- Native-only ranges (full-line and narrow mid-line on fence line 12 and native ```lean line 18):
+          ⟨⟨18, 0⟩, ⟨19, 0⟩⟩,
+          ⟨⟨12, 4⟩, ⟨12, 5⟩⟩,
+          ⟨⟨18, 0⟩, ⟨18, 10⟩⟩,
+          -- Oversized UTF-16 columns on fence line 12 (before line 13 `def`), including
+          -- clamped ranges on lines with no Rosetta tokens (`(12,0)..(12,99)`, `(11,99)..(12,5)`, `(12,99)..(13,0)`):
+          ⟨⟨12, 0⟩, ⟨12, 99⟩⟩,
+          ⟨⟨11, 99⟩, ⟨12, 5⟩⟩,
+          ⟨⟨12, 99⟩, ⟨13, 0⟩⟩,
+          ⟨⟨12, 99⟩, ⟨12, 105⟩⟩,
+          ⟨⟨13, 0⟩, ⟨12, 99⟩⟩,
+          ⟨⟨12, 99⟩, ⟨13, 1⟩⟩,
+          -- Later-command projection onto earlier line 9 + surrogate-interior range on `😀` [3, 5):
+          ⟨⟨9, 0⟩, ⟨10, 0⟩⟩,
+          ⟨⟨9, 4⟩, ⟨9, 5⟩⟩] : Array Lsp.Range) do
+        let got ← IO.ofExcept <| (← (doc.semanticTokens (range? := some r) (timeoutMs := 60000)).toBaseIO).mapError toString
+        let want := expectedSlice r
+        let same := got.size == want.size && (got.zip want).all fun (a, b) =>
+          a.range == b.range && a.tokenType == b.tokenType && a.modifiers == b.modifiers
+        check same
+          s!"range ({r.start.line},{r.start.character})..({r.end.line},{r.end.character}) diverged from full slice:\n  got:  [{fmtSpans got}]\n  want: [{fmtSpans want}]"
+      let doc2 ← IO.ofExcept <| (← (doc.change v2).toBaseIO).mapError toString
+      let diagEv2 ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics doc2.toDocument 60000 none).toBaseIO).mapError toString
+      let full2 ← IO.ofExcept <| (← (doc2.semanticTokens (timeoutMs := 60000)).toBaseIO).mapError toString
+      -- Shifted +2 lines (15 and 16), and `sorry` replaced by `trivial` (no leanSorryLike).
+      check (hasSpan full2 15 0 3 "keyword" && hasSpan full2 15 10 11 "variable" &&
+          hasSpan full2 16 0 7 "keyword" && !full2.any (·.tokenType == "leanSorryLike") &&
+          !hasSpan full2 13 0 3 "keyword")
+        s!"live semantic tokens did not shift/update cleanly after didChange; spans=[{fmtSpans full2}]; diags=[{fmtDiags diagEv2.diagnostics}]"
+    finally
+      let report ← client.close
+      check report.complete s!"live semantic tokens LSP server close incomplete: {repr report.errors}"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

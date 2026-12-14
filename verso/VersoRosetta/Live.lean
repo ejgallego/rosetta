@@ -423,12 +423,13 @@ private def projectGeneratedErrors {m : Type → Type} [Monad m] [MonadLog m] [A
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
 registered for `request.context`, analyze the document's request prefix up to
 `request` in a persistent warm Rosetta session and project `request`'s
-diagnostics and hovers onto Lean's `MessageLog` and Verso's `CustomHover`
-`InfoTree`. When `checkProfile?` is supplied, it runs after resolving the
-profile and before client startup, prefix-cache lookup, or prefix recording;
-returning `.error msg` logs a warning at `fallbackRef` and returns early.
-Never fails document elaboration: cancellations return silently and other
-server errors emit a warning at `fallbackRef`. -/
+diagnostics, hovers, and semantic tokens onto Lean's `MessageLog`, Verso's
+`CustomHover` `InfoTree`, and the chained LSP semantic-token handlers. When
+`checkProfile?` is supplied, it runs after resolving the profile and before
+client startup, prefix-cache lookup, or prefix recording; returning `.error msg`
+logs a warning at `fallbackRef` and returns early. Never fails document
+elaboration: cancellations return silently and other server errors emit a
+warning at `fallbackRef`. -/
 def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]

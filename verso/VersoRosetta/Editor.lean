@@ -6,6 +6,8 @@ Author: Emilio J. Gallego Arias
 import Rosetta.Document
 import VersoRosetta.Sanitize
 import Verso.Hover
+import Verso.Doc.SemanticTokens
+import Verso.Doc.Lsp
 
 namespace VersoRosetta
 open Lean Lean.Elab Rosetta
@@ -79,16 +81,190 @@ private def authoredEndpointByteRange? (request : Request) (reqIndex fileIndex :
   guard (startByte ≤ stopByte)
   return (startByte, stopByte)
 
-/-- Project a sanitized `RequestSnapshot`'s diagnostics and hover queries onto
-Lean's `MessageLog` and Verso's `CustomHover` `InfoTree` at exact authored
-source spans. Silently returns without projecting if `snapshot` does not match
-`request` (`snapshot.matchesRequest request`). Falls back to `fallbackRef` if a
-diagnostic range cannot be mapped into the current buffer. Suppresses spans
-affected by a bare CR surviving in `FileMap.source` (where Lean's LF-only
-`FileMap` disagrees with LSP clients). Pass a reusable `EditorSourceIndex` when
-projecting multiple snapshots in the same buffer to avoid rescanning the file. -/
-def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m] [MonadInfoTree m]
-    [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
+private def semanticTokenTypeMap : Std.HashMap String Lsp.SemanticTokenType :=
+  Lsp.SemanticTokenType.names.foldl (init := {}) fun acc name =>
+    match (fromJson? (α := Lsp.SemanticTokenType) (toJson name)).toOption with
+    | some kind => acc.insert name kind
+    | none => acc
+
+private def semanticTokenModifierMap : Std.HashMap String Lsp.SemanticTokenModifier :=
+  Lsp.SemanticTokenModifier.names.foldl (init := {}) fun acc name =>
+    match (fromJson? (α := Lsp.SemanticTokenModifier) (toJson name)).toOption with
+    | some mod => acc.insert name mod
+    | none => acc
+
+private def toLeanSemanticTokenType? (name : String) : Option Lsp.SemanticTokenType :=
+  semanticTokenTypeMap[name]?
+
+private def toLeanSemanticTokenModifiers (names : Array String) : Lsp.SemanticTokenModifiers :=
+  names.foldl (init := {}) fun acc name =>
+    match semanticTokenModifierMap[name]? with
+    | some mod => acc ∪ {mod}
+    | none => acc
+
+private initialize editorSemanticTokensExt :
+    EnvExtension (PersistentArray Lean.Server.FileWorker.LeanSemanticToken) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+/-- Projected Rosetta semantic tokens recorded in `env` for the current buffer
+(non-persistent; never written to `.olean` files). -/
+def Internal.editorSemanticTokens (env : Environment) :
+    Array Lean.Server.FileWorker.LeanSemanticToken :=
+  (editorSemanticTokensExt.getState env).toArray
+
+private def rosettaSemanticTokensInRange (beginPos : String.Pos.Raw)
+    (endPos? : Option String.Pos.Raw) (env : Environment) :
+    Array Lean.Server.FileWorker.LeanSemanticToken :=
+  (editorSemanticTokensExt.getState env).foldl (init := #[]) fun acc tok =>
+    if beginPos ≤ tok.range.start && endPos?.all (tok.range.start < ·) then
+      acc.push tok
+    else acc
+
+private def filterSemanticTokensIntersecting (beginLsp endLsp : Lsp.Position)
+    (response : Lsp.SemanticTokens) : Lsp.SemanticTokens := Id.run do
+  let data := response.data
+  let mut out := Array.mkEmpty data.size
+  let mut inLine := 0
+  let mut inCol := 0
+  let mut outLine := 0
+  let mut outCol := 0
+  let mut i := 0
+  while h : i + 4 < data.size do
+    let dl := data[i]
+    let ds := data[i + 1]
+    let len := data[i + 2]
+    let ty := data[i + 3]
+    let mods := data[i + 4]
+    inLine := inLine + dl
+    inCol := if dl == 0 then inCol + ds else ds
+    let tokStart : Lsp.Position := ⟨inLine, inCol⟩
+    let tokEnd : Lsp.Position := ⟨inLine, inCol + len⟩
+    -- Single-line token `[tokStart, tokEnd)` intersects `[beginLsp, endLsp)` iff
+    -- `tokStart < endLsp` and `beginLsp < tokEnd`, preserving whole boundary tokens.
+    if compare tokStart endLsp == .lt && compare beginLsp tokEnd == .lt then
+      let outDl := inLine - outLine
+      let outDs := if outDl == 0 then inCol - outCol else inCol
+      out := out.push outDl |>.push outDs |>.push len |>.push ty |>.push mods
+      outLine := inLine
+      outCol := inCol
+    i := i + 5
+  return { response with data := out }
+
+private def lineContentBounds (text : FileMap) (line : Nat) : String.Pos.Raw × String.Pos.Raw :=
+  let lineCount := max 1 (text.positions.size - 1)
+  let l := min line (lineCount - 1)
+  let start := text.positions[l]?.getD 0
+  let rawEnd := text.positions[l + 1]?.getD text.source.rawEndPos
+  let contentEnd :=
+    if rawEnd > start && (rawEnd.prev text.source).get text.source == '\n' then
+      rawEnd.prev text.source
+    else rawEnd
+  (start, contentEnd)
+
+private def lineUtf16Length (text : FileMap) (line : Nat) : Nat := Id.run do
+  let (start, contentEnd) := lineContentBounds text line
+  let mut p := start
+  let mut utf16 := 0
+  while p < contentEnd do
+    let c := p.get text.source
+    utf16 := utf16 + (if c.toNat ≥ 0x10000 then 2 else 1)
+    p := p.next text.source
+  return utf16
+
+private def normalizeLspPos (text : FileMap) (pos : Lsp.Position) : Lsp.Position :=
+  let lineCount := max 1 (text.positions.size - 1)
+  if pos.line ≥ lineCount then
+    let last := lineCount - 1
+    ⟨last, lineUtf16Length text last⟩
+  else
+    ⟨pos.line, min pos.character (lineUtf16Length text pos.line)⟩
+
+private structure NormalizedSemanticRange where
+  beginLsp : Lsp.Position
+  endLsp : Lsp.Position
+  lineBeginPos : String.Pos.Raw
+  lineEndPos? : Option String.Pos.Raw
+  widenedRange : Lsp.Range
+  needsWiden : Bool
+  waitPos : String.Pos.Raw
+
+private def normalizeSemanticRange? (text : FileMap) (range : Lsp.Range) :
+    Option NormalizedSemanticRange :=
+  let beginLsp := normalizeLspPos text range.start
+  let endLsp := normalizeLspPos text range.end
+  if compare beginLsp endLsp != .lt then none
+  else
+    let lineCount := max 1 (text.positions.size - 1)
+    let lastLine :=
+      if endLsp.character == 0 && endLsp.line > beginLsp.line then endLsp.line - 1
+      else endLsp.line
+    let lineBeginPos := text.positions[beginLsp.line]?.getD 0
+    let lastLineLen := lineUtf16Length text lastLine
+    let (lineEndPos?, widenedEndLsp, waitPos) :=
+      if lastLine + 1 < lineCount then
+        let pos := text.positions[lastLine + 1]?.getD text.source.rawEndPos
+        (some pos, (⟨lastLine + 1, 0⟩ : Lsp.Position), pos)
+      else
+        (none, (⟨lastLine, lastLineLen⟩ : Lsp.Position), text.source.rawEndPos)
+    let widenedRange : Lsp.Range := { start := ⟨beginLsp.line, 0⟩, «end» := widenedEndLsp }
+    -- Widen whenever the original request does not already span the complete
+    -- affected lines (mid-line start, mid-line end, or oversized/past-EOF
+    -- coordinates) so the preceding Lean/Verso handler computes complete
+    -- overlapping tokens before Rosetta merges and filters.
+    let needsWiden := range != widenedRange
+    some { beginLsp, endLsp, lineBeginPos, lineEndPos?, widenedRange, needsWiden, waitPos }
+
+private def finalizeSemanticTokensRange (text : FileMap) (norm : NormalizedSemanticRange)
+    (toks : Array Lean.Server.FileWorker.LeanSemanticToken)
+    (lineWideResponse : Lsp.SemanticTokens) : Lsp.SemanticTokens :=
+  let merged :=
+    if toks.isEmpty then lineWideResponse
+    else Verso.Doc.addSemanticTokens text norm.lineBeginPos norm.lineEndPos? toks lineWideResponse
+  filterSemanticTokensIntersecting norm.beginLsp norm.endLsp merged
+
+/-- Merge projected Rosetta semantic tokens from `env` into a Lean/Verso LSP
+`SemanticTokens` response for a full document (`range? = none`) or a requested
+LSP range (`range? = some range`, where `response` covers the complete affected
+lines). Normalizes oversized/past-EOF UTF-16 coordinates against line bounds
+without rounding surrogate-interior columns, returns an empty response for
+empty or reversed normalized ranges, and returns `response` unchanged in O(1)
+when no Rosetta semantic tokens were recorded in `env` and the range did not
+require clamping/filtering. -/
+def Internal.addRosettaSemanticTokens (text : FileMap) (range? : Option Lsp.Range)
+    (env : Environment) (response : Lsp.SemanticTokens) : Lsp.SemanticTokens :=
+  match range? with
+  | none =>
+    if (editorSemanticTokensExt.getState env).isEmpty then response
+    else
+      let toks := (editorSemanticTokensExt.getState env).toArray
+      if toks.isEmpty then response
+      else Verso.Doc.addSemanticTokens text 0 none toks response
+  | some range =>
+    match normalizeSemanticRange? text range with
+    | none => { data := #[] }
+    | some norm =>
+      let toks :=
+        if (editorSemanticTokensExt.getState env).isEmpty then #[]
+        else rosettaSemanticTokensInRange norm.lineBeginPos norm.lineEndPos? env
+      if toks.isEmpty && !norm.needsWiden then response
+      else finalizeSemanticTokensRange text norm toks response
+
+/-- Project a sanitized `RequestSnapshot`'s diagnostics, hover queries, and
+semantic tokens onto Lean's `MessageLog`, Verso's `CustomHover` `InfoTree`, and
+the chained LSP semantic-token handler at exact authored source spans.
+
+Preconditions: `request.origins` must refer to the current `FileMap` buffer,
+and any supplied `sourceIndex?` must have been constructed from the same
+`FileMap.source`. Silently returns without projecting if `snapshot` does not
+match `request` (`snapshot.matchesRequest request`). Falls back to `fallbackRef`
+if a diagnostic range cannot be mapped into the current buffer. Suppresses
+spans affected by a bare CR surviving in `FileMap.source` (where Lean's LF-only
+`FileMap` disagrees with LSP clients). Semantic tokens are stored in a
+non-persistent, branch-local `EnvExtension` (`asyncMode := .local`). Pass a
+reusable `EditorSourceIndex` when projecting multiple snapshots in the same
+buffer to avoid rescanning the file. -/
+def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
+    [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
     (request : Request) (snapshot : RequestSnapshot) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none) : m Unit := do
   unless snapshot.matchesRequest request do return ()
@@ -126,5 +302,100 @@ def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m] [Mona
         let some (startByte, stopByte) := fileIndex.byteRange? loc.range | continue
         if startByte < stopByte && !isAfterCR firstCR? stopByte then
           Verso.Hover.addCustomHover (syntheticSpanStx startByte stopByte) (.markdown md)
+    if let .ok spans := snapshot.tokens then
+      let mut projectedTokens : Array Lean.Server.FileWorker.LeanSemanticToken := #[]
+      for span in spans do
+        let some tokenType := toLeanSemanticTokenType? span.tokenType | continue
+        let modifiers := toLeanSemanticTokenModifiers span.modifiers
+        let .ok locations := request.authoredLocations span.range (some reqIndex) | continue
+        for loc in locations do
+          let some (startByte, stopByte) := fileIndex.byteRange? loc.range | continue
+          if startByte < stopByte && !isAfterCR firstCR? stopByte then
+            projectedTokens := projectedTokens.push {
+              range := ⟨⟨startByte⟩, ⟨stopByte⟩⟩
+              type := tokenType
+              modifiers }
+      if !projectedTokens.isEmpty then
+        modifyEnv fun env =>
+          let cur := editorSemanticTokensExt.getState env
+          editorSemanticTokensExt.setState env (projectedTokens.foldl PersistentArray.push cur)
+
+private def handleSemanticTokensFull (_ : Lsp.SemanticTokensParams)
+    (prev : Server.LspResponse Lsp.SemanticTokens)
+    (st : Server.FileWorker.SemanticTokensState) :
+    Server.RequestM (Server.LspResponse Lsp.SemanticTokens × Server.FileWorker.SemanticTokensState) := do
+  Server.RequestM.checkCancelled
+  let doc ← Server.RequestM.readDoc
+  let (snaps, _, _) ← doc.cmdSnaps.getFinishedPrefix
+  let response := match snaps.getLast? with
+    | none => prev.response
+    | some snap => Internal.addRosettaSemanticTokens doc.meta.text none snap.env prev.response
+  return ({ prev with response }, st)
+
+private def decodeSerializedSemanticTokens (raw : Server.SerializedLspResponse) :
+    Except Server.RequestError Lsp.SemanticTokens := do
+  let response ←
+    match raw.response? with
+    | none =>
+      Json.parse raw.serialized |>.mapError fun e =>
+        .internalError s!"Failed to parse original LSP response JSON for `textDocument/semanticTokens/range`: {e}"
+    | some response => pure response
+  FromJson.fromJson? response |>.mapError fun e =>
+    .internalError s!"Failed to parse original LSP response for `textDocument/semanticTokens/range`: {e}"
+
+private def latestSnapshot? (snaps finishedSnaps : List Server.Snapshots.Snapshot) :
+    Option Server.Snapshots.Snapshot :=
+  match snaps.getLast?, finishedSnaps.getLast? with
+  | some s1, some s2 => if s2.endPos ≥ s1.endPos then some s2 else some s1
+  | some s1, none => some s1
+  | none, some s2 => some s2
+  | none, none => none
+
+private def handleSemanticTokensRange (prevRangeHandler? : Option Server.RequestHandler)
+    (p : Lsp.SemanticTokensRangeParams) (prev : Server.RequestTask Lsp.SemanticTokens) :
+    Server.RequestM (Server.RequestTask Lsp.SemanticTokens) := do
+  let doc ← Server.RequestM.readDoc
+  let text := doc.meta.text
+  match normalizeSemanticRange? text p.range with
+  | none =>
+    Server.RequestM.bindRequestTaskCheap prev fun _ => do
+      Server.RequestM.checkCancelled
+      return Server.ServerTask.pure (.ok { data := #[] })
+  | some norm =>
+    Server.RequestM.bindRequestTaskCheap prev fun prevResp => do
+      let snaps := doc.cmdSnaps.waitUntil (·.endPos ≥ norm.waitPos)
+      Server.RequestM.bindTaskCostly snaps fun (snaps, _) => do
+        Server.RequestM.checkCancelled
+        let (finishedSnaps, _, _) ← doc.cmdSnaps.getFinishedPrefix
+        let toks := match latestSnapshot? snaps finishedSnaps with
+          | none => #[]
+          | some snap =>
+            if (editorSemanticTokensExt.getState snap.env).isEmpty then #[]
+            else rosettaSemanticTokensInRange norm.lineBeginPos norm.lineEndPos? snap.env
+        if toks.isEmpty && !norm.needsWiden then
+          return Server.ServerTask.pure (.ok prevResp)
+        -- When the request does not already span the complete affected lines
+        -- (mid-line start, mid-line end, or clamped oversized/past-EOF bounds),
+        -- re-query the preceding handler over `norm.widenedRange` so native
+        -- tokens starting earlier or later on those lines split `markupCodeBlock`
+        -- accurately (and oversized columns cannot leak tokens from subsequent
+        -- lines) before merging Rosetta tokens and filtering to `[beginLsp, endLsp)`.
+        if norm.needsWiden then
+          if let some prevHandler := prevRangeHandler? then
+            let widened : Lsp.SemanticTokensRangeParams := { p with range := norm.widenedRange }
+            let wideTask ← prevHandler.handle (toJson widened)
+            return ← Server.RequestM.mapRequestTaskCostly wideTask fun raw => do
+              Server.RequestM.checkCancelled
+              let wideResp ← EIO.ofExcept (decodeSerializedSemanticTokens raw)
+              return finalizeSemanticTokensRange text norm toks wideResp
+        return Server.ServerTask.pure (.ok (finalizeSemanticTokensRange text norm toks prevResp))
+
+initialize
+  let prevRangeHandler? ← Server.lookupLspRequestHandler "textDocument/semanticTokens/range"
+  Server.chainLspRequestHandler "textDocument/semanticTokens/range"
+    Lsp.SemanticTokensRangeParams Lsp.SemanticTokens (handleSemanticTokensRange prevRangeHandler?)
+  Server.chainStatefulLspRequestHandler "textDocument/semanticTokens/full"
+    Lsp.SemanticTokensParams Lsp.SemanticTokens Server.FileWorker.SemanticTokensState
+    handleSemanticTokensFull (fun _ => pure ())
 
 end VersoRosetta
