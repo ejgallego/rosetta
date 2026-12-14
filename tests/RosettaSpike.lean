@@ -83,6 +83,37 @@ private def pureChecks : IO Unit := do
   let eof ← IO.ofExcept <| seam.mapRange (range 0 3 0 3)
   check (eof.locations.size == 1 && eof.locations[0]!.uri == "end")
     "an EOF point lost its final empty source segment"
+  -- Inverse `Projection.projectPosition?` maps source positions forward into composed text.
+  check (projection.projectPosition? "source" ⟨0, 0⟩ == some ⟨1, 0⟩)
+    "projectPosition? missed start of emoji piece"
+  check (projection.projectPosition? "source" ⟨0, 2⟩ == some ⟨1, 2⟩)
+    "projectPosition? shifted UTF-16 offset after emoji"
+  check (projection.projectPosition? "source" ⟨0, 7⟩ == some ⟨1, 7⟩)
+    "projectPosition? missed exact end of piece"
+  check ((projection.projectPosition? "source" ⟨0, 1⟩).isNone)
+    "projectPosition? accepted surrogate-interior UTF-16 offset"
+  check ((projection.projectPosition? "source" ⟨0, 8⟩).isNone)
+    "projectPosition? accepted column beyond piece end"
+  check ((projection.projectPosition? "source-two" ⟨1, 1⟩).isNone)
+    "projectPosition? accepted position before slice start"
+  check (projection.projectPosition? "source-two" ⟨1, 2⟩ == some ⟨2, 0⟩ &&
+      projection.projectPosition? "source-two" ⟨1, 5⟩ == some ⟨2, 3⟩ &&
+      projection.projectPosition? "source-two" ⟨1, 6⟩ == some ⟨2, 4⟩)
+    "projectPosition? failed on sliced second piece"
+  check ((projection.projectPosition? "missing" ⟨0, 0⟩).isNone)
+    "projectPosition? accepted unknown URI"
+  -- Shared boundary across adjacent slices of the same URI prefers the following piece (matching mapRange).
+  let splitSrc := SourceIndex.ofString "abcd"
+  let splitProj ← IO.ofExcept <| compose #[
+    .source { uri := "u", source := splitSrc, range := range 0 0 0 2 },
+    .generated "\n  ",
+    .source { uri := "u", source := splitSrc, range := range 0 2 0 4 }]
+  check (splitProj.projectPosition? "u" ⟨0, 1⟩ == some ⟨0, 1⟩ &&
+      splitProj.projectPosition? "u" ⟨0, 2⟩ == some ⟨1, 2⟩ &&
+      splitProj.projectPosition? "u" ⟨0, 4⟩ == some ⟨1, 4⟩)
+    "projectPosition? failed shared-boundary precedence across adjacent pieces"
+  check (empty.projectPosition? "empty-source" ⟨0, 0⟩ == some ⟨0, 0⟩)
+    "projectPosition? failed on empty source segment"
   let targetRange := range 1 0 3 0
   let selection := range 1 4 1 8
   let targets ← IO.ofExcept <| definitionTargets <| .arr #[
@@ -2952,26 +2983,44 @@ private def leanProfileChecks : EIO ClientError Unit :=
       let persistentProfile ← leanProfile "lean" {
         client := baseClient, readinessTimeoutMs := 60000
         document? := some "Persistent.lean", preamble := "open Nat" }
-      let b1 ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
+      let (b1, active1?) ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
       let some doc1 ← slot.get | throw (.protocol "analyzeWithDocument did not populate ownedRef")
+      let some active1 := active1? | throw (.protocol "analyzeWithDocument did not return ActiveAnalysis")
+      check (active1.document.uri == doc1.uri && active1.document.version == doc1.version)
+        "ActiveAnalysis document handle did not match admitted OwnedDocument"
       check (b1.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
         "first analyzeWithDocument version mismatch"
+      -- On-demand ActiveAnalysis.hover queries top-level constants even when maxQueriesPerCodeBlock := 0.
+      let hoverNat? ← active1.hover defs.key ⟨3, 14⟩ 60000
+      let hoverSucc? ← active1.hover defs.key ⟨3, 29⟩ 60000
+      check (hoverNat?.any (fun h => h.text.contains "Nat") &&
+          hoverSucc?.any (fun h => h.text.contains "succ"))
+        "ActiveAnalysis.hover did not return hover for top-level constants Nat / succ"
+      check ((← active1.hover "missing" ⟨0, 0⟩ 60000).isNone)
+        "ActiveAnalysis.hover returned hover for unknown request key"
       -- Unchanged text reuses the exact same admitted version (0 didChange).
-      let b1Again ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
+      let (b1Again, active1Again?) ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
       let some doc1Again ← slot.get | throw (.protocol "analyzeWithDocument cleared ownedRef unexpectedly")
       check (doc1Again.version == doc1.version &&
+          active1Again?.any (fun a => a.document.version == doc1.version) &&
           b1Again.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
         "unchanged analyzeWithDocument did not reuse admitted document version"
       -- Appending a block updates in place via didChange (same URI, strictly newer version).
-      let b2 ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+      let (b2, active2?) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
       let some doc2 ← slot.get | throw (.protocol "analyzeWithDocument lost ownedRef on change")
+      let some active2 := active2? | throw (.protocol "second analyzeWithDocument did not return ActiveAnalysis")
       let b2Step ← EIO.ofExcept <| (b2.find refStep).mapError ClientError.invalidInput
       check (doc2.uri == doc1.uri && doc2.version > doc1.version &&
+          active2.document.version == doc2.version &&
           b2Step.queries[0]?.any (fun q => q.localTargets == #["defs"]))
         "analyzeWithDocument did not update persistent overlay via didChange"
+      -- Prior ActiveAnalysis handle is rejected with staleDocument once the overlay advances.
+      check (← failsWith (active1.hover defs.key ⟨3, 14⟩ 60000)
+        (fun error => error matches .staleDocument _ _ _))
+        "superseded ActiveAnalysis.hover did not reject stale document version"
       -- Focused query with default includeDefinitions := true preserves LSP definitions while filtering
       -- bundle-localTargets to snapshots present in the returned bundle (passes Bundle.validate).
-      let bFocusDef ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+      let (bFocusDef, _) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
         {} (focusKey? := some refStep.key)
       check (bFocusDef.requests.size == 1 && bFocusDef.requests[0]?.any (fun s =>
           s.key == refStep.key &&
@@ -2981,7 +3030,7 @@ private def leanProfileChecks : EIO ClientError Unit :=
             q.localTargets.isEmpty)))
         "focused analyzeWithDocument with default definitions did not preserve definitions / filter localTargets"
       -- Focused query + includeDefinitions := false returns only the focused snapshot and skips definition RPCs.
-      let bFocus ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
+      let (bFocus, _) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
         { includeDefinitions := false } (focusKey? := some refStep.key)
       check (bFocus.requests.size == 1 && bFocus.requests[0]?.any (fun s =>
           s.key == refStep.key &&

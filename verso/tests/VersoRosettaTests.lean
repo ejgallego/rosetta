@@ -576,6 +576,36 @@ run_cmd do
     (some ⟨⟨36, 0⟩, ⟨36, 99⟩⟩) editorEnv { data := #[36, 0, 5, codeBlockTy, 0, 1, 0, 7, codeBlockTy, 0] }
   unless decodeSemToks mergedClampedNoRosetta.data == #[(36, 0, 5, codeBlockTy, 0)] do
     Lean.throwError m!"clamped range without Rosetta tokens leaked later lines: {repr (decodeSemToks mergedClampedNoRosetta.data)}"
+  -- Authored-to-request-local cursor mapping (`Internal.authoredToRequestPosition?`).
+  let invSource := "-- header\n    ```lspCode\n    😀def foo := 1\n    ```\n"
+  let invFileMap := Lean.FileMap.ofString invSource
+  let invReq : Rosetta.Request := {
+    key := "inv", context := "c", kind := .code, text := "😀def foo := 1\n"
+    origins := #[⟨"authored:///<inv>", 2, 4⟩, ⟨"authored:///<inv>", 3, 4⟩] }
+  let invRef : Rosetta.Request := {
+    key := "inv-ref", context := "c", kind := .reference, text := "foo"
+    origins := #[⟨"authored:///<inv>", 0, 3⟩] }
+  unless VersoRosetta.Internal.authoredToRequestPosition? invFileMap invReq ⟨2, 4⟩ == some ⟨0, 0⟩ &&
+      VersoRosetta.Internal.authoredToRequestPosition? invFileMap invReq ⟨2, 6⟩ == some ⟨0, 2⟩ &&
+      VersoRosetta.Internal.authoredToRequestPosition? invFileMap invReq ⟨2, 17⟩ == some ⟨0, 13⟩ do
+    Lean.throwError "authoredToRequestPosition? failed on valid indented Unicode code line"
+  -- Reject leading indentation, opening fence, closing fence (empty trailing line), line end, surrogate interior, OOB.
+  for badPos in (#[⟨1, 4⟩, ⟨2, 3⟩, ⟨2, 5⟩, ⟨2, 18⟩, ⟨2, 99⟩, ⟨3, 4⟩, ⟨9, 0⟩] : Array Lean.Lsp.Position) do
+    unless (VersoRosetta.Internal.authoredToRequestPosition? invFileMap invReq badPos).isNone do
+      Lean.throwError m!"authoredToRequestPosition? accepted invalid position {repr badPos}"
+  -- Inline reference rejects delimiter before start and closing backtick at `origin.character + len`.
+  unless VersoRosetta.Internal.authoredToRequestPosition? invFileMap invRef ⟨0, 3⟩ == some ⟨0, 0⟩ &&
+      VersoRosetta.Internal.authoredToRequestPosition? invFileMap invRef ⟨0, 5⟩ == some ⟨0, 2⟩ &&
+      (VersoRosetta.Internal.authoredToRequestPosition? invFileMap invRef ⟨0, 2⟩).isNone &&
+      (VersoRosetta.Internal.authoredToRequestPosition? invFileMap invRef ⟨0, 6⟩).isNone do
+    Lean.throwError "authoredToRequestPosition? failed inline reference boundary checks"
+  -- Surviving bare CR suppresses authored-to-request cursor mapping at or after the CR.
+  let crFileMap := Lean.FileMap.ofString "-- before\rcr\n    😀def foo := 1\n"
+  let crReq : Rosetta.Request := {
+    key := "cr-inv", context := "c", kind := .code, text := "😀def foo := 1\n"
+    origins := #[⟨"authored:///<cr>", 1, 4⟩, ⟨"authored:///<cr>", 2, 4⟩] }
+  unless (VersoRosetta.Internal.authoredToRequestPosition? crFileMap crReq ⟨1, 6⟩).isNone do
+    Lean.throwError "authoredToRequestPosition? accepted position after surviving bare CR"
   -- Surviving bare CR in FileMap.source suppresses affected spans (diagnostics, CustomHover, and semantic tokens).
   for prefixCr in #["-- before\rcr\n", "-- before\r\r\n-- cr\n"] do
     let (crMsgs, crInfo, crEnv) ← elabWithInfo (prefixCr ++ editorFixture)
@@ -769,7 +799,7 @@ run_cmd do
               (Rosetta.ProverProfiles.leanProfile "cancel-cache" {
                 client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
                 document? := some "CancelCache.lean" })
-              { cancel? := some cancel, maxQueriesPerCodeBlock := 0 }
+              { cancel? := some cancel }
           let req : Rosetta.Request := {
             key := "k1", context := "cancel-cache", kind := .code
             text := "def broken : Nat := \"oops\"\n"
@@ -854,7 +884,7 @@ run_cmd do
         origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
       let actWs : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveContext "ws-switch" <|
-          LiveContextConfig.ofProfile (mkMockProfile "ws-switch" #[]) { maxQueriesPerCodeBlock := 0 }
+          LiveContextConfig.ofProfile (mkMockProfile "ws-switch" #[])
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "ws-switch") Lean.Syntax.missing
         rootRef.set dirB
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "ws-switch") Lean.Syntax.missing
@@ -868,7 +898,6 @@ run_cmd do
       let actRecover : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveContext "proto-recover" <|
           LiveContextConfig.ofProfile (mkMockProfile "proto-recover" #[("BAD_ONCE", some "1")])
-            { maxQueriesPerCodeBlock := 0 }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "proto-recover") Lean.Syntax.missing
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "proto-recover") Lean.Syntax.missing
       let (_, stRec) ← (actRecover.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
@@ -891,8 +920,7 @@ run_cmd do
             let p ← Rosetta.ProverProfiles.leanProfile "preamble-switch" {
               client := { command := "lean", args := #["--server"], root := dirA, timeoutMs := 60000 }
               document? := some "PreambleSwitch.lean", preamble := pre }
-            return (p, some pre)
-          options := { maxQueriesPerCodeBlock := 0 } }
+            return (p, some pre) }
       let (_, stRegPre) ← (regPreamble.run leanCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let (_, stPre1) ← ((Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest consumerReq Lean.Syntax.missing).run leanCmdCtx).run
@@ -972,8 +1000,7 @@ run_cmd do
                 recoveredTexts.modify (·.push t)
                 discard <| doc.request "textDocument/diagnostic"
                   (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-                return { coverage := "mock", diagnostics := #[] } }, some "")
-          options := { maxQueriesPerCodeBlock := 0 } }
+                return { coverage := "mock", diagnostics := #[] } }, some "") }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest (leakReq "leak-replace-active" "b1" "def first := 1\n") Lean.Syntax.missing
         leakRoot1.set dirB
@@ -1005,6 +1032,58 @@ run_cmd do
           Lean.throwError m!"recovered overlay blocks out of order: {repr recovered}"
       | _, _, _ =>
         Lean.throwError m!"recovered overlay omitted block(s) after uncancelled cleanup failure: {repr recovered}"
+      -- (f1b) Post-admission `matchesConfig` failure (e.g. root with embedded NUL throwing during
+      -- canonicalization) logs a warning AND retains block 2 in `livePrefixExt` so block 3 recovers
+      -- with all three blocks in order.
+      let cfgRootRef ← IO.mkRef dirA
+      let cfgOverlays ← IO.mkRef (#[] : Array String)
+      let passMockCheck : Rosetta.ContextProfile → Except String Unit := fun p =>
+        if p.languageId == "mock" then .ok () else .error s!"unexpected language {p.languageId}"
+      let actCfgFail : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "matches-config-recover" {
+          resolve := do
+            let root ← cfgRootRef.get
+            return ({
+              key := "matches-config-recover", languageId := "mock"
+              client := { command := "python3", args := #[mockScript.toString], root, timeoutMs := 5000 }
+              overlay := Rosetta.AnalysisOverlay.static "Doc.mock"
+              collectDiagnostics := fun doc cancel? => do
+                let t ← doc.text
+                cfgOverlays.modify (·.push t)
+                discard <| doc.request "textDocument/diagnostic"
+                  (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
+                return { coverage := "mock", diagnostics := #[] } }, some "") }
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (leakReq "matches-config-recover" "b1" "first\n")
+            Lean.Syntax.missing (checkProfile? := some passMockCheck)
+        cfgRootRef.set (System.FilePath.mk "ws\x00bad")
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (leakReq "matches-config-recover" "b2" "second\n")
+            Lean.Syntax.missing (checkProfile? := some passMockCheck)
+        cfgRootRef.set dirA
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (leakReq "matches-config-recover" "b3" "third\n")
+            Lean.Syntax.missing (checkProfile? := some passMockCheck)
+      let (_, stCfgFail) ← try
+          (actCfgFail.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+        finally
+          discard <| VersoRosetta.closeLiveSession "matches-config-recover"
+      let cfgFailMsgs ← stCfgFail.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless cfgFailMsgs.any (fun (s, t) => s == .warning && t.contains "live analysis failed:") do
+        Lean.throwError m!"post-admission matchesConfig failure did not emit warning: {repr cfgFailMsgs}"
+      let cfgSeen ← cfgOverlays.get
+      unless cfgSeen.size == 2 do
+        Lean.throwError m!"expected 2 analyzed overlays for matchesConfig recovery (b1 and b3), got {cfgSeen.size}: {repr cfgSeen}"
+      let cfgRecovered := cfgSeen[1]!
+      let idxIn (haystack needle : String) : Option Nat :=
+        (haystack.splitOn needle).head?.bind fun prefixPart =>
+          if prefixPart.length < haystack.length then some prefixPart.length else none
+      match idxIn cfgRecovered "first\n", idxIn cfgRecovered "second\n", idxIn cfgRecovered "third\n" with
+      | some i1, some i2, some i3 =>
+        unless i1 < i2 && i2 < i3 do
+          Lean.throwError m!"matchesConfig recovered overlay blocks out of order: {repr cfgRecovered}"
+      | _, _, _ =>
+        Lean.throwError m!"matchesConfig recovered overlay omitted block(s): {repr cfgSeen}"
       -- (f2) Cancelled cleanup failure during replacement still surfaces the cleanup warning.
       let leakRootRef ← IO.mkRef dirA
       let leakCancel ← Std.CancellationToken.new
@@ -1029,7 +1108,7 @@ run_cmd do
                 discard <| doc.request "textDocument/diagnostic"
                   (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
                 return { coverage := "mock", diagnostics := #[] } }, some "")
-          options := { cancel? := some leakCancel, maxQueriesPerCodeBlock := 0 } }
+          options := { cancel? := some leakCancel } }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "leak-replace") Lean.Syntax.missing
         leakRootRef.set dirB
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "leak-replace") Lean.Syntax.missing
@@ -1051,7 +1130,7 @@ run_cmd do
           resolve := do
             lateCancel.cancel
             throw <| Rosetta.ClientError.invalidInput "late provider error"
-          options := { cancel? := some lateCancel, maxQueriesPerCodeBlock := 0 } }
+          options := { cancel? := some lateCancel } }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "late-cancel") Lean.Syntax.missing
       let (_, stLate) ← (actLateCancel.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       unless stLate.messages.toList.isEmpty do
@@ -1082,7 +1161,7 @@ run_cmd do
       -- Register ONCE and reuse that single registration across both edits.
       let regIsa : Lean.Elab.Command.CommandElabM Unit :=
         VersoRosetta.registerLiveContext "isa-live" <|
-          LiveContextConfig.ofProfile isaProfile { maxQueriesPerCodeBlock := 0 }
+          LiveContextConfig.ofProfile isaProfile
       let (_, stRegIsa) ← (regIsa.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let runOne (r : Rosetta.Request) : Lean.Elab.Command.CommandElabM (List String) := do
         let act : Lean.Elab.Command.CommandElabM Unit :=
@@ -1108,7 +1187,7 @@ run_cmd do
       let actCoreReg : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveProfile "core-cancel" (Rosetta.ProverProfiles.leanProfile · {
           client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
-          document? := some "_CoreCancel.lean" }) { maxQueriesPerCodeBlock := 0 }
+          document? := some "_CoreCancel.lean" })
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest okReq Lean.Syntax.missing
       let (_, stCoreWarm) ← (actCoreReg.run coreCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       unless stCoreWarm.messages.toList.isEmpty do
@@ -1145,7 +1224,6 @@ run_cmd do
                   throw <| Rosetta.ClientError.cancelled "mid-core"
               IO.sleep 5
             throw <| Rosetta.ClientError.deadline "coreTk.onSet did not cancel bridged token" })
-          { maxQueriesPerCodeBlock := 0 }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with context := "mid-core-cancel" } Lean.Syntax.missing
       let (_, stMidCore) ← (actMidCore.run midCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
@@ -1173,7 +1251,7 @@ run_cmd do
                     throw <| Rosetta.ClientError.cancelled "dual-user"
                 IO.sleep 5
               throw <| Rosetta.ClientError.deadline "dual-token Selectable.one did not cancel bridged token" })
-            { cancel? := some userTk2, maxQueriesPerCodeBlock := 0 }
+            { cancel? := some userTk2 }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with context := "dual-cancel" } Lean.Syntax.missing
       let (_, stDual) ← (actDual.run dualCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
@@ -1190,7 +1268,7 @@ run_cmd do
           VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "latch-rec", text := "def latchVal : Nat := 42\n" } Lean.Syntax.missing
         VersoRosetta.registerLiveProfile "latch-rec" (Rosetta.ProverProfiles.leanProfile · {
           client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
-          document? := some "_LatchRec.lean" }) { maxQueriesPerCodeBlock := 0 }
+          document? := some "_LatchRec.lean" })
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with key := "b3", context := "latch-rec", text := "def bad : String := latchVal\n" } Lean.Syntax.missing
       let (_, stLatch) ← (actRecoverLatch.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
@@ -1280,6 +1358,125 @@ run_cmd do
       -- Exactly 2 hovers total (1 for r1 on pass 1, 1 for r2 on pass 2) and 0 definitions.
       unless rpcLines.length == 2 && rpcLines.all (·.contains "textDocument/hover") do
         Lean.throwError m!"live mode sent redundant hover or definition RPCs: {repr rpcLines}"
+      -- Live options (`LiveAnalysisOptions`, whether omitted or with partial overrides like
+      -- `{ requestTimeoutMs? := some 2000 }`) always send ZERO speculative hover/definition RPCs
+      -- for multi-identifier `.code` blocks.
+      let codeCountLog := dir / "code_rpc_counts.jsonl"
+      let codeCountProfile (k : String) : EIO Rosetta.ClientError Rosetta.ContextProfile := pure {
+        key := k, languageId := "mock"
+        client := { command := "python3", args := #[countMock.toString], root := dir
+                    env := #[("ROSETTA_COUNT_LOG", some codeCountLog.toString)], timeoutMs := 5000 }
+        overlay := Rosetta.AnalysisOverlay.static "CodeCount.mock"
+        collectDiagnostics := fun doc cancel? => do
+          discard <| doc.request "textDocument/diagnostic"
+            (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
+          return {
+            coverage := "mock", diagnostics := #[]
+            tokens? := some (.ok #[
+              { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := "function", modifiers := #[] },
+              { range := ⟨⟨0, 6⟩, ⟨0, 10⟩⟩, tokenType := "variable", modifiers := #[] },
+              { range := ⟨⟨0, 11⟩, ⟨0, 16⟩⟩, tokenType := "type", modifiers := #[] }]) } }
+      let fCode : Rosetta.Request := {
+        key := "c1", context := "code-no-eager", kind := .code, text := "alpha beta gamma\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let fCodeTimeout : Rosetta.Request := {
+        key := "c1", context := "code-timeout-only", kind := .code, text := "alpha beta gamma\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let actCodeZero : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveProfile "code-no-eager" codeCountProfile
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest fCode Lean.Syntax.missing
+        VersoRosetta.registerLiveProfile "code-timeout-only" codeCountProfile { requestTimeoutMs? := some 2000 }
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest fCodeTimeout Lean.Syntax.missing
+      let (_, stCodeZero) ← (actCodeZero.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      unless stCodeZero.messages.toList.isEmpty do
+        Lean.throwError m!"code-no-eager emitted unexpected messages: {repr (← stCodeZero.messages.toList.mapM (·.data.toString))}"
+      let mut codeRpcLines : List String := []
+      if ← codeCountLog.pathExists then
+        codeRpcLines := (← IO.FS.readFile codeCountLog).splitOn "\n" |>.filter (!·.isEmpty)
+      unless codeRpcLines.isEmpty do
+        Lean.throwError m!"live mode (omitted or timeout-only LiveAnalysisOptions) sent speculative code-block RPCs: {repr codeRpcLines}"
+      -- Language switch on the same context (both static re-registration and dynamic `resolve`,
+      -- including after a latched startup failure) must reset `livePrefixExt` so prior-language
+      -- requests are never mixed into the new language's overlay.
+      let rustLikeReq : Rosetta.Request := {
+        key := "card1", context := "lang-switch", kind := .code, text := "fn rust_only() -> u32 { 1 }\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let leanCardReq : Rosetta.Request := {
+        key := "card2", context := "lang-switch", kind := .code, text := "def okLean : Nat := 1\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let actStaticLangSwitch : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveProfile "lang-switch" focusProfile
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest rustLikeReq Lean.Syntax.missing
+            (checkProfile? := some fun p => if p.languageId == "mock" then .ok () else .error "expected mock")
+        VersoRosetta.registerLiveProfile "lang-switch" (Rosetta.ProverProfiles.leanProfile · {
+          client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
+          document? := some "_LangSwitchStatic.lean" })
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest leanCardReq Lean.Syntax.missing
+            (checkProfile? := some fun p => if p.languageId == "lean4" then .ok () else .error "expected lean4")
+      let (_, stStaticSwitch) ← (actStaticLangSwitch.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      unless stStaticSwitch.messages.toList.isEmpty do
+        Lean.throwError m!"static language switch leaked prior-language prefix: {repr (← stStaticSwitch.messages.toList.mapM (·.data.toString))}"
+      let dynLangRef ← IO.mkRef "mock"
+      let actDynLangSwitch : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "dyn-lang-switch" {
+          resolve := do
+            let lang ← dynLangRef.get
+            if lang == "mock" then
+              return (← focusProfile "dyn-lang-switch", some "mock")
+            else
+              let p ← Rosetta.ProverProfiles.leanProfile "dyn-lang-switch" {
+                client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
+                document? := some "_LangSwitchDyn.lean" }
+              return (p, some "lean4") }
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { rustLikeReq with context := "dyn-lang-switch" } Lean.Syntax.missing
+        dynLangRef.set "lean4"
+        -- Reusing the same key `card1` under the new language must NOT conflict or retain the old mock card.
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { leanCardReq with key := "card1", context := "dyn-lang-switch" } Lean.Syntax.missing
+      let (_, stDynSwitch) ← (actDynLangSwitch.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      unless stDynSwitch.messages.toList.isEmpty do
+        Lean.throwError m!"dynamic language switch leaked prior-language prefix: {repr (← stDynSwitch.messages.toList.mapM (·.data.toString))}"
+      -- Dynamic language switch after a latched startup failure unlatches, drops the failed language's
+      -- prefix, and resolves the dynamic provider only ONCE per request (both with and without `checkProfile?`).
+      for withHook in #[true, false] do
+        let ctxName := if withHook then "dyn-latch-switch" else "dyn-latch-no-hook"
+        let dynLatchRef ← IO.mkRef "rust"
+        let resolveCountRef ← IO.mkRef (0 : Nat)
+        let actDynLatchSwitch : Lean.Elab.Command.CommandElabM Unit := do
+          VersoRosetta.registerLiveContext ctxName {
+            resolve := do
+              resolveCountRef.modify (· + 1)
+              let lang ← dynLatchRef.get
+              if lang == "rust" then
+                return ({
+                  key := ctxName, languageId := "rust"
+                  client := { command := "/nonexistent/dyn-latch-rust", args := #[], root := dir }
+                  overlay := Rosetta.AnalysisOverlay.static "Dead.rs"
+                  collectDiagnostics := fun _ _ => pure { coverage := "rust", diagnostics := #[] } }, some "rust")
+              else
+                let p ← Rosetta.ProverProfiles.leanProfile ctxName {
+                  client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
+                  document? := some s!"_LangSwitchLatch_{withHook}.lean" }
+                return (p, some "lean4") }
+          let checkRust? := if withHook then some (fun p : Rosetta.ContextProfile => if p.languageId == "rust" then .ok () else .error "expected rust") else none
+          let checkLean? := if withHook then some (fun p : Rosetta.ContextProfile => if p.languageId == "lean4" then .ok () else .error "expected lean4") else none
+          Lean.Elab.Command.liftCoreM <|
+            VersoRosetta.projectLiveRequest { rustLikeReq with key := "card1", context := ctxName } Lean.Syntax.missing
+              (checkProfile? := checkRust?)
+          dynLatchRef.set "lean4"
+          -- Reuse the exact same key `"card1"` to prove no false key conflict against the failed Rust card.
+          Lean.Elab.Command.liftCoreM <|
+            VersoRosetta.projectLiveRequest { leanCardReq with key := "card1", context := ctxName } Lean.Syntax.missing
+              (checkProfile? := checkLean?)
+        let (_, stDynLatch) ← (actDynLatchSwitch.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+        let dynLatchMsgs ← stDynLatch.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+        let resolveCount ← resolveCountRef.get
+        unless resolveCount == 2 && dynLatchMsgs.length == 1 &&
+            dynLatchMsgs.all (fun (s, t) => s == .warning && t.contains "/nonexistent/dyn-latch-rust") do
+          Lean.throwError m!"dynamic language switch after startup latch (withHook={withHook}, resolves={resolveCount}) mismatch: {repr dynLatchMsgs}"
       -- Rejected `checkProfile?` on a cold context with a nonexistent command must NOT spawn the prover.
       let actNoStart : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveProfile "check-no-start" (Rosetta.ProverProfiles.leanProfile · {
@@ -2886,6 +3083,418 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
     finally
       let report ← client.close
       check report.complete s!"live semantic tokens LSP server close incomplete: {repr report.errors}"
+  -- End-to-end live Lean LSP on-demand `textDocument/hover` regressions:
+  -- (1) Lean top-level constants (`Nat`, `succ`, `step`, `rfl`) in earlier and later ```lspCode blocks
+  --     with default `maxQueriesPerCodeBlock := 0`,
+  -- (2) tokenless Rocq-style prover (no `semanticTokensProvider`, 0 eager hover RPCs, sanitized Markdown),
+  -- (3) native ```lean hover + explicit `CustomHover` preservation and fence/indentation rejection,
+  -- (4) undo-through-prefix-cache (`A -> A+B -> undo B`) falls back instead of querying mismatched `A+B`,
+  -- (5) cancellation (`$/cancelRequest`) aborts slow foreign hover promptly and propagates on the wire.
+  IO.FS.withTempDir fun hoverTmp => do
+    let hoverRoot ← IO.FS.realPath hoverTmp
+    let versoRoot ← IO.FS.realPath "."
+    let tokenlessLog := hoverRoot / "tokenless_hovers.log"
+    let tokenlessScript := hoverRoot / "tokenless_mock.py"
+    IO.FS.writeFile tokenlessScript <|
+      "import json, os, sys\n" ++
+      "log = os.environ['ROSETTA_TOKENLESS_LOG']\n" ++
+      "def read_msg():\n" ++
+      "    h = {}\n" ++
+      "    while True:\n" ++
+      "        l = sys.stdin.buffer.readline()\n" ++
+      "        if not l: return None\n" ++
+      "        if l in (b'\\r\\n', b'\\n'): break\n" ++
+      "        k, v = l.decode().split(':', 1)\n" ++
+      "        h[k.strip().lower()] = v.strip()\n" ++
+      "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
+      "def send(m):\n" ++
+      "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
+      "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
+      "    sys.stdout.buffer.flush()\n" ++
+      "while True:\n" ++
+      "    m = read_msg()\n" ++
+      "    if m is None: break\n" ++
+      "    meth = m.get('method')\n" ++
+      "    if meth == 'initialize':\n" ++
+      "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
+      "    elif meth == 'textDocument/diagnostic':\n" ++
+      "        send({'id': m['id'], 'result': {'items': []}})\n" ++
+      "    elif meth == 'textDocument/hover':\n" ++
+      "        pos = m['params']['position']\n" ++
+      "        with open(log, 'a') as f:\n" ++
+      "            f.write(f\"{pos['line']}:{pos['character']}\\n\")\n" ++
+      "        send({'id': m['id'], 'result': {'contents': {'kind': 'markdown', 'value': '**rocq-term** <script>alert(1)</script> [bad](javascript:x)'}}})\n" ++
+      "    elif meth == 'shutdown':\n" ++
+      "        send({'id': m['id'], 'result': None})\n" ++
+      "    elif meth == 'exit':\n" ++
+      "        break\n"
+    let slowStarted := hoverRoot / "slow_started"
+    let slowCancelled := hoverRoot / "slow_cancelled"
+    let slowScript := hoverRoot / "slow_hover_mock.py"
+    IO.FS.writeFile slowScript <|
+      "import json, os, sys\n" ++
+      "started = os.environ['ROSETTA_SLOW_STARTED']\n" ++
+      "cancelled = os.environ['ROSETTA_SLOW_CANCELLED']\n" ++
+      "def read_msg():\n" ++
+      "    h = {}\n" ++
+      "    while True:\n" ++
+      "        l = sys.stdin.buffer.readline()\n" ++
+      "        if not l: return None\n" ++
+      "        if l in (b'\\r\\n', b'\\n'): break\n" ++
+      "        k, v = l.decode().split(':', 1)\n" ++
+      "        h[k.strip().lower()] = v.strip()\n" ++
+      "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
+      "def send(m):\n" ++
+      "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
+      "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
+      "    sys.stdout.buffer.flush()\n" ++
+      "pending_hover = None\n" ++
+      "while True:\n" ++
+      "    m = read_msg()\n" ++
+      "    if m is None: break\n" ++
+      "    meth = m.get('method')\n" ++
+      "    if meth == 'initialize':\n" ++
+      "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
+      "    elif meth == 'textDocument/diagnostic':\n" ++
+      "        send({'id': m['id'], 'result': {'items': []}})\n" ++
+      "    elif meth == 'textDocument/hover':\n" ++
+      "        pending_hover = m['id']\n" ++
+      "        with open(started, 'w') as f: f.write('1')\n" ++
+      "    elif meth == '$/cancelRequest':\n" ++
+      "        if pending_hover is not None and m['params'].get('id') == pending_hover:\n" ++
+      "            with open(cancelled, 'w') as f: f.write('1')\n" ++
+      "            send({'id': pending_hover, 'error': {'code': -32800, 'message': 'cancelled'}})\n" ++
+      "            pending_hover = None\n" ++
+      "    elif meth == 'shutdown':\n" ++
+      "        send({'id': m['id'], 'result': None})\n" ++
+      "    elif meth == 'exit':\n" ++
+      "        break\n"
+    let mkHoverDoc (block1Line : String) (includeBlock2 : Bool) : String := String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "import RosettaProverProfiles",
+      "open Verso Verso.Doc Verso.Genre Verso.Genre.Manual Verso.Genre.Manual.InlineLean VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      s!"run_cmd VersoRosetta.registerLiveProfile \"e2e-hover-lean\" (Rosetta.ProverProfiles.leanProfile · \{",
+      s!"    client := \{ command := \"lean\", args := #[\"--server\"], root := {repr hoverRoot.toString}, timeoutMs := 60000 }",
+      "    document? := some \"_RosettaE2EHover.lean\"",
+      "    preamble := \"open Nat\" })",
+      "run_cmd VersoRosetta.registerLiveProfile \"e2e-hover-tokenless\" (fun k => pure {",
+      "    key := k, languageId := \"rocq\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr tokenlessScript.toString}], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_TOKENLESS_LOG\", some {repr tokenlessLog.toString})], timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Tokenless.v\",",
+      "    collectDiagnostics := fun doc cancel? => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+      "      return { coverage := \"tokenless\", diagnostics := #[] } })",
+      "run_cmd VersoRosetta.registerLiveProfile \"e2e-hover-slow\" (fun k => pure {",
+      "    key := k, languageId := \"mock-slow\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr slowScript.toString}], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_SLOW_STARTED\", some {repr slowStarted.toString}), (\"ROSETTA_SLOW_CANCELLED\", some {repr slowCancelled.toString})], timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Slow.mock\",",
+      "    collectDiagnostics := fun doc cancel? => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+      "      return { coverage := \"slow\", diagnostics := #[] } }) { requestTimeoutMs? := some 15000 }",
+      "#docs (Genre.Manual) e2eHoverDoc \"Live Hover E2E\" :=",
+      ":::::::",
+      "```lspCode \"b1\" (context := \"e2e-hover-lean\")",
+      block1Line,
+      "```"] ++
+      (if includeBlock2 then [
+        "",
+        "```lspCode \"b2\" (context := \"e2e-hover-lean\")",
+        "theorem checkStep : step 1 = 2 := rfl",
+        "```",
+        "",
+        "Ref: {lspRef (context := \"e2e-hover-lean\")}`step`."]
+      else []) ++ [
+      "",
+      "```lspCode \"rocq1\" (context := \"e2e-hover-tokenless\")",
+      "Lemma demo : True.",
+      "```",
+      "",
+      "```lspCode \"slow1\" (context := \"e2e-hover-slow\")",
+      "slow_sym",
+      "```",
+      "",
+      "```lean",
+      "theorem nativeLean (k : Nat) : k = k := rfl",
+      "```",
+      ":::::::"] ++
+      (if includeBlock2 then [
+        "run_cmd do",
+        "  -- abcde",
+        "  let fm ← Lean.getFileMap",
+        "  let pos := fm.positions[48]!.byteIdx + 5",
+        "  let req : Rosetta.Request := { key := \"lazy-hole-req\", context := \"e2e-hover-tokenless\", kind := .code, text := \"abcde\", origins := #[⟨\"authored:///<e2e>\", 48, 5⟩] }",
+        "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing",
+        "  let stx := Lean.Syntax.atom (.synthetic ⟨pos⟩ ⟨pos + 5⟩ true) \"\"",
+        "  let tree := Lean.Elab.InfoTree.node (.ofCustomInfo ⟨stx, .mk <| Verso.Hover.CustomHover.mk \"explicit-lazy-hover\"⟩) {}",
+        "  let hole : Lean.MVarId := ⟨`rosettaLazyHoverHole⟩",
+        "  Lean.Elab.pushInfoTree (.hole hole)",
+        "  Lean.Elab.modifyInfoState fun s => { s with lazyAssignment := s.lazyAssignment.insert hole (Task.pure tree) }",
+        "def overlapNativeNat : Nat := 0",
+        "run_cmd do",
+        "  let req : Rosetta.Request := { key := \"overlap-native\", context := \"e2e-hover-tokenless\", kind := .code, text := \"Nat\", origins := #[⟨\"authored:///<e2e>\", 58, 23⟩] }",
+        "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing"]
+      else []) ++ [
+      ""])
+    let hv1 := mkHoverDoc "def step (n : Nat) : Nat := succ n" true
+    let hvUndo := mkHoverDoc "def step (n : Nat) : Nat := succ n" false
+    let hvEdited := mkHoverDoc "def step (n : Nat) : Nat := succ (succ n)" false
+    -- Proxy `lake env lean --server` so we can selectively drop client `$/cancelRequest`
+    -- frames during the edit-cancellation test and prove pure `didChange` (`cancelledByEdit`)
+    -- cancels the in-flight foreign hover RPC.
+    let dropCancelFlag := hoverRoot / "drop_cancel_flag"
+    let proxyScript := hoverRoot / "lean_cancel_filter.py"
+    IO.FS.writeFile proxyScript <|
+      "import json, os, subprocess, sys, threading\n" ++
+      "drop_flag = os.environ['ROSETTA_DROP_CANCEL_FLAG']\n" ++
+      "child = subprocess.Popen(['lake', 'env', 'lean', '--server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n" ++
+      "def pump_out():\n" ++
+      "    fd = child.stdout.fileno()\n" ++
+      "    try:\n" ++
+      "        while True:\n" ++
+      "            chunk = os.read(fd, 4096)\n" ++
+      "            if not chunk: break\n" ++
+      "            sys.stdout.buffer.write(chunk)\n" ++
+      "            sys.stdout.buffer.flush()\n" ++
+      "    except Exception:\n" ++
+      "        pass\n" ++
+      "t = threading.Thread(target=pump_out, daemon=True)\n" ++
+      "t.start()\n" ++
+      "try:\n" ++
+      "    while True:\n" ++
+      "        headers = bytearray()\n" ++
+      "        clen = None\n" ++
+      "        while True:\n" ++
+      "            line = sys.stdin.buffer.readline()\n" ++
+      "            if not line:\n" ++
+      "                clen = -1\n" ++
+      "                break\n" ++
+      "            headers.extend(line)\n" ++
+      "            if line in (b'\\r\\n', b'\\n'): break\n" ++
+      "            if b':' in line:\n" ++
+      "                k, v = line.decode('ascii', 'ignore').split(':', 1)\n" ++
+      "                if k.strip().lower() == 'content-length':\n" ++
+      "                    clen = int(v.strip())\n" ++
+      "        if clen is None or clen < 0: break\n" ++
+      "        body = sys.stdin.buffer.read(clen)\n" ++
+      "        if len(body) < clen: break\n" ++
+      "        skip = False\n" ++
+      "        if os.path.exists(drop_flag):\n" ++
+      "            try:\n" ++
+      "                if json.loads(body.decode('utf-8')).get('method') == '$/cancelRequest':\n" ++
+      "                    skip = True\n" ++
+      "            except Exception:\n" ++
+      "                pass\n" ++
+      "        if not skip:\n" ++
+      "            child.stdin.write(headers + body)\n" ++
+      "            child.stdin.flush()\n" ++
+      "finally:\n" ++
+      "    try: child.stdin.close()\n" ++
+      "    except Exception: pass\n" ++
+      "    t.join(timeout=5)\n" ++
+      "    sys.exit(child.wait())\n"
+    let hClient ← IO.ofExcept <| (← (Rosetta.Client.start {
+      command := "python3", args := #[proxyScript.toString], root := versoRoot.toString
+      env := #[("ROSETTA_DROP_CANCEL_FLAG", some dropCancelFlag.toString)], timeoutMs := 60000 }).toBaseIO).mapError toString
+    try
+      let hUri := System.Uri.pathToUri (versoRoot / "examples/LiveLeanManual.lean")
+      let hDoc ← IO.ofExcept <| (← (hClient.openDocument hUri "lean4" hv1).toBaseIO).mapError toString
+      let hDiag ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDoc.toDocument 60000 none).toBaseIO).mapError toString
+      let fmtHDiags (ds : Array Lsp.Diagnostic) : String :=
+        String.intercalate "; " <| ds.toList.map fun d => s!"L{d.range.start.line}: {d.message}"
+      check (hDiag.diagnostics.isEmpty) s!"live hover E2E fixture had diagnostics: [{fmtHDiags hDiag.diagnostics}]"
+      -- Verify ZERO speculative hover RPCs were sent during elaboration to the tokenless mock.
+      check (!(← tokenlessLog.pathExists))
+        "default live mode sent speculative hover RPCs during elaboration to tokenless prover"
+      -- Line 26: `def step (n : Nat) : Nat := succ n` (earlier block b1 after b2 + lspRef elaborated)
+      -- Line 30: `theorem checkStep : step 1 = 2 := rfl` (block b2)
+      -- Line 33: `Ref: {lspRef (context := "e2e-hover-lean")}`step`.` (eager CustomHover at col 44..48)
+      -- Line 36: `Lemma demo : True.` (tokenless Rocq-style prover)
+      -- Line 40: `slow_sym` (slow hover cancellation test)
+      -- Line 44: `theorem nativeLean (k : Nat) : k = k := rfl` (native ```lean)
+      let hoverNat ← IO.ofExcept <| (← (hDoc.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
+      let hoverSucc ← IO.ofExcept <| (← (hDoc.hover ⟨26, 29⟩ 60000).toBaseIO).mapError toString
+      let hoverStep ← IO.ofExcept <| (← (hDoc.hover ⟨30, 21⟩ 60000).toBaseIO).mapError toString
+      let hoverRfl ← IO.ofExcept <| (← (hDoc.hover ⟨30, 35⟩ 60000).toBaseIO).mapError toString
+      check (hoverNat.any (fun h => h.text.contains "Nat") &&
+          hoverSucc.any (fun h => h.text.contains "succ") &&
+          hoverStep.any (fun h => h.text.contains "step") &&
+          hoverRfl.any (fun h => h.text.contains "rfl"))
+        s!"live Lean top-level hovers failed: nat={repr (hoverNat.map (·.text))}, succ={repr (hoverSucc.map (·.text))}, step={repr (hoverStep.map (·.text))}, rfl={repr (hoverRfl.map (·.text))}"
+      -- Closing fence (line 27) must not trigger a foreign hover; native ```lean (line 44) & lspRef CustomHover (line 33) preserved.
+      let hoverFence ← IO.ofExcept <| (← (hDoc.hover ⟨27, 0⟩ 60000).toBaseIO).mapError toString
+      let hoverNative ← IO.ofExcept <| (← (hDoc.hover ⟨44, 25⟩ 60000).toBaseIO).mapError toString
+      let hoverRef ← IO.ofExcept <| (← (hDoc.hover ⟨33, 45⟩ 60000).toBaseIO).mapError toString
+      check (!(hoverFence.any (fun h => h.text.contains "Nat" || h.text.contains "step")) &&
+          hoverNative.any (fun h => h.text.contains "Nat") &&
+          hoverRef.any (fun h => h.text.contains "step"))
+        s!"fence/native/CustomHover check failed: fence={repr (hoverFence.map (·.text))}, native={repr (hoverNative.map (·.text))}, ref={repr (hoverRef.map (·.text))}"
+      -- Tokenless prover (no semantic tokens) serves live sanitized Markdown hover on demand,
+      -- while an explicit `CustomHover` stored inside a lazy `InfoTree.hole` assignment (line 48, cols 5..10)
+      -- takes precedence over the foreign hover at the exact same span.
+      let hoverRocq ← IO.ofExcept <| (← (hDoc.hover ⟨36, 6⟩ 60000).toBaseIO).mapError toString
+      check (hoverRocq.any (fun h =>
+          h.format == "markdown" && h.text.contains "rocq-term" &&
+          !h.text.contains "<script>" && !h.text.contains "javascript:"))
+        s!"tokenless sanitized hover failed: {repr (hoverRocq.map fun h => (h.format, h.text))}"
+      let hoverLazy ← IO.ofExcept <| (← (hDoc.hover ⟨48, 6⟩ 60000).toBaseIO).mapError toString
+      check (hoverLazy.any (fun h => h.text.contains "explicit-lazy-hover" && !h.text.contains "rocq-term"))
+        s!"lazy InfoTree.hole CustomHover was overwritten by foreign hover: {repr (hoverLazy.map (·.text))}"
+      -- Native Lean semantic hover (`Nat : Type` on line 58, cols 23..26) must NOT be overwritten
+      -- even when a direct `projectLiveRequest` overlaps the exact same span.
+      let hoverOverlapNative ← IO.ofExcept <| (← (hDoc.hover ⟨58, 24⟩ 60000).toBaseIO).mapError toString
+      check (hoverOverlapNative.any (fun h => h.text.contains "Nat" && !h.text.contains "rocq-term"))
+        s!"native Lean semantic hover was overwritten by overlapping foreign request: {repr (hoverOverlapNative.map (·.text))}"
+      -- Cancellation of in-flight live hover propagates `$/cancelRequest` to the foreign server promptly.
+      let cancelTk ← Std.CancellationToken.new
+      let slowTask ← IO.asTask (prio := .dedicated) do
+        let t0 ← IO.monoMsNow
+        let res ← (hDoc.hover ⟨40, 2⟩ 15000 (some cancelTk)).toBaseIO
+        let elapsed := (← IO.monoMsNow) - t0
+        return (res, elapsed)
+      let mut waited := 0
+      while !(← slowStarted.pathExists) && waited < 5000 do
+        IO.sleep 10
+        waited := waited + 10
+      check (← slowStarted.pathExists) "slow foreign hover RPC never reached mock server"
+      cancelTk.cancel
+      let (slowRes, slowElapsed) ← IO.ofExcept (← IO.wait slowTask)
+      check (slowElapsed < 5000 && (match slowRes with | .error (.cancelled _) => true | _ => false))
+        s!"cancelled live hover did not abort promptly: elapsed={slowElapsed}ms"
+      let mut waitedCancel := 0
+      while !(← slowCancelled.pathExists) && waitedCancel < 3000 do
+        IO.sleep 10
+        waitedCancel := waitedCancel + 10
+      check (← slowCancelled.pathExists) "cancelled live hover did not forward $/cancelRequest to foreign prover"
+      -- In-flight `didChange` edit cancellation (with client `$/cancelRequest` dropped by the proxy so
+      -- Lean receives only `didChange`) must trigger `cancelledByEdit` and forward `$/cancelRequest` to
+      -- the foreign prover promptly while advancing the document to `hvUndo`.
+      IO.FS.removeFile slowStarted
+      IO.FS.removeFile slowCancelled
+      IO.FS.writeFile dropCancelFlag "1"
+      let hDocUndo ← try
+          let editHoverTask ← IO.asTask (prio := .dedicated) do
+            let t0 ← IO.monoMsNow
+            let res ← (hDoc.hover ⟨40, 2⟩ 15000 none).toBaseIO
+            let elapsed := (← IO.monoMsNow) - t0
+            return (res, elapsed)
+          let mut waitedEdit := 0
+          while !(← slowStarted.pathExists) && waitedEdit < 5000 do
+            IO.sleep 10
+            waitedEdit := waitedEdit + 10
+          check (← slowStarted.pathExists) "second slow foreign hover RPC never reached mock server"
+          let hDocUndo ← IO.ofExcept <| (← (hDoc.change hvUndo).toBaseIO).mapError toString
+          let (_, editElapsed) ← IO.ofExcept (← IO.wait editHoverTask)
+          check (editElapsed < 5000)
+            s!"in-flight hover did not abort promptly on didChange: elapsed={editElapsed}ms"
+          let mut waitedEditCancel := 0
+          while !(← slowCancelled.pathExists) && waitedEditCancel < 3000 do
+            IO.sleep 10
+            waitedEditCancel := waitedEditCancel + 10
+          check (← slowCancelled.pathExists)
+            "didChange edit cancellation did not forward $/cancelRequest to foreign prover"
+          pure hDocUndo
+        finally
+          if ← dropCancelFlag.pathExists then IO.FS.removeFile dropCancelFlag
+      -- Undo through prefix cache (`[b1, b2, lspRef]` -> remove `b2` + `lspRef`, so `b1` hits cache
+      -- while warm prover still holds `[b1, b2, lspRef]`): live hover on `b1` must fall back instead of querying mismatched `[b1, b2, lspRef]`.
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocUndo.toDocument 60000 none).toBaseIO).mapError toString
+      let hoverAfterUndo ← IO.ofExcept <| (← (hDocUndo.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
+      check (!(hoverAfterUndo.any (fun h => h.text.contains "Nat")))
+        s!"undo through prefix cache returned hover from mismatched active overlay: {repr (hoverAfterUndo.map (·.text))}"
+      -- Editing `b1` misses cache and publishes a fresh matching active overlay, restoring live hover.
+      let hDocEdited ← IO.ofExcept <| (← (hDocUndo.change hvEdited).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocEdited.toDocument 60000 none).toBaseIO).mapError toString
+      let hoverAfterEdit ← IO.ofExcept <| (← (hDocEdited.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
+      check (hoverAfterEdit.any (fun h => h.text.contains "Nat"))
+        s!"live hover did not recover after cache-miss edit: {repr (hoverAfterEdit.map (·.text))}"
+      -- Workspace switch A -> B -> undo back to A with identical prefix content:
+      -- `sessionId` in `ActiveOverlayIdentity` must reject workspace B's hover on workspace A's reused snapshot.
+      let wsDirA := hoverRoot / "wsA"
+      let wsDirB := hoverRoot / "wsB"
+      IO.FS.createDir wsDirA
+      IO.FS.createDir wsDirB
+      let wsChoice := hoverRoot / "ws_choice.txt"
+      IO.FS.writeFile wsChoice wsDirA.toString
+      let wsMock := hoverRoot / "ws_hover_mock.py"
+      IO.FS.writeFile wsMock <|
+        "import json, os, sys\n" ++
+        "def read_msg():\n" ++
+        "    h = {}\n" ++
+        "    while True:\n" ++
+        "        l = sys.stdin.buffer.readline()\n" ++
+        "        if not l: return None\n" ++
+        "        if l in (b'\\r\\n', b'\\n'): break\n" ++
+        "        k, v = l.decode().split(':', 1)\n" ++
+        "        h[k.strip().lower()] = v.strip()\n" ++
+        "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
+        "def send(m):\n" ++
+        "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
+        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
+        "    sys.stdout.buffer.flush()\n" ++
+        "tag = os.path.basename(os.getcwd())\n" ++
+        "while True:\n" ++
+        "    m = read_msg()\n" ++
+        "    if m is None: break\n" ++
+        "    meth = m.get('method')\n" ++
+        "    if meth == 'initialize':\n" ++
+        "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
+        "    elif meth == 'textDocument/diagnostic':\n" ++
+        "        send({'id': m['id'], 'result': {'items': []}})\n" ++
+        "    elif meth == 'textDocument/hover':\n" ++
+        "        send({'id': m['id'], 'result': {'contents': {'kind': 'markdown', 'value': 'hover-from-' + tag}}})\n" ++
+        "    elif meth == 'shutdown':\n" ++
+        "        send({'id': m['id'], 'result': None})\n" ++
+        "    elif meth == 'exit':\n" ++
+        "        break\n"
+      let mkWsDoc (switchToB : Bool) : String := String.intercalate "\n" ([
+        "import VersoManual",
+        "import VersoRosetta",
+        "open Verso Verso.Doc Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+        "set_option rosetta.live true",
+        "run_cmd VersoRosetta.registerLiveContext \"ws-hover\" {",
+        "    resolve := do",
+        s!"      let root := (← IO.FS.readFile {repr wsChoice.toString}).trimAscii.toString",
+        "      return ({",
+        "        key := \"ws-hover\", languageId := \"mock\",",
+        s!"        client := \{ command := \"python3\", args := #[{repr wsMock.toString}], root := root, timeoutMs := 15000 },",
+        "        overlay := Rosetta.AnalysisOverlay.static \"Ws.mock\",",
+        "        collectDiagnostics := fun doc cancel? => do",
+        "          discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+        "          return { coverage := \"ws\", diagnostics := #[] } }, some \"same-key\") }",
+        "#docs (Genre.Manual) wsHoverDoc \"Workspace Hover\" :=",
+        ":::::::",
+        "```lspCode \"same\" (context := \"ws-hover\")",
+        "alpha",
+        "```",
+        ":::::::"] ++
+        (if switchToB then [
+          "run_cmd do",
+          s!"  IO.FS.writeFile {repr wsChoice.toString} {repr wsDirB.toString}",
+          "  let req : Rosetta.Request := { key := VersoRosetta.requestKey \"ws-hover\" \"same\", context := \"ws-hover\", kind := .code, text := \"alpha\\n\", origins := #[⟨\"authored:///<editor>\", 17, 0⟩, ⟨\"authored:///<editor>\", 18, 0⟩] }",
+          "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing"]
+        else []) ++ [""])
+      let wsDoc1 ← IO.ofExcept <| (← (hDocEdited.change (mkWsDoc false)).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics wsDoc1.toDocument 60000 none).toBaseIO).mapError toString
+      let wsHoverA ← IO.ofExcept <| (← (wsDoc1.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
+      check (wsHoverA.any (fun h => h.text.contains "hover-from-wsA"))
+        s!"workspace A live hover failed: {repr (wsHoverA.map (·.text))}"
+      let wsDoc2 ← IO.ofExcept <| (← (wsDoc1.change (mkWsDoc true)).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics wsDoc2.toDocument 60000 none).toBaseIO).mapError toString
+      let wsHoverB ← IO.ofExcept <| (← (wsDoc2.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
+      check (wsHoverB.any (fun h => h.text.contains "hover-from-wsB"))
+        s!"workspace B live hover failed: {repr (wsHoverB.map (·.text))}"
+      -- Undo back to workspace A's snapshot (same prefix content, same providerKey, different client sessionId):
+      -- must NOT return workspace B's hover!
+      let wsDocUndo ← IO.ofExcept <| (← (wsDoc2.change (mkWsDoc false)).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics wsDocUndo.toDocument 60000 none).toBaseIO).mapError toString
+      let wsHoverUndo ← IO.ofExcept <| (← (wsDocUndo.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
+      check (!(wsHoverUndo.any (fun h => h.text.contains "hover-from-wsB")))
+        s!"workspace undo returned stale hover from workspace B: {repr (wsHoverUndo.map (·.text))}"
+    finally
+      let report ← hClient.close
+      check report.complete s!"live hover LSP server close incomplete: {repr report.errors}"
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

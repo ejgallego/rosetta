@@ -164,6 +164,30 @@ def Projection.text (projection : Projection) : String := projection.index.text
 def Projection.position? (projection : Projection) (offset : Nat) : Option Lsp.Position :=
   projection.index.position? offset
 
+/-- Map a source position `(uri, pos)` from a projected piece forward into the
+composed text's LSP position. Returns `none` if `uri` is absent, `pos` is
+invalid/surrogate-interior or outside every segment for `uri`, or the resulting
+offset is not a valid LSP position in the composed text. Interior offsets
+(`sourceStart ≤ offset < sourceStop`) take precedence over segment end
+boundaries (`offset == sourceStop`) so shared boundaries between adjacent
+pieces of the same `uri` resolve to the following piece, matching
+`Projection.mapRange`. -/
+def Projection.projectPosition? (projection : Projection) (uri : String)
+    (pos : Lsp.Position) : Option Lsp.Position := Id.run do
+  let mut boundaryMatch? : Option Nat := none
+  for segment in projection.segments do
+    let some (origin, sourceStart) := segment.origin? | continue
+    unless origin.uri == uri do continue
+    let some byteOffset := origin.source.byteOffset? pos | continue
+    let sourceStop := sourceStart + (segment.stop - segment.start)
+    if sourceStart ≤ byteOffset && byteOffset < sourceStop then
+      return projection.index.position? (segment.start + (byteOffset - sourceStart))
+    if byteOffset == sourceStop && boundaryMatch?.isNone then
+      boundaryMatch? := some segment.stop
+  match boundaryMatch? with
+  | some offset => projection.index.position? offset
+  | none => none
+
 def compose (pieces : Array Piece) : Except String Projection := do
   let mut text := ""
   let mut segments := #[]

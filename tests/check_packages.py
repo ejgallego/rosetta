@@ -44,6 +44,8 @@ open VersoRosetta
 #check VersoRosetta.EditorSourceIndex
 #check VersoRosetta.EditorSourceIndex.ofString
 #check VersoRosetta.projectSnapshotToEditor
+#check VersoRosetta.LiveAnalysisOptions
+#check VersoRosetta.LiveAnalysisOptions.toAnalysisOptions
 #check VersoRosetta.LiveContextConfig
 #check VersoRosetta.LiveContextConfig.ofProfile
 #check VersoRosetta.registerLiveContext
@@ -134,6 +136,9 @@ def main():
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
              "#check Rosetta.analyzeSharedSession\n"
              "#check Rosetta.analyzeWithDocument\n"
+             "#check Rosetta.ActiveAnalysis\n"
+             "#check Rosetta.ActiveAnalysis.hover\n"
+             "#check Rosetta.Projection.projectPosition?\n"
              "#check Rosetta.Document.belongsTo\n"
              "#check Rosetta.Document.isInitialVersion\n"
              "#check Rosetta.Client.isAlive\n"

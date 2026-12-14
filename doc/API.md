@@ -24,10 +24,16 @@ def analyzeInSession (client : Client) (profile : ContextProfile)
     cancel? := some cancel }
 ```
 
-All four return a validated, portable `Bundle` (format revision 3). Optional
-feature server errors degrade into `Outcome.failed` and missing capabilities
-into `Outcome.unsupported`; transport, protocol, version, cancellation,
-deadline, IO, and cleanup failures abort with a typed `ClientError`.
+`analyze`, `analyzeSharedSession`, and `analyzeWithClient` return a validated,
+portable `Bundle` (format revision 3). `analyzeWithDocument` returns
+`(Bundle × Option ActiveAnalysis)`, pairing the validated `Bundle` with an
+optional live read-only handle (`some active` when at least one request was
+analyzed) bound to the current warm overlay document version; any subsequent
+overlay `didChange` or `didClose` invalidates that handle (surface error
+`ClientError.staleDocument`). Optional feature server errors degrade into
+`Outcome.failed` and missing capabilities into `Outcome.unsupported`;
+transport, protocol, version, cancellation, deadline, IO, and cleanup failures
+abort with a typed `ClientError`.
 
 ### Session and overlay ownership
 
@@ -46,9 +52,19 @@ deadline, IO, and cleanup failures abort with a typed `ClientError`.
   until `client.retryDocumentClose uri version` succeeds.
 - `analyzeWithDocument` updates `ownedRef` via `OwnedDocument.change` (falling
   back to close + reopen if document sync is unsupported or the URI/language
-  changes, updating `ownedRef` immediately before waits). Pass `focusKey? :=
-  some key` to elaborate the full prefix while querying and returning only that
-  request.
+  changes, updating `ownedRef` immediately before waits) and returns
+  `(bundle, active?)` where `ActiveAnalysis` pairs the read-only versioned
+  `Document` handle with the composed `Projection` (exposing
+  `ActiveAnalysis.hover requestKey position` via `Projection.projectPosition?`,
+  never `OwnedDocument` mutation ownership). `ActiveAnalysis` stays valid only
+  until the underlying `OwnedDocument` is changed or closed (after which
+  `ActiveAnalysis.hover` fails with `ClientError.staleDocument`). Pass
+  `focusKey? := some key` to elaborate the full prefix while querying and
+  returning only that request. Offline/batch analysis uses `AnalysisOptions`
+  (`maxQueriesPerCodeBlock := 32`, `includeDefinitions := true` by default);
+  live editor sessions use `VersoRosetta.LiveAnalysisOptions` (which always sets
+  `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`, serving
+  code-block hovers on demand).
 
 ### Analysis options and profiles
 
@@ -278,12 +294,29 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     uncontended/blocking slot serialization, keeping cancellable slot waits
     responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
-    overlay path is stable, focused single-request queries (`includeDefinitions
-    := false`), and a 256-entry prefix cache.
+    overlay path is stable, focused single-request queries, a 256-entry prefix
+    cache, and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
+    overlay identity & generation) invalidated before every overlay mutation and
+    never inferred from a prefix cache hit alone.
+  - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?` and
+    `cancel?`, converting via `LiveAnalysisOptions.toAnalysisOptions` with
+    `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`), so partial
+    overrides such as `{ requestTimeoutMs? := some 2000 }` never re-enable
+    speculative per-token code-block hover bursts. Explicit `{lspRef}` queries
+    remain eager, while `textDocument/hover` is served on demand through a
+    chained LSP handler (covering Lean top-level constants, tokenless servers
+    such as `coq-lsp`, Rust, C++, and Isabelle; lock-free against elaboration,
+    preserving native/`CustomHover` results, bridging both LSP and edit
+    cancellation, and falling back safely to the underlying Lean/Verso hover on
+    overlay identity/generation mismatch, including cached undo until the next
+    non-cached edit refreshes the active overlay).
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
-    bridges `Core.Context.cancelTk?` via `IO.CancelToken.onSet`, latches prover
-    startup failures once per elaboration pass (warning once while recording
-    subsequent prefix blocks), evicts retired transports, and surfaces
+    resets the accumulated prefix for `context` whenever `profile.languageId`
+    changes (via `registerLiveContext` or dynamically in `resolve`) while
+    preserving same-language prefixes across re-registration, bridges
+    `Core.Context.cancelTk?` via `IO.CancelToken.onSet`, latches prover startup
+    failures once per elaboration pass (warning once while recording subsequent
+    same-language prefix blocks), evicts retired transports, and surfaces
     incomplete `CloseReport`s via `ClientError.cleanup`.
   - `lspCode` / `lspRef` call `projectLivePendingRequest` automatically; custom
     extensions can call `projectLivePendingRequest` or `projectLiveRequest`
