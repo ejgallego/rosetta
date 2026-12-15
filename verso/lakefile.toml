@@ -14,10 +14,20 @@ rev = "v4.37.0-rc2"
 [[lean_lib]]
 name = "VersoRosetta"
 
+[[input_file]]
+name = "mockLspFixture"
+path = "tests/fixtures/mock_lsp.py"
+text = true
+
+[[input_file]]
+name = "leanCancelFilterFixture"
+path = "tests/fixtures/lean_cancel_filter.py"
+text = true
+
 [[lean_exe]]
 name = "VersoRosettaTests"
 srcDir = "tests"
-needs = ["rosetta-workflow"]
+needs = ["rosetta-workflow", "mockLspFixture", "leanCancelFilterFixture"]
 
 [[lean_lib]]
 name = "RosettaWorkflow"
@@ -34,6 +44,10 @@ root = "WorkflowMain"
 
 [[lean_lib]]
 name = "WorkflowSupport"
+srcDir = "tests"
+
+[[lean_lib]]
+name = "TestSupport"
 srcDir = "tests"
 
 [[lean_lib]]
