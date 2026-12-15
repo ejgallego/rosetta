@@ -37,11 +37,16 @@ structure EditorSourceIndex where
 def EditorSourceIndex.ofString (text : String) : EditorSourceIndex :=
   { index := SourceIndex.ofString text, firstCR? := firstCRByte? text }
 
-private def editorHoverMarkdown? (query : QuerySnapshot) : Option String := do
-  let .ok (some hover) := query.hover | none
+/-- Format a `Rosetta.Hover` payload for Lean/Verso editor display, sanitizing
+Markdown via `MD4Lean` and fencing plaintext. Returns `none` for blank hovers. -/
+def Internal.hoverMarkdown? (hover : Rosetta.Hover) : Option String :=
   if hover.text.trimAscii.isEmpty then none
   else if hover.format == "markdown" then Internal.sanitizeHoverMarkdown? hover.text
   else some (Internal.formatFencedCodeBlock "text" (sanitizeDiagnosticText hover.text))
+
+private def editorHoverMarkdown? (query : QuerySnapshot) : Option String := do
+  let .ok (some hover) := query.hover | none
+  Internal.hoverMarkdown? hover
 
 private def toLeanSeverity : Option Lsp.DiagnosticSeverity → MessageSeverity
   | some .error => .error
@@ -170,6 +175,60 @@ private def lineUtf16Length (text : FileMap) (line : Nat) : Nat := Id.run do
     utf16 := utf16 + (if c.toNat ≥ 0x10000 then 2 else 1)
     p := p.next text.source
   return utf16
+
+/-- Return `true` if a bare `'\r'` byte appears in `text` at or before `limitByte`. -/
+def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool := Id.run do
+  let mut p : String.Pos.Raw := 0
+  while !p.atEnd text && p.byteIdx ≤ limitByte do
+    if p.get text == '\r' then return true
+    p := p.next text
+  return false
+
+/-- Resolve an exact authored LSP position to its UTF-8 byte offset in `text`,
+rejecting out-of-bounds lines, columns beyond the line's UTF-16 length, and
+positions inside a UTF-16 surrogate pair. -/
+def Internal.authoredPositionByteOffset? (text : FileMap) (pos : Lsp.Position) : Option Nat := Id.run do
+  let lineCount := max 1 (text.positions.size - 1)
+  if pos.line ≥ lineCount then return none
+  let (start, contentEnd) := lineContentBounds text pos.line
+  let mut p := start
+  let mut utf16 := 0
+  while p < contentEnd && utf16 < pos.character do
+    let c := p.get text.source
+    utf16 := utf16 + (if c.toNat ≥ 0x10000 then 2 else 1)
+    p := p.next text.source
+  if utf16 == pos.character then some p.byteIdx else none
+
+/-- Map a pre-validated authored LSP cursor position into a request-local LSP
+position for `request`, rejecting lines outside `request.origins`, leading
+indentation before `origin.character`, empty/closing-fence lines, columns at or
+beyond the line's UTF-16 length, and surrogate-interior offsets. Callers must
+have already validated `authoredPos` against `FileMap` and bare-CR bounds (or
+use `Internal.authoredToRequestPosition?` directly). -/
+def Internal.authoredToRequestPositionChecked? (request : Request)
+    (authoredPos : Lsp.Position) : Option Lsp.Position := do
+  let reqLine ← request.origins.findIdx? (·.line == authoredPos.line)
+  let origin ← request.origins[reqLine]?
+  guard (authoredPos.character ≥ origin.character)
+  let reqCol := authoredPos.character - origin.character
+  let reqIndex := SourceIndex.ofString request.text
+  guard (request.origins.size == reqIndex.lineCount)
+  let lineLen ← reqIndex.lineLength? reqLine
+  guard (reqCol < lineLen)
+  let reqPos : Lsp.Position := ⟨reqLine, reqCol⟩
+  let _ ← reqIndex.byteOffset? reqPos
+  return reqPos
+
+/-- Map an authored LSP cursor position into a request-local LSP position for
+`request`, rejecting out-of-bounds/surrogate-interior positions, regions at or
+after a surviving bare CR, lines outside `request.origins`, leading indentation
+before `origin.character`, empty/closing-fence lines, and columns at or beyond
+the line's UTF-16 length (such as closing `{lspRef}` delimiters). -/
+def Internal.authoredToRequestPosition? (text : FileMap) (request : Request)
+    (authoredPos : Lsp.Position) : Option Lsp.Position := do
+  let cursorByte ← Internal.authoredPositionByteOffset? text authoredPos
+  guard (!Internal.hasCRUpTo text.source cursorByte)
+  Internal.authoredToRequestPositionChecked? request authoredPos
 
 private def normalizeLspPos (text : FileMap) (pos : Lsp.Position) : Lsp.Position :=
   let lineCount := max 1 (text.positions.size - 1)
@@ -343,7 +402,7 @@ private def decodeSerializedSemanticTokens (raw : Server.SerializedLspResponse) 
   FromJson.fromJson? response |>.mapError fun e =>
     .internalError s!"Failed to parse original LSP response for `textDocument/semanticTokens/range`: {e}"
 
-private def latestSnapshot? (snaps finishedSnaps : List Server.Snapshots.Snapshot) :
+def Internal.latestSnapshot? (snaps finishedSnaps : List Server.Snapshots.Snapshot) :
     Option Server.Snapshots.Snapshot :=
   match snaps.getLast?, finishedSnaps.getLast? with
   | some s1, some s2 => if s2.endPos ≥ s1.endPos then some s2 else some s1
@@ -367,7 +426,7 @@ private def handleSemanticTokensRange (prevRangeHandler? : Option Server.Request
       Server.RequestM.bindTaskCostly snaps fun (snaps, _) => do
         Server.RequestM.checkCancelled
         let (finishedSnaps, _, _) ← doc.cmdSnaps.getFinishedPrefix
-        let toks := match latestSnapshot? snaps finishedSnaps with
+        let toks := match Internal.latestSnapshot? snaps finishedSnaps with
           | none => #[]
           | some snap =>
             if (editorSemanticTokensExt.getState snap.env).isEmpty then #[]

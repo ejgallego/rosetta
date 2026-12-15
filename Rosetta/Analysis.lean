@@ -585,6 +585,28 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
   let (snapshots, observation, captured) ← runContextPlan client { profile, prepared?, excerpts := uniqueEx } options
   checkedBundle { requests := snapshots, contexts := #[observation], excerpts := captured } options
 
+/-- Immutable record of the live, versioned overlay document and its exact
+source projection after a successful `analyzeWithDocument` run. Exposes only
+the read-only `Document` handle (never `OwnedDocument` mutation ownership). -/
+structure ActiveAnalysis where
+  document : Document
+  projection : Projection
+
+/-- Query `textDocument/hover` on the active versioned overlay at request-local
+`(requestKey, position)`. Returns `.ok none` if `requestKey`/`position` cannot
+be projected onto the overlay or the server does not advertise `hoverProvider`. -/
+def ActiveAnalysis.hover (active : ActiveAnalysis) (requestKey : String)
+    (position : Lsp.Position)
+    (timeoutMs : Nat := active.document.client.config.timeoutMs)
+    (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError (Option Hover) := do
+  if let some token := cancel? then
+    if ← token.isCancelled then throw <| ClientError.cancelled "textDocument/hover"
+  let some overlayPos := active.projection.projectPosition? requestKey position | return none
+  let caps ← active.document.client.capabilities
+  unless supports caps "hoverProvider" do return none
+  active.document.hover overlayPos timeoutMs cancel?
+
 /-- Analyze one context using a persistent caller-owned document slot inside an
 initialized session. Opens the overlay on first use and updates it in place via
 `OwnedDocument.change` on subsequent edits (falling back to close + reopen if
@@ -593,13 +615,14 @@ changes), keeping per-file workers and incremental snapshots warm across edits.
 Updates `ownedRef` immediately on open/change/close so cancellation or errors
 never leave a stale handle in the slot. When `focusKey?` is supplied, the full
 prefix is elaborated in the overlay while feature queries and returned snapshots
-are restricted to that single request key. -/
+are restricted to that single request key. Returns the validated `Bundle`
+together with the live `ActiveAnalysis` (when `requests` is non-empty). -/
 def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests : Array Request)
     (ownedRef : IO.Ref (Option OwnedDocument)) (options : AnalysisOptions := {})
     (focusKey? : Option String := none) :
-    EIO ClientError Bundle := do
+    EIO ClientError (Bundle × Option ActiveAnalysis) := do
   let (some prepared, _) ← prepareSessionContext client profile requests options focusKey?
-    | return ← checkedBundle { requests := #[], contexts := #[] } options
+    | return (← checkedBundle { requests := #[], contexts := #[] } options, none)
   let ⟨_, path, projection, _, _⟩ := prepared
   let path := if path.isAbsolute then path else client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
@@ -629,8 +652,10 @@ def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests :
         ownedRef.set none
         openFresh
     | none => openFresh
-  let (snapshots, observation) ← analyzePreparedDocument client owned.toDocument prepared options focusKey?
-  checkedBundle { requests := snapshots, contexts := #[observation] } options
+  let document := owned.toDocument
+  let (snapshots, observation) ← analyzePreparedDocument client document prepared options focusKey?
+  let bundle ← checkedBundle { requests := snapshots, contexts := #[observation] } options
+  return (bundle, some { document, projection })
 
 private def runAnalysis (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions) (excerpts : Array SourceExcerptRequest) (sharedSession : Bool) :

@@ -73,7 +73,9 @@ and `kill`), with no Linux `/proc` scanning:
   canonical root resolution. `analyzeSharedSession` runs multiple compatible
   contexts in one LSP session; `analyzeWithDocument` keeps a caller-owned
   `OwnedDocument` warm across edits with optional `focusKey?` and
-  `AnalysisOptions.includeDefinitions`.
+  `AnalysisOptions.includeDefinitions`, returning `(Bundle × Option ActiveAnalysis)`
+  (pairing the read-only versioned `Document` with `Projection`, plus
+  `Projection.projectPosition?` and `ActiveAnalysis.hover`).
 - `RosettaProverProfiles` is organized into per-prover submodules (`Common`,
   `Rust`, `Coq`, `Clangd`, `Lean`, `Isabelle`) re-exported from
   `RosettaProverProfiles`:
@@ -110,11 +112,16 @@ and `kill`), with no Linux `/proc` scanning:
     `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range`
     LSP handlers via `Verso.Doc.addSemanticTokens`).
   - `VersoRosetta.Live` adds `rosetta.live` (active only when both
-    `rosetta.live = true` and `Elab.inServer = true`), `LiveContextConfig`,
-    `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
-    `projectLivePendingRequest`, `closeLiveSession`, and `closeLiveSessions`,
-    with `Std.Condvar` slot locking, 256-entry prefix caching, and startup-error
-    latching.
+    `rosetta.live = true` and `Elab.inServer = true`), `LiveAnalysisOptions`
+    (`requestTimeoutMs?` and `cancel?`; `LiveAnalysisOptions.toAnalysisOptions`
+    always disables `maxQueriesPerCodeBlock` and `includeDefinitions`),
+    `LiveContextConfig`, `registerLiveContext`, `registerLiveProfile`,
+    `projectLiveRequest`, `projectLivePendingRequest`, `closeLiveSession`,
+    `closeLiveSessions`, and a chained on-demand `textDocument/hover` handler
+    backed by explicitly published `ActiveAnalysis` overlays (with `Std.Condvar`
+    slot locking, 256-entry prefix caching, language-isolated prefix resets,
+    startup-error latching, and safe fallback to the underlying Lean/Verso hover
+    when the active overlay identity mismatches, such as after a cached undo).
   - `projectLiveRequest` and `projectLivePendingRequest` accept an optional
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,

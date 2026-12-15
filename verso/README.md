@@ -29,10 +29,16 @@ To try live diagnostics, hovers, and semantic highlighting inside a Verso manual
 code verso verso/examples/LiveLeanManual.lean
 ```
 
-Hover `n`, `step`, `Nat.add`, or `myBox.val`, or edit a definition to introduce
-a type error and undo it. Live mode requires both `set_option rosetta.live true`
-and `Elab.inServer = true` (batch `lake build` never spawns a prover). Complete
-each foreign command within a single `lspCode` block.
+Hover `Nat`, `n`, `step`, `rfl`, or `myBox.val` (served on demand via
+`textDocument/hover`, including Lean top-level constants and tokenless provers
+such as `coq-lsp`, while `{lspRef}` remains eagerly queried and
+`LiveAnalysisOptions` keeps code-block elaboration free of speculative hover
+RPCs), or edit a definition to introduce a type error and undo it (note: after
+a cached undo, live hovers safely fall back until the next non-cached edit
+refreshes the active overlay). Live mode requires both
+`set_option rosetta.live true` and `Elab.inServer = true` (batch `lake build`
+never spawns a prover). Complete each foreign command within a single `lspCode`
+block.
 
 ## A complete runnable workflow
 
