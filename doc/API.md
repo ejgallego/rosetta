@@ -9,8 +9,9 @@ Call `analyze profiles requests` to start and close one language server per used
 context, `analyzeSharedSession profiles requests` to run multiple contexts
 sharing a compatible `ClientConfig` (compared via `ClientConfig.matches`) in one
 session, `analyzeWithClient client profile requests` to reuse a caller-owned
-initialized session, or `analyzeWithDocument client profile requests ownedRef`
-to keep a persistent `OwnedDocument` warm across edits.
+initialized session, or `DocumentSession` (`DocumentSession.new` /
+`DocumentSession.withOverlay` + `DocumentSession.analyze`) to borrow an
+initialized `Client` and keep a persistent `OwnedDocument` warm across edits.
 
 ```lean
 import Rosetta
@@ -25,19 +26,20 @@ def analyzeInSession (client : Client) (profile : ContextProfile)
 ```
 
 `analyze`, `analyzeSharedSession`, and `analyzeWithClient` return a validated,
-portable `Bundle` (format revision 3). `analyzeWithDocument` returns
+portable `Bundle` (format revision 3). `DocumentSession.analyze` returns
 `(Bundle × Option ActiveAnalysis)`, pairing the validated `Bundle` with an
 optional live read-only handle (`some active` when at least one request was
-analyzed) bound to the current warm overlay document version; any subsequent
-overlay `didChange` or `didClose` invalidates that handle (surface error
-`ClientError.staleDocument`). Optional feature server errors degrade into
-`Outcome.failed` and missing capabilities into `Outcome.unsupported`;
-transport, protocol, version, cancellation, deadline, IO, and cleanup failures
-abort with a typed `ClientError`.
+analyzed) bound to the current warm overlay document version; that handle stays
+valid across unchanged-text reuse and fails with `ClientError.staleDocument`
+once a subsequent `didChange`, reopen, or release advances or closes that
+version. Optional feature server errors degrade into `Outcome.failed` and
+missing capabilities into `Outcome.unsupported`; transport, protocol, version,
+cancellation, deadline, IO, and cleanup failures abort with a typed
+`ClientError`.
 
 ### Session and overlay ownership
 
-- `analyzeWithClient` and `analyzeWithDocument` require every request (and
+- `analyzeWithClient` and `DocumentSession.analyze` require every request (and
   excerpt) to match `profile.key` and `client.matchesConfig profile.client`
   (comparing configs after canonicalizing `root`). Relative
   `AnalysisOverlay.document` paths resolve under `client.config.root`.
@@ -50,16 +52,25 @@ abort with a typed `ClientError`.
 - If a temporary scope times out waiting to enqueue `didClose`, it returns
   `documentCleanup uri version cause original?` and keeps the overlay reserved
   until `client.retryDocumentClose uri version` succeeds.
-- `analyzeWithDocument` updates `ownedRef` via `OwnedDocument.change` (falling
-  back to close + reopen if document sync is unsupported or the URI/language
-  changes, updating `ownedRef` immediately before waits) and returns
-  `(bundle, active?)` where `ActiveAnalysis` pairs the read-only versioned
-  `Document` handle with the composed `Projection` (exposing
-  `ActiveAnalysis.hover requestKey position` via `Projection.projectPosition?`,
-  never `OwnedDocument` mutation ownership). `ActiveAnalysis` stays valid only
-  until the underlying `OwnedDocument` is changed or closed (after which
-  `ActiveAnalysis.hover` fails with `ClientError.staleDocument`). Pass
-  `focusKey? := some key` to elaborate the full prefix while querying and
+- `DocumentSession` borrows an initialized `Client` (process ownership stays on
+  `Client.withSession` / `Client.close`) and owns at most one warm
+  `OwnedDocument` across edits (callers serialize mutating `analyze` / `release`
+  calls). `DocumentSession.analyze` updates the overlay via
+  `OwnedDocument.change` (reusing the admitted version unchanged when text is
+  identical, or falling back to close + reopen if sync is unsupported or the
+  URI/language changes) and returns `(bundle, active?)` where `ActiveAnalysis`
+  pairs the read-only versioned `Document` handle with the composed `Projection`
+  (exposing `ActiveAnalysis.hover requestKey position` via
+  `Projection.projectPosition?`, never `OwnedDocument` mutation ownership).
+  `DocumentSession.release` closes the overlay without closing `Client`,
+  retaining the owned overlay across retryable errors (such as `queueFull`) and
+  clearing it only on success or definitive invalidation (`staleDocument`,
+  `disconnected`, `closed`). `DocumentSession.withOverlay` scopes a session over
+  a borrowed `Client` with bounded close retries (`client.config.timeoutMs`),
+  transitioning to `.awaitingClose` on `queueFull` exhaustion and surfacing
+  `ClientError.documentCleanup uri version cause original?` (preserving both
+  action and cleanup errors so `client.retryDocumentClose` recovers cleanly).
+  Pass `focusKey? := some key` to elaborate the full prefix while querying and
   returning only that request. Offline/batch analysis uses `AnalysisOptions`
   (`maxQueriesPerCodeBlock := 32`, `includeDefinitions := true` by default);
   live editor sessions use `VersoRosetta.LiveAnalysisOptions` (which always sets

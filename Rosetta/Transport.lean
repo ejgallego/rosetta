@@ -251,7 +251,11 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
       let deadline := (← IO.monoMsNow) + config.timeoutMs
       state.atomically do
         let s ← get
-        unless s.stopWriter do set (← enqueue config s { payload, deadline })
+        unless s.stopWriter do
+          match ← (enqueue config s { payload, deadline }).toBaseIO with
+          | .ok s => set s
+          | .error .queueFull => throw ClientError.disconnected
+          | .error err => throw err
     else if method == "textDocument/publishDiagnostics" then
       let params ← protocol <| fromJson? (α := Lsp.PublishDiagnosticsParams) params
       state.atomically do

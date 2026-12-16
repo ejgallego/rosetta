@@ -326,9 +326,8 @@ def OwnedDocument.change (document : OwnedDocument) (text : String) : EIO Client
   return { document with version }
 
 private def Client.closeDocument (client : Client) (uri : String) (version : Int)
-    (owner : OverlayOwner) : EIO ClientError Unit := do
+    (owner : OverlayOwner) (allowRetry : Bool := owner == .scoped) : EIO ClientError Unit := do
   let payload := notification "textDocument/didClose" (some (didCloseParams uri))
-  let releaseScope := owner == .scoped
   let retryDeadline := (← IO.monoMsNow) + client.config.timeoutMs
   let mut retry := false
   repeat
@@ -350,7 +349,7 @@ private def Client.closeDocument (client : Client) (uri : String) (version : Int
         wakePendingForUri s uri
         return true
       catch
-      | .queueFull => if releaseScope then return false else throw ClientError.queueFull
+      | .queueFull => if allowRetry then return false else throw ClientError.queueFull
       | error => throw error
     if closed then return
     retry := true
@@ -360,6 +359,12 @@ private def Client.closeDocument (client : Client) (uri : String) (version : Int
 /-- Close a caller-owned overlay, checking that its version is still current. -/
 def OwnedDocument.close (document : OwnedDocument) : EIO ClientError Unit :=
   document.client.closeDocument document.uri document.version .caller
+
+/-- Close a caller-owned overlay with bounded retries for scoped cleanup,
+transitioning to `.awaitingClose` on `queueFull` exhaustion so
+`Client.retryDocumentClose` can complete teardown. -/
+private def OwnedDocument.closeScoped (document : OwnedDocument) : EIO ClientError Unit :=
+  document.client.closeDocument document.uri document.version .caller (allowRetry := true)
 
 /-- The exact text belonging to this admitted document version. -/
 def Document.text (document : Document) : EIO ClientError String := do
