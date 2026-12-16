@@ -7,6 +7,7 @@ import VersoRosetta
 import RosettaProverProfiles
 import RosettaWorkflow
 import WorkflowSupport
+import TestSupport
 
 open Verso Verso.Doc Verso.Genre.Manual VersoRosetta
 
@@ -676,8 +677,9 @@ run_cmd do
         | some t => collectHovers infoState t.get acc
         | none => acc
   let serverOpts := Lean.Elab.inServer.set baseOpts true
-  let liveServerOpts := VersoRosetta.rosetta.live.set serverOpts true
+  let liveServerOpts := TestSupport.liveServerOpts baseOpts
   let liveBatchOpts := VersoRosetta.rosetta.live.set baseOpts true
+  let mockLsp ← TestSupport.mockLspPath
   try
     -- 1. Inert when rosetta.live = false (even in server) OR when Elab.inServer = false (batch build).
     let neverLaunched := String.intercalate "\n" [
@@ -825,57 +827,10 @@ run_cmd do
       let dirB := base / "wsB"
       IO.FS.createDir dirA
       IO.FS.createDir dirB
-      let mockScript := base / "ws_mock.py"
-      IO.FS.writeFile mockScript <|
-        "import json, os, sys\n" ++
-        "def read_msg():\n" ++
-        "    h = {}\n" ++
-        "    while True:\n" ++
-        "        l = sys.stdin.buffer.readline()\n" ++
-        "        if not l: return None\n" ++
-        "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-        "        k, v = l.decode().split(':', 1)\n" ++
-        "        h[k.strip().lower()] = v.strip()\n" ++
-        "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-        "def send(m):\n" ++
-        "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-        "    sys.stdout.buffer.flush()\n" ++
-        "tag = os.path.basename(os.getcwd())\n" ++
-        "bad_once = os.environ.get('BAD_ONCE') == '1'\n" ++
-        "flag = os.path.join(os.getcwd(), 'tripped')\n" ++
-        "while True:\n" ++
-        "    m = read_msg()\n" ++
-        "    if m is None: break\n" ++
-        "    meth = m.get('method')\n" ++
-        "    if meth == 'initialize':\n" ++
-        "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1}}})\n" ++
-        "    elif meth == 'textDocument/didOpen':\n" ++
-        "        doc = m['params']['textDocument']\n" ++
-        "        send({'method': 'textDocument/publishDiagnostics', 'params': {'uri': doc['uri'], 'version': doc['version'], 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 3}}, 'severity': 2, 'message': 'from-' + tag}]}})\n" ++
-        "    elif meth == 'textDocument/diagnostic':\n" ++
-        "        if bad_once and not os.path.exists(flag):\n" ++
-        "            open(flag, 'w').write('1')\n" ++
-        "            sys.stdout.buffer.write(b'Content-Length: 5\\r\\n\\r\\n{bad!')\n" ++
-        "            sys.stdout.buffer.flush()\n" ++
-        "            break\n" ++
-        "        send({'id': m['id'], 'result': {'items': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 3}}, 'severity': 2, 'message': 'from-' + tag}]}})\n" ++
-        "    elif meth == 'shutdown':\n" ++
-        "        send({'id': m['id'], 'result': None})\n" ++
-        "    elif meth == 'exit':\n" ++
-        "        break\n"
       let rootRef ← IO.mkRef dirA
       let mkMockProfile (ctxName : String) (envVars : Array (String × Option String)) : EIO Rosetta.ClientError Rosetta.ContextProfile := do
         let root ← rootRef.get
-        return {
-          key := ctxName, languageId := "mock"
-          client := { command := "python3", args := #[mockScript.toString], root, env := envVars, timeoutMs := 5000 }
-          overlay := Rosetta.AnalysisOverlay.static "Doc.mock"
-          collectDiagnostics := fun doc cancel? => do
-            let r ← doc.request "textDocument/diagnostic"
-              (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-            let items ← EIO.ofExcept <| (r.getObjValAs? (Array Lean.Lsp.Diagnostic) "items").mapError Rosetta.ClientError.protocol
-            return { coverage := "mock", diagnostics := items } }
+        return TestSupport.mockProfile ctxName "mock" "ws_tag" mockLsp root (env := envVars)
       let fileMap := Lean.FileMap.ofString "abc\n"
       let cmdCtx : Lean.Elab.Command.Context := {
         fileName := "<ws-switch>", fileMap, snap? := none, cancelTk? := none }
@@ -939,40 +894,6 @@ run_cmd do
       -- (f) Incomplete CloseReport during automatic client replacement is propagated as a warning.
       let holderRelease := base / "release-holder"
       let holderDone := base / "holder-done"
-      let leakMock := base / "leak_mock.py"
-      IO.FS.writeFile leakMock <|
-        "import json, os, subprocess, sys\n" ++
-        "def read_msg():\n" ++
-        "    h = {}\n" ++
-        "    while True:\n" ++
-        "        l = sys.stdin.buffer.readline()\n" ++
-        "        if not l: return None\n" ++
-        "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-        "        k, v = l.decode().split(':', 1)\n" ++
-        "        h[k.strip().lower()] = v.strip()\n" ++
-        "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-        "def send(m):\n" ++
-        "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-        "    sys.stdout.buffer.flush()\n" ++
-        "rel = os.environ['ROSETTA_RELEASE']\n" ++
-        "done = os.environ['ROSETTA_DONE']\n" ++
-        "hold = os.environ.get('ROSETTA_HOLD', '1') == '1'\n" ++
-        "holder_code = f'import os, time\\ndeadline = time.monotonic() + 10\\nwhile not os.path.exists({rel!r}) and time.monotonic() < deadline:\\n    time.sleep(0.01)\\nopen({done!r}, \"w\").write(\"1\")\\n'\n" ++
-        "while True:\n" ++
-        "    m = read_msg()\n" ++
-        "    if m is None: break\n" ++
-        "    meth = m.get('method')\n" ++
-        "    if meth == 'initialize':\n" ++
-        "        if hold:\n" ++
-        "            subprocess.Popen([sys.executable, '-c', holder_code], start_new_session=True, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)\n" ++
-        "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1}}})\n" ++
-        "    elif meth == 'textDocument/diagnostic':\n" ++
-        "        send({'id': m['id'], 'result': {'items': []}})\n" ++
-        "    elif meth == 'shutdown':\n" ++
-        "        send({'id': m['id'], 'result': None})\n" ++
-        "    elif meth == 'exit':\n" ++
-        "        break\n"
       let leakReq (ctx key text : String) : Rosetta.Request := {
         context := ctx, key, kind := .code, text
         origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
@@ -987,20 +908,11 @@ run_cmd do
           resolve := do
             let root ← leakRoot1.get
             let hold := if root == dirA then "1" else "0"
-            return ({
-              key := "leak-replace-active", languageId := "mock"
-              client := {
-                command := "python3", args := #[leakMock.toString], root
-                env := #[("ROSETTA_RELEASE", some holderRelease1.toString),
-                         ("ROSETTA_DONE", some holderDone1.toString),
-                         ("ROSETTA_HOLD", some hold)], timeoutMs := 5000 }
-              overlay := Rosetta.AnalysisOverlay.static "Doc.mock"
-              collectDiagnostics := fun doc cancel? => do
-                let t ← doc.text
-                recoveredTexts.modify (·.push t)
-                discard <| doc.request "textDocument/diagnostic"
-                  (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-                return { coverage := "mock", diagnostics := #[] } }, some "") }
+            return (TestSupport.mockProfile "leak-replace-active" "mock" "hold_stdio" mockLsp root
+              (env := #[("ROSETTA_RELEASE", some holderRelease1.toString),
+                        ("ROSETTA_DONE", some holderDone1.toString),
+                        ("ROSETTA_HOLD", some hold)])
+              (onText? := some fun t => recoveredTexts.modify (·.push t)), some "") }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest (leakReq "leak-replace-active" "b1" "def first := 1\n") Lean.Syntax.missing
         leakRoot1.set dirB
@@ -1013,9 +925,7 @@ run_cmd do
         finally
           discard <| VersoRosetta.closeLiveSession "leak-replace-active"
           IO.FS.writeFile holderRelease1 "go\n"
-          let deadline := (← IO.monoMsNow) + 3000
-          while !(← holderDone1.pathExists) && (← IO.monoMsNow) < deadline do
-            IO.sleep 10
+          discard <| TestSupport.waitForPath holderDone1 3000
       let leak1Texts ← stLeak1.messages.toList.mapM (·.data.toString)
       unless leak1Texts.any (fun t => t.contains "live analysis failed:" && t.contains "cleanup") do
         Lean.throwError m!"incomplete CloseReport during uncancelled automatic replacement was dropped: {repr leak1Texts}"
@@ -1023,10 +933,9 @@ run_cmd do
       unless seenOverlays.size == 2 do
         Lean.throwError m!"expected 2 analyzed overlays (b1 and recovered b3), got {seenOverlays.size}"
       let recovered := seenOverlays[1]!
-      let idxOf (needle : String) : Option Nat :=
-        (recovered.splitOn needle).head?.bind fun prefixPart =>
-          if prefixPart.length < recovered.length then some prefixPart.length else none
-      match idxOf "def first := 1", idxOf "def second := first", idxOf "#check second" with
+      match TestSupport.indexOf? recovered "def first := 1",
+          TestSupport.indexOf? recovered "def second := first",
+          TestSupport.indexOf? recovered "#check second" with
       | some i1, some i2, some i3 =>
         unless i1 < i2 && i2 < i3 do
           Lean.throwError m!"recovered overlay blocks out of order: {repr recovered}"
@@ -1043,16 +952,8 @@ run_cmd do
         VersoRosetta.registerLiveContext "matches-config-recover" {
           resolve := do
             let root ← cfgRootRef.get
-            return ({
-              key := "matches-config-recover", languageId := "mock"
-              client := { command := "python3", args := #[mockScript.toString], root, timeoutMs := 5000 }
-              overlay := Rosetta.AnalysisOverlay.static "Doc.mock"
-              collectDiagnostics := fun doc cancel? => do
-                let t ← doc.text
-                cfgOverlays.modify (·.push t)
-                discard <| doc.request "textDocument/diagnostic"
-                  (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-                return { coverage := "mock", diagnostics := #[] } }, some "") }
+            return (TestSupport.mockProfile "matches-config-recover" "mock" "ws_tag" mockLsp root
+              (onText? := some fun t => cfgOverlays.modify (·.push t)), some "") }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest (leakReq "matches-config-recover" "b1" "first\n")
             Lean.Syntax.missing (checkProfile? := some passMockCheck)
@@ -1075,10 +976,9 @@ run_cmd do
       unless cfgSeen.size == 2 do
         Lean.throwError m!"expected 2 analyzed overlays for matchesConfig recovery (b1 and b3), got {cfgSeen.size}: {repr cfgSeen}"
       let cfgRecovered := cfgSeen[1]!
-      let idxIn (haystack needle : String) : Option Nat :=
-        (haystack.splitOn needle).head?.bind fun prefixPart =>
-          if prefixPart.length < haystack.length then some prefixPart.length else none
-      match idxIn cfgRecovered "first\n", idxIn cfgRecovered "second\n", idxIn cfgRecovered "third\n" with
+      match TestSupport.indexOf? cfgRecovered "first\n",
+          TestSupport.indexOf? cfgRecovered "second\n",
+          TestSupport.indexOf? cfgRecovered "third\n" with
       | some i1, some i2, some i3 =>
         unless i1 < i2 && i2 < i3 do
           Lean.throwError m!"matchesConfig recovered overlay blocks out of order: {repr cfgRecovered}"
@@ -1096,18 +996,10 @@ run_cmd do
               let _ ← BaseIO.asTask (prio := .dedicated) do
                 IO.sleep 150
                 leakCancel.cancel
-            return ({
-              key := "leak-replace", languageId := "mock"
-              client := {
-                command := "python3", args := #[leakMock.toString], root
-                env := #[("ROSETTA_RELEASE", some holderRelease.toString),
-                         ("ROSETTA_DONE", some holderDone.toString),
-                         ("ROSETTA_HOLD", some "1")], timeoutMs := 5000 }
-              overlay := Rosetta.AnalysisOverlay.static "Doc.mock"
-              collectDiagnostics := fun doc cancel? => do
-                discard <| doc.request "textDocument/diagnostic"
-                  (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-                return { coverage := "mock", diagnostics := #[] } }, some "")
+            return (TestSupport.mockProfile "leak-replace" "mock" "hold_stdio" mockLsp root
+              (env := #[("ROSETTA_RELEASE", some holderRelease.toString),
+                        ("ROSETTA_DONE", some holderDone.toString),
+                        ("ROSETTA_HOLD", some "1")]), some "")
           options := { cancel? := some leakCancel } }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "leak-replace") Lean.Syntax.missing
         leakRootRef.set dirB
@@ -1116,9 +1008,7 @@ run_cmd do
           (actLeak.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
         finally
           IO.FS.writeFile holderRelease "go\n"
-          let deadline := (← IO.monoMsNow) + 3000
-          while !(← holderDone.pathExists) && (← IO.monoMsNow) < deadline do
-            IO.sleep 10
+          discard <| TestSupport.waitForPath holderDone 3000
       let leakTexts ← stLeak.messages.toList.mapM (·.data.toString)
       unless leakTexts.any (fun t => t.contains "live analysis failed:" && t.contains "cleanup") do
         Lean.throwError m!"incomplete CloseReport during cancelled automatic replacement was dropped: {repr leakTexts}"
@@ -1280,51 +1170,11 @@ run_cmd do
       unless latchStartupWarns.length == 1 && latchRecoveredErr do
         Lean.throwError m!"startup failure latch/recovery mismatch: {repr latchMsgs}"
       -- Focus-only live query check: adding a second block must NOT send hover or definition RPCs for block 1.
-      let countMock := dir / "count_mock.py"
       let countLog := dir / "rpc_counts.jsonl"
-      IO.FS.writeFile countMock <|
-        "import json, os, sys\n" ++
-        "log = os.environ['ROSETTA_COUNT_LOG']\n" ++
-        "def read_msg():\n" ++
-        "    h = {}\n" ++
-        "    while True:\n" ++
-        "        l = sys.stdin.buffer.readline()\n" ++
-        "        if not l: return None\n" ++
-        "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-        "        k, v = l.decode().split(':', 1)\n" ++
-        "        h[k.strip().lower()] = v.strip()\n" ++
-        "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-        "def send(m):\n" ++
-        "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-        "    sys.stdout.buffer.flush()\n" ++
-        "while True:\n" ++
-        "    m = read_msg()\n" ++
-        "    if m is None: break\n" ++
-        "    meth = m.get('method')\n" ++
-        "    if meth == 'initialize':\n" ++
-        "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True, 'definitionProvider': True}}})\n" ++
-        "    elif meth == 'textDocument/diagnostic':\n" ++
-        "        send({'id': m['id'], 'result': {'items': []}})\n" ++
-        "    elif meth == 'textDocument/hover':\n" ++
-        "        open(log, 'a').write(json.dumps({'method': meth, 'pos': m['params']['position']}) + '\\n')\n" ++
-        "        send({'id': m['id'], 'result': {'contents': {'kind': 'plaintext', 'value': 'h'}}})\n" ++
-        "    elif meth == 'textDocument/definition':\n" ++
-        "        open(log, 'a').write(json.dumps({'method': meth, 'pos': m['params']['position']}) + '\\n')\n" ++
-        "        send({'id': m['id'], 'result': []})\n" ++
-        "    elif meth == 'shutdown':\n" ++
-        "        send({'id': m['id'], 'result': None})\n" ++
-        "    elif meth == 'exit':\n" ++
-        "        break\n"
-      let focusProfile (k : String) : EIO Rosetta.ClientError Rosetta.ContextProfile := pure {
-        key := k, languageId := "mock"
-        client := { command := "python3", args := #[countMock.toString], root := dir
-                    env := #[("ROSETTA_COUNT_LOG", some countLog.toString)], timeoutMs := 5000 }
-        overlay := Rosetta.AnalysisOverlay.static "Focus.mock"
-        collectDiagnostics := fun doc cancel? => do
-          discard <| doc.request "textDocument/diagnostic"
-            (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-          return { coverage := "mock", diagnostics := #[], tokens? := some (.ok #[]) } }
+      let focusProfile (k : String) : EIO Rosetta.ClientError Rosetta.ContextProfile := pure <|
+        TestSupport.mockProfile k "mock" "count_rpc" mockLsp dir
+          (docPath := "Focus.mock") (env := #[("ROSETTA_COUNT_LOG", some countLog.toString)])
+          (tokens? := some (.ok #[]))
       let fRef1 : Rosetta.Request := {
         key := "r1", context := "focus-live", kind := .reference, text := "alpha"
         origins := #[⟨"authored:///<editor>", 0, 0⟩] }
@@ -1362,20 +1212,13 @@ run_cmd do
       -- `{ requestTimeoutMs? := some 2000 }`) always send ZERO speculative hover/definition RPCs
       -- for multi-identifier `.code` blocks.
       let codeCountLog := dir / "code_rpc_counts.jsonl"
-      let codeCountProfile (k : String) : EIO Rosetta.ClientError Rosetta.ContextProfile := pure {
-        key := k, languageId := "mock"
-        client := { command := "python3", args := #[countMock.toString], root := dir
-                    env := #[("ROSETTA_COUNT_LOG", some codeCountLog.toString)], timeoutMs := 5000 }
-        overlay := Rosetta.AnalysisOverlay.static "CodeCount.mock"
-        collectDiagnostics := fun doc cancel? => do
-          discard <| doc.request "textDocument/diagnostic"
-            (Lean.Json.mkObj [("textDocument", Lean.Json.mkObj [("uri", Lean.toJson doc.uri)])]) 5000 cancel?
-          return {
-            coverage := "mock", diagnostics := #[]
-            tokens? := some (.ok #[
-              { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := "function", modifiers := #[] },
-              { range := ⟨⟨0, 6⟩, ⟨0, 10⟩⟩, tokenType := "variable", modifiers := #[] },
-              { range := ⟨⟨0, 11⟩, ⟨0, 16⟩⟩, tokenType := "type", modifiers := #[] }]) } }
+      let codeCountProfile (k : String) : EIO Rosetta.ClientError Rosetta.ContextProfile := pure <|
+        TestSupport.mockProfile k "mock" "count_rpc" mockLsp dir
+          (docPath := "CodeCount.mock") (env := #[("ROSETTA_COUNT_LOG", some codeCountLog.toString)])
+          (tokens? := some (.ok #[
+            { range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, tokenType := "function", modifiers := #[] },
+            { range := ⟨⟨0, 6⟩, ⟨0, 10⟩⟩, tokenType := "variable", modifiers := #[] },
+            { range := ⟨⟨0, 11⟩, ⟨0, 16⟩⟩, tokenType := "type", modifiers := #[] }]))
       let fCode : Rosetta.Request := {
         key := "c1", context := "code-no-eager", kind := .code, text := "alpha beta gamma\n"
         origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
@@ -1863,8 +1706,7 @@ A new introduction adds lines before the unchanged code.
 😀 {lspRef "bracketless" (context := "isabelle")}`step`.
 :::::::
 
-private def check (condition : Bool) (message : String) : IO Unit :=
-  unless condition do throw <| IO.userError message
+open TestSupport (check)
 
 private def checkOrigins (path : System.FilePath) (request : Request) : IO Unit := do
   let text ← IO.ofExcept request.checkedSourceIndex
@@ -3093,82 +2935,11 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   IO.FS.withTempDir fun hoverTmp => do
     let hoverRoot ← IO.FS.realPath hoverTmp
     let versoRoot ← IO.FS.realPath "."
+    let mockLsp ← TestSupport.mockLspPath
+    let proxyScript ← TestSupport.leanCancelFilterPath
     let tokenlessLog := hoverRoot / "tokenless_hovers.log"
-    let tokenlessScript := hoverRoot / "tokenless_mock.py"
-    IO.FS.writeFile tokenlessScript <|
-      "import json, os, sys\n" ++
-      "log = os.environ['ROSETTA_TOKENLESS_LOG']\n" ++
-      "def read_msg():\n" ++
-      "    h = {}\n" ++
-      "    while True:\n" ++
-      "        l = sys.stdin.buffer.readline()\n" ++
-      "        if not l: return None\n" ++
-      "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-      "        k, v = l.decode().split(':', 1)\n" ++
-      "        h[k.strip().lower()] = v.strip()\n" ++
-      "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-      "def send(m):\n" ++
-      "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-      "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-      "    sys.stdout.buffer.flush()\n" ++
-      "while True:\n" ++
-      "    m = read_msg()\n" ++
-      "    if m is None: break\n" ++
-      "    meth = m.get('method')\n" ++
-      "    if meth == 'initialize':\n" ++
-      "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
-      "    elif meth == 'textDocument/diagnostic':\n" ++
-      "        send({'id': m['id'], 'result': {'items': []}})\n" ++
-      "    elif meth == 'textDocument/hover':\n" ++
-      "        pos = m['params']['position']\n" ++
-      "        with open(log, 'a') as f:\n" ++
-      "            f.write(f\"{pos['line']}:{pos['character']}\\n\")\n" ++
-      "        send({'id': m['id'], 'result': {'contents': {'kind': 'markdown', 'value': '**rocq-term** <script>alert(1)</script> [bad](javascript:x)'}}})\n" ++
-      "    elif meth == 'shutdown':\n" ++
-      "        send({'id': m['id'], 'result': None})\n" ++
-      "    elif meth == 'exit':\n" ++
-      "        break\n"
     let slowStarted := hoverRoot / "slow_started"
     let slowCancelled := hoverRoot / "slow_cancelled"
-    let slowScript := hoverRoot / "slow_hover_mock.py"
-    IO.FS.writeFile slowScript <|
-      "import json, os, sys\n" ++
-      "started = os.environ['ROSETTA_SLOW_STARTED']\n" ++
-      "cancelled = os.environ['ROSETTA_SLOW_CANCELLED']\n" ++
-      "def read_msg():\n" ++
-      "    h = {}\n" ++
-      "    while True:\n" ++
-      "        l = sys.stdin.buffer.readline()\n" ++
-      "        if not l: return None\n" ++
-      "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-      "        k, v = l.decode().split(':', 1)\n" ++
-      "        h[k.strip().lower()] = v.strip()\n" ++
-      "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-      "def send(m):\n" ++
-      "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-      "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-      "    sys.stdout.buffer.flush()\n" ++
-      "pending_hover = None\n" ++
-      "while True:\n" ++
-      "    m = read_msg()\n" ++
-      "    if m is None: break\n" ++
-      "    meth = m.get('method')\n" ++
-      "    if meth == 'initialize':\n" ++
-      "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
-      "    elif meth == 'textDocument/diagnostic':\n" ++
-      "        send({'id': m['id'], 'result': {'items': []}})\n" ++
-      "    elif meth == 'textDocument/hover':\n" ++
-      "        pending_hover = m['id']\n" ++
-      "        with open(started, 'w') as f: f.write('1')\n" ++
-      "    elif meth == '$/cancelRequest':\n" ++
-      "        if pending_hover is not None and m['params'].get('id') == pending_hover:\n" ++
-      "            with open(cancelled, 'w') as f: f.write('1')\n" ++
-      "            send({'id': pending_hover, 'error': {'code': -32800, 'message': 'cancelled'}})\n" ++
-      "            pending_hover = None\n" ++
-      "    elif meth == 'shutdown':\n" ++
-      "        send({'id': m['id'], 'result': None})\n" ++
-      "    elif meth == 'exit':\n" ++
-      "        break\n"
     let mkHoverDoc (block1Line : String) (includeBlock2 : Bool) : String := String.intercalate "\n" ([
       "import VersoManual",
       "import VersoRosetta",
@@ -3181,14 +2952,14 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       "    preamble := \"open Nat\" })",
       "run_cmd VersoRosetta.registerLiveProfile \"e2e-hover-tokenless\" (fun k => pure {",
       "    key := k, languageId := \"rocq\",",
-      s!"    client := \{ command := \"python3\", args := #[{repr tokenlessScript.toString}], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_TOKENLESS_LOG\", some {repr tokenlessLog.toString})], timeoutMs := 15000 },",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"tokenless\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_TOKENLESS_LOG\", some {repr tokenlessLog.toString})], timeoutMs := 15000 },",
       "    overlay := Rosetta.AnalysisOverlay.static \"Tokenless.v\",",
       "    collectDiagnostics := fun doc cancel? => do",
       "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
       "      return { coverage := \"tokenless\", diagnostics := #[] } })",
       "run_cmd VersoRosetta.registerLiveProfile \"e2e-hover-slow\" (fun k => pure {",
       "    key := k, languageId := \"mock-slow\",",
-      s!"    client := \{ command := \"python3\", args := #[{repr slowScript.toString}], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_SLOW_STARTED\", some {repr slowStarted.toString}), (\"ROSETTA_SLOW_CANCELLED\", some {repr slowCancelled.toString})], timeoutMs := 15000 },",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"slow_hover\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_SLOW_STARTED\", some {repr slowStarted.toString}), (\"ROSETTA_SLOW_CANCELLED\", some {repr slowCancelled.toString})], timeoutMs := 15000 },",
       "    overlay := Rosetta.AnalysisOverlay.static \"Slow.mock\",",
       "    collectDiagnostics := fun doc cancel? => do",
       "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
@@ -3244,56 +3015,6 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
     -- frames during the edit-cancellation test and prove pure `didChange` (`cancelledByEdit`)
     -- cancels the in-flight foreign hover RPC.
     let dropCancelFlag := hoverRoot / "drop_cancel_flag"
-    let proxyScript := hoverRoot / "lean_cancel_filter.py"
-    IO.FS.writeFile proxyScript <|
-      "import json, os, subprocess, sys, threading\n" ++
-      "drop_flag = os.environ['ROSETTA_DROP_CANCEL_FLAG']\n" ++
-      "child = subprocess.Popen(['lake', 'env', 'lean', '--server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n" ++
-      "def pump_out():\n" ++
-      "    fd = child.stdout.fileno()\n" ++
-      "    try:\n" ++
-      "        while True:\n" ++
-      "            chunk = os.read(fd, 4096)\n" ++
-      "            if not chunk: break\n" ++
-      "            sys.stdout.buffer.write(chunk)\n" ++
-      "            sys.stdout.buffer.flush()\n" ++
-      "    except Exception:\n" ++
-      "        pass\n" ++
-      "t = threading.Thread(target=pump_out, daemon=True)\n" ++
-      "t.start()\n" ++
-      "try:\n" ++
-      "    while True:\n" ++
-      "        headers = bytearray()\n" ++
-      "        clen = None\n" ++
-      "        while True:\n" ++
-      "            line = sys.stdin.buffer.readline()\n" ++
-      "            if not line:\n" ++
-      "                clen = -1\n" ++
-      "                break\n" ++
-      "            headers.extend(line)\n" ++
-      "            if line in (b'\\r\\n', b'\\n'): break\n" ++
-      "            if b':' in line:\n" ++
-      "                k, v = line.decode('ascii', 'ignore').split(':', 1)\n" ++
-      "                if k.strip().lower() == 'content-length':\n" ++
-      "                    clen = int(v.strip())\n" ++
-      "        if clen is None or clen < 0: break\n" ++
-      "        body = sys.stdin.buffer.read(clen)\n" ++
-      "        if len(body) < clen: break\n" ++
-      "        skip = False\n" ++
-      "        if os.path.exists(drop_flag):\n" ++
-      "            try:\n" ++
-      "                if json.loads(body.decode('utf-8')).get('method') == '$/cancelRequest':\n" ++
-      "                    skip = True\n" ++
-      "            except Exception:\n" ++
-      "                pass\n" ++
-      "        if not skip:\n" ++
-      "            child.stdin.write(headers + body)\n" ++
-      "            child.stdin.flush()\n" ++
-      "finally:\n" ++
-      "    try: child.stdin.close()\n" ++
-      "    except Exception: pass\n" ++
-      "    t.join(timeout=5)\n" ++
-      "    sys.exit(child.wait())\n"
     let hClient ← IO.ofExcept <| (← (Rosetta.Client.start {
       command := "python3", args := #[proxyScript.toString], root := versoRoot.toString
       env := #[("ROSETTA_DROP_CANCEL_FLAG", some dropCancelFlag.toString)], timeoutMs := 60000 }).toBaseIO).mapError toString
@@ -3353,20 +3074,12 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
         let res ← (hDoc.hover ⟨40, 2⟩ 15000 (some cancelTk)).toBaseIO
         let elapsed := (← IO.monoMsNow) - t0
         return (res, elapsed)
-      let mut waited := 0
-      while !(← slowStarted.pathExists) && waited < 5000 do
-        IO.sleep 10
-        waited := waited + 10
-      check (← slowStarted.pathExists) "slow foreign hover RPC never reached mock server"
+      check (← TestSupport.waitForPath slowStarted 5000) "slow foreign hover RPC never reached mock server"
       cancelTk.cancel
       let (slowRes, slowElapsed) ← IO.ofExcept (← IO.wait slowTask)
       check (slowElapsed < 5000 && (match slowRes with | .error (.cancelled _) => true | _ => false))
         s!"cancelled live hover did not abort promptly: elapsed={slowElapsed}ms"
-      let mut waitedCancel := 0
-      while !(← slowCancelled.pathExists) && waitedCancel < 3000 do
-        IO.sleep 10
-        waitedCancel := waitedCancel + 10
-      check (← slowCancelled.pathExists) "cancelled live hover did not forward $/cancelRequest to foreign prover"
+      check (← TestSupport.waitForPath slowCancelled 3000) "cancelled live hover did not forward $/cancelRequest to foreign prover"
       -- In-flight `didChange` edit cancellation (with client `$/cancelRequest` dropped by the proxy so
       -- Lean receives only `didChange`) must trigger `cancelledByEdit` and forward `$/cancelRequest` to
       -- the foreign prover promptly while advancing the document to `hvUndo`.
@@ -3379,20 +3092,12 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
             let res ← (hDoc.hover ⟨40, 2⟩ 15000 none).toBaseIO
             let elapsed := (← IO.monoMsNow) - t0
             return (res, elapsed)
-          let mut waitedEdit := 0
-          while !(← slowStarted.pathExists) && waitedEdit < 5000 do
-            IO.sleep 10
-            waitedEdit := waitedEdit + 10
-          check (← slowStarted.pathExists) "second slow foreign hover RPC never reached mock server"
+          check (← TestSupport.waitForPath slowStarted 5000) "second slow foreign hover RPC never reached mock server"
           let hDocUndo ← IO.ofExcept <| (← (hDoc.change hvUndo).toBaseIO).mapError toString
           let (_, editElapsed) ← IO.ofExcept (← IO.wait editHoverTask)
           check (editElapsed < 5000)
             s!"in-flight hover did not abort promptly on didChange: elapsed={editElapsed}ms"
-          let mut waitedEditCancel := 0
-          while !(← slowCancelled.pathExists) && waitedEditCancel < 3000 do
-            IO.sleep 10
-            waitedEditCancel := waitedEditCancel + 10
-          check (← slowCancelled.pathExists)
+          check (← TestSupport.waitForPath slowCancelled 3000)
             "didChange edit cancellation did not forward $/cancelRequest to foreign prover"
           pure hDocUndo
         finally
@@ -3417,37 +3122,6 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       IO.FS.createDir wsDirB
       let wsChoice := hoverRoot / "ws_choice.txt"
       IO.FS.writeFile wsChoice wsDirA.toString
-      let wsMock := hoverRoot / "ws_hover_mock.py"
-      IO.FS.writeFile wsMock <|
-        "import json, os, sys\n" ++
-        "def read_msg():\n" ++
-        "    h = {}\n" ++
-        "    while True:\n" ++
-        "        l = sys.stdin.buffer.readline()\n" ++
-        "        if not l: return None\n" ++
-        "        if l in (b'\\r\\n', b'\\n'): break\n" ++
-        "        k, v = l.decode().split(':', 1)\n" ++
-        "        h[k.strip().lower()] = v.strip()\n" ++
-        "    return json.loads(sys.stdin.buffer.read(int(h['content-length'])).decode())\n" ++
-        "def send(m):\n" ++
-        "    b = json.dumps({'jsonrpc': '2.0', **m}).encode()\n" ++
-        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n" ++
-        "    sys.stdout.buffer.flush()\n" ++
-        "tag = os.path.basename(os.getcwd())\n" ++
-        "while True:\n" ++
-        "    m = read_msg()\n" ++
-        "    if m is None: break\n" ++
-        "    meth = m.get('method')\n" ++
-        "    if meth == 'initialize':\n" ++
-        "        send({'id': m['id'], 'result': {'capabilities': {'textDocumentSync': 1, 'hoverProvider': True}}})\n" ++
-        "    elif meth == 'textDocument/diagnostic':\n" ++
-        "        send({'id': m['id'], 'result': {'items': []}})\n" ++
-        "    elif meth == 'textDocument/hover':\n" ++
-        "        send({'id': m['id'], 'result': {'contents': {'kind': 'markdown', 'value': 'hover-from-' + tag}}})\n" ++
-        "    elif meth == 'shutdown':\n" ++
-        "        send({'id': m['id'], 'result': None})\n" ++
-        "    elif meth == 'exit':\n" ++
-        "        break\n"
       let mkWsDoc (switchToB : Bool) : String := String.intercalate "\n" ([
         "import VersoManual",
         "import VersoRosetta",
@@ -3458,7 +3132,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
         s!"      let root := (← IO.FS.readFile {repr wsChoice.toString}).trimAscii.toString",
         "      return ({",
         "        key := \"ws-hover\", languageId := \"mock\",",
-        s!"        client := \{ command := \"python3\", args := #[{repr wsMock.toString}], root := root, timeoutMs := 15000 },",
+        s!"        client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"ws_hover\"], root := root, timeoutMs := 15000 },",
         "        overlay := Rosetta.AnalysisOverlay.static \"Ws.mock\",",
         "        collectDiagnostics := fun doc cancel? => do",
         "          discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
