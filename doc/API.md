@@ -323,7 +323,12 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
-    `.error msg`).
+    `.error msg`). Transactional directive expanders can wrap body elaboration
+    in `withDeferredLiveProjections (action : m (Option α))` so nested
+    `lspCode`, `lspRef`, and custom `projectLivePendingRequest` calls enqueue in
+    authored order, flush only when the outermost scope commits (`some _`), and
+    discard without starting a prover or polluting `livePrefixExt` on rollback
+    (`none`) or exception.
   - Close warm sessions explicitly via `closeLiveSession context` or
     `closeLiveSessions` (which detach existing pool entries before retiring
     them, so concurrent calls allocate a fresh slot). See

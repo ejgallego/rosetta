@@ -52,6 +52,7 @@ open VersoRosetta
 #check VersoRosetta.registerLiveProfile
 #check VersoRosetta.projectLiveRequest
 #check VersoRosetta.projectLivePendingRequest
+#check VersoRosetta.withDeferredLiveProjections
 #check VersoRosetta.closeLiveSession
 #check VersoRosetta.closeLiveSessions
 #check VersoRosetta.sourceContentHash

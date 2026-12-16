@@ -1596,6 +1596,176 @@ run_cmd do
       let j1Out ← IO.Process.output { cmd := "lean", args := #["-j1", "--run", j1Script.toString] }
       unless j1Out.exitCode == 0 do
         Lean.throwError m!"-j1 slot cancellation regression failed (exit {j1Out.exitCode}):\nstdout: {j1Out.stdout}\nstderr: {j1Out.stderr}"
+
+    -- 4. Transactional deferred live projections (`withDeferredLiveProjections`):
+    --    (a) Mixed foreign card + `{lspRef}` + `lspCode` inside a Verso directive flush in exact authored order
+    --        on outer commit, while a preceding rolled-back directive with the exact same keys runs zero prover work.
+    --    (b) Nested commit followed by outer rollback runs zero prover work.
+    --    (c) Inner exception caught by outer discards inner work while preserving outer work; outer exception
+    --        restores `deferredLiveExt` to `none` with zero prover work.
+    --    (d) Retry with the exact same keys after rollback succeeds without key conflicts.
+    IO.FS.withTempDir fun txTmp => do
+      let txDir ← IO.FS.realPath txTmp
+      let txDoc := String.intercalate "\n" [
+        "open Verso Verso.Doc Verso.Doc.Elab Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+        s!"run_cmd VersoRosetta.registerLiveProfile \"tx-lean\" (Rosetta.ProverProfiles.leanProfile · \{",
+        s!"  client := \{ command := \"lean\", args := #[\"--server\"], root := {repr txDir.toString}, timeoutMs := 60000 }",
+        "  document? := some \"_TxDeferred.lean\" })",
+        "@[code_block]",
+        "def txForeignCard : CodeBlockExpanderOf CodeConfig",
+        "  | config, contents => do",
+        "    let req ← pendingCodeRequest config contents",
+        "    projectLivePendingRequest req (← Lean.getRef)",
+        "    ``(Block.other (Block.lspCode $(Lean.quote req)) #[])",
+        "private def runTxDirective (rollback : Bool) (blocks : Array Lean.Doc.VersoBlock) : DocElabM Lean.Term := do",
+        "  let savedEnv ← Lean.getEnv",
+        "  let res? ← VersoRosetta.withDeferredLiveProjections do",
+        "    let elaborated ← blocks.mapM elabBlock",
+        "    if rollback then",
+        "      Lean.setEnv savedEnv",
+        "      return none",
+        "    return some elaborated",
+        "  match res? with",
+        "  | some elaborated => ``(Block.concat #[$elaborated,*])",
+        "  | none => ``(Block.concat #[])",
+        "@[directive]",
+        "def txRollback : DirectiveExpanderOf Unit",
+        "  | (), blocks => runTxDirective true blocks",
+        "@[directive]",
+        "def txCommit : DirectiveExpanderOf Unit",
+        "  | (), blocks => runTxDirective false blocks",
+        "#docs (Genre.Manual) txManual \"Transactional Live\" :=",
+        ":::::::",
+        ":::txRollback",
+        "```txForeignCard \"c1\" (context := \"tx-lean\")",
+        "def cardVal : String := \"rolled_back_broken\"",
+        "```",
+        "",
+        "Broken ref: {lspRef \"r1\" (context := \"tx-lean\")}[`missing_rolled_back`].",
+        "",
+        "```lspCode \"c2\" (context := \"tx-lean\")",
+        "theorem brokenCard : cardVal = 0 := rfl",
+        "```",
+        ":::",
+        "",
+        ":::txCommit",
+        "```txForeignCard \"c1\" (context := \"tx-lean\")",
+        "def cardVal : Nat := 41",
+        "```",
+        "",
+        "Ref: {lspRef \"r1\" (context := \"tx-lean\")}[`cardVal`].",
+        "",
+        "```lspCode \"c2\" (context := \"tx-lean\")",
+        "theorem checkCard : cardVal + 1 = 42 := rfl",
+        "```",
+        ":::",
+        ":::::::",
+        ""]
+      let (txMsgs, txInfo, txEnv) ← elabOpts liveServerOpts txDoc
+      unless txMsgs.toList.isEmpty do
+        let ts ← txMsgs.toList.mapM (·.data.toString)
+        Lean.throwError m!"withDeferredLiveProjections Verso directive test emitted unexpected messages: {repr ts}"
+      let txHovers := txInfo.trees.foldl (init := #[]) fun acc t => collectHovers txInfo t acc
+      unless txHovers.any (fun (_, md) => md.contains "cardVal : Nat") do
+        Lean.throwError m!"missing live CustomHover for cardVal after committed deferred directive: {repr (txHovers.map (·.2))}"
+      let txSemToks := VersoRosetta.Internal.editorSemanticTokens txEnv
+      if txSemToks.isEmpty then
+        Lean.throwError "missing live semantic tokens after committed deferred directive"
+      -- Unit tests with a counting mock verifying exact flush timing (only outer commit runs prover work),
+      -- nested commit + outer rollback, inner/outer exceptions, and retry with identical keys after rollback.
+      let proverRuns ← IO.mkRef (#[] : Array String)
+      let txFileMap := Lean.FileMap.ofString "def good1 := 1\n"
+      let txCmdCtx : Lean.Elab.Command.Context := {
+        fileName := "<tx-deferred>", fileMap := txFileMap, snap? := none, cancelTk? := none }
+      let mkTxReq (key text : String) : Rosetta.Request := {
+        context := "tx-mock", key, kind := .code, text
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let actTxMock : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "tx-mock" <|
+          LiveContextConfig.ofProfile (pure <|
+            TestSupport.mockProfile "tx-mock" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => proverRuns.modify (·.push t)))
+        -- (b) Nested commit followed by outer rollback -> 0 prover runs at every step.
+        let rNested? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "nested-outer" "outer_discarded\n") Lean.Syntax.missing
+          let innerRes? ← VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkTxReq "nested-inner" "inner_discarded\n") Lean.Syntax.missing
+            return some ()
+          unless innerRes?.isSome do
+            Lean.throwError "inner deferred scope failed to commit"
+          unless (← proverRuns.get).isEmpty do
+            Lean.throwError "inner commit ran prover work before outer scope committed"
+          return (none : Option Unit)
+        unless rNested?.isNone && (← proverRuns.get).isEmpty do
+          Lean.throwError m!"outer rollback after nested commit ran prover work: {repr (← proverRuns.get)}"
+        -- (c1) Inner exception caught by outer: inner request discarded, outer request flushed on outer commit.
+        let rCatch? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "catch-outer" "outer_kept\n") Lean.Syntax.missing
+          try
+            discard <| VersoRosetta.withDeferredLiveProjections (α := Unit) do
+              VersoRosetta.projectLiveRequest (mkTxReq "catch-inner" "inner_thrown\n") Lean.Syntax.missing
+              Lean.throwError "inner boom"
+          catch _ =>
+            pure ()
+          unless (← proverRuns.get).isEmpty do
+            Lean.throwError "outer scope ran prover work before committing"
+          return some ()
+        let runsAfterCatch ← proverRuns.get
+        unless rCatch?.isSome && runsAfterCatch.size == 1 &&
+            runsAfterCatch[0]!.contains "outer_kept" && !runsAfterCatch[0]!.contains "inner_thrown" do
+          Lean.throwError m!"caught inner exception mismatch: {repr runsAfterCatch}"
+        -- (c2) Outer exception: discards queued work, restores `deferredLiveExt` to `none`,
+        -- so a subsequent direct `projectLiveRequest` runs immediately.
+        let mut outerThrew := false
+        try
+          discard <| Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections (α := Unit) do
+            VersoRosetta.projectLiveRequest (mkTxReq "outer-boom" "outer_thrown\n") Lean.Syntax.missing
+            Lean.throwError "outer boom"
+        catch _ =>
+          outerThrew := true
+        unless outerThrew && (← proverRuns.get).size == 1 do
+          Lean.throwError m!"outer exception ran prover work or did not propagate: {repr (← proverRuns.get)}"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkTxReq "after-throw" "post_throw_direct\n") Lean.Syntax.missing
+        let runsAfterDirect ← proverRuns.get
+        unless runsAfterDirect.size == 2 &&
+            runsAfterDirect[1]!.contains "post_throw_direct" && !runsAfterDirect[1]!.contains "outer_thrown" do
+          Lean.throwError m!"deferredLiveExt was not restored after outer exception: {repr runsAfterDirect}"
+        -- (d) Rollback then retry with the EXACT SAME keys (`retry-k1`, `retry-k2`) and different text:
+        -- zero prover work on rollback, zero key conflicts on retry, exact authored order on commit.
+        let rRoll? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k1" "rolled_back_k1\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k2" "rolled_back_k2\n") Lean.Syntax.missing
+          return (none : Option Unit)
+        unless rRoll?.isNone && (← proverRuns.get).size == 2 do
+          Lean.throwError m!"rolled-back retry attempt ran prover work: {repr (← proverRuns.get)}"
+        let rRetry? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k1" "committed_k1\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k2" "committed_k2\n") Lean.Syntax.missing
+          return some ()
+        let runsFinal ← proverRuns.get
+        unless rRetry?.isSome && runsFinal.size == 4 do
+          Lean.throwError m!"committed retry did not flush both deferred requests: {repr runsFinal}"
+        let finalOverlay := runsFinal[3]!
+        unless !finalOverlay.contains "rolled_back" do
+          Lean.throwError m!"rolled-back text leaked into committed retry overlay: {repr finalOverlay}"
+        match TestSupport.indexOf? finalOverlay "committed_k1\n",
+            TestSupport.indexOf? finalOverlay "committed_k2\n" with
+        | some i1, some i2 =>
+          unless i1 < i2 do
+            Lean.throwError m!"committed retry flushed out of authored order: {repr finalOverlay}"
+        | _, _ =>
+          Lean.throwError m!"committed retry missing expected blocks: {repr finalOverlay}"
+      let (_, stTxMock) ← (actTxMock.run txCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let txMockWarns ← stTxMock.messages.toList.filterMapM fun m => do
+        if m.severity == .warning || m.severity == .error then
+          let t ← m.data.toString
+          -- Ignore expected `from-` diagnostic from ws_tag mock; reject any Rosetta conflict/failure warning.
+          if t.contains "conflicting" || t.contains "live analysis failed:" then
+            return some t
+        return none
+      unless txMockWarns.isEmpty do
+        Lean.throwError m!"withDeferredLiveProjections mock tests emitted unexpected warnings: {repr txMockWarns}"
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

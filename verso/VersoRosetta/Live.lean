@@ -543,27 +543,21 @@ private def projectGeneratedErrors {m : Type → Type} [Monad m] [MonadLog m] [A
     let msg := sanitizeDiagnosticText diagnostic.message
     Lean.logAt fallbackRef (MessageData.ofFormat (.text s!"[rosetta:{context}] {msg}")) .error
 
-/-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
-registered for `request.context`, analyze the document's request prefix up to
-`request` in a persistent warm Rosetta session and project `request`'s
-diagnostics, hovers, and semantic tokens onto Lean's `MessageLog`, Verso's
-`CustomHover` `InfoTree`, and the chained LSP semantic-token and on-demand
-hover handlers. When `checkProfile?` is supplied, it runs after resolving the
-profile and before client startup, prefix-cache lookup, or prefix recording;
-returning `.error msg` logs a warning at `fallbackRef` and returns early.
-Switching languages (either via `registerLiveContext` or dynamically in
-`resolve`) resets the accumulated prefix for `request.context` so requests from
-different languages are never mixed. Never fails document elaboration:
-cancellations return silently and other server errors emit a warning at
-`fallbackRef`. -/
-def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
+private structure DeferredLiveProjection where
+  request : Request
+  fallbackRef : Syntax
+  sourceIndex? : Option EditorSourceIndex
+  checkProfile? : Option (ContextProfile → Except String Unit)
+
+private initialize deferredLiveExt : EnvExtension (Option (Array DeferredLiveProjection)) ←
+  registerEnvExtension (pure none) (asyncMode := .local)
+
+private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
     (request : Request) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none)
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
-  let opts ← getOptions
-  unless rosetta.live.get opts && Elab.inServer.get opts do return ()
   let env ← getEnv
   let some registered := (liveContextsExt.getState env)[request.context]? | return ()
   let coreCancel? := (← readThe Core.Context).cancelTk?
@@ -628,6 +622,70 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
       projectGeneratedErrors request.context newGenErrors fallbackRef
     if let some snapshot := result.snapshot? then
       projectSnapshotToEditor request snapshot fallbackRef sourceIndex?
+
+/-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
+registered for `request.context`, analyze the document's request prefix up to
+`request` in a persistent warm Rosetta session and project `request`'s
+diagnostics, hovers, and semantic tokens onto Lean's `MessageLog`, Verso's
+`CustomHover` `InfoTree`, and the chained LSP semantic-token and on-demand
+hover handlers. Inside `withDeferredLiveProjections`, records the projection in
+authored order without running prover work until the outermost transactional
+scope commits. When `checkProfile?` is supplied, it runs after resolving the
+profile and before client startup, prefix-cache lookup, or prefix recording;
+returning `.error msg` logs a warning at `fallbackRef` and returns early.
+Switching languages (either via `registerLiveContext` or dynamically in
+`resolve`) resets the accumulated prefix for `request.context` so requests from
+different languages are never mixed. Never fails document elaboration:
+cancellations return silently and other server errors emit a warning at
+`fallbackRef`. -/
+def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
+    [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
+    [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
+    (request : Request) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex := none)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
+  let opts ← getOptions
+  unless rosetta.live.get opts && Elab.inServer.get opts do return ()
+  if (deferredLiveExt.getState (← getEnv)).isSome then
+    modifyEnv fun env =>
+      deferredLiveExt.modifyState env (·.map (·.push { request, fallbackRef, sourceIndex?, checkProfile? }))
+    return ()
+  projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
+
+/-- Run `action` inside a transactional live-projection scope. While active,
+calls to `projectLiveRequest` (including `lspCode`, `lspRef`, and
+`projectLivePendingRequest`) enqueue projections in authored order without
+touching `livePrefixExt` or starting a prover. Scopes nest cleanly: committing
+(`some _`) an inner scope appends its queued entries to the outer scope, and
+only committing the outermost scope flushes all queued projections in exact
+authored order. Rolling back (`none`) or throwing an exception restores any
+outer queue and discards the scope's queued entries with zero prover work. -/
+def withDeferredLiveProjections
+    {m : Type → Type} {ε α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
+    [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]
+    [MonadLiftT BaseIO m] [MonadExcept ε m]
+    (action : m (Option α)) : m (Option α) := do
+  let outer? := deferredLiveExt.getState (← getEnv)
+  modifyEnv fun env => deferredLiveExt.setState env (some #[])
+  let result ← try
+      action
+    catch err =>
+      modifyEnv fun env => deferredLiveExt.setState env outer?
+      throw err
+  let queued := (deferredLiveExt.getState (← getEnv)).getD #[]
+  match result with
+  | some value =>
+    match outer? with
+    | some outerQueued =>
+      modifyEnv fun env => deferredLiveExt.setState env (some (outerQueued ++ queued))
+    | none =>
+      modifyEnv fun env => deferredLiveExt.setState env none
+      for item in queued do
+        projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
+    return some value
+  | none =>
+    modifyEnv fun env => deferredLiveExt.setState env outer?
+    return none
 
 private def findLiveHoverTarget (env : Environment) (pos : Lsp.Position) :
     Option (String × LivePrefixState × Request × Lsp.Position) := Id.run do
