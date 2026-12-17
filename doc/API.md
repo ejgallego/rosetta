@@ -10,7 +10,7 @@ context, `analyzeSharedSession profiles requests` to run multiple contexts
 sharing a compatible `ClientConfig` (compared via `ClientConfig.matches`) in one
 session, `analyzeWithClient client profile requests` to reuse a caller-owned
 initialized session, or `DocumentSession` (`DocumentSession.new` /
-`DocumentSession.withOverlay` + `DocumentSession.analyze`) to borrow an
+`Client.withDocumentSession` + `DocumentSession.analyze`) to borrow an
 initialized `Client` and keep a persistent `OwnedDocument` warm across edits.
 
 ```lean
@@ -32,7 +32,8 @@ optional live read-only handle (`some active` when at least one request was
 analyzed) bound to the current warm overlay document version; that handle stays
 valid across unchanged-text reuse and fails with `ClientError.staleDocument`
 once a subsequent `didChange`, reopen, or release advances or closes that
-version. Optional feature server errors degrade into `Outcome.failed` and
+version (or `ClientError.invalidInput "document is awaiting close"` if scoped
+teardown exhausted `queueFull` retries). Optional feature server errors degrade into `Outcome.failed` and
 missing capabilities into `Outcome.unsupported`; transport, protocol, version,
 cancellation, deadline, IO, and cleanup failures abort with a typed
 `ClientError`.
@@ -63,11 +64,12 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   (exposing `ActiveAnalysis.hover requestKey position` via
   `Projection.projectPosition?`, never `OwnedDocument` mutation ownership).
   `DocumentSession.release` closes the overlay without closing `Client`,
-  retaining the owned overlay across retryable errors (such as `queueFull`) and
-  clearing it only on success or definitive invalidation (`staleDocument`,
-  `disconnected`, `closed`). `DocumentSession.withOverlay` scopes a session over
-  a borrowed `Client` with bounded close retries (`client.config.timeoutMs`),
-  transitioning to `.awaitingClose` on `queueFull` exhaustion and surfacing
+  retaining the owned overlay only across retryable `ClientError.queueFull`
+  errors and clearing it on success or any other error (including
+  `staleDocument`, `disconnected`, `closed`, `io`, `deadline`, and `protocol`).
+  `Client.withDocumentSession` scopes a session over a borrowed `Client` with
+  bounded close retries (`client.config.timeoutMs`), transitioning to
+  `.awaitingClose` on `queueFull` exhaustion and surfacing
   `ClientError.documentCleanup uri version cause original?` (preserving both
   action and cleanup errors so `client.retryDocumentClose` recovers cleanly).
   Pass `focusKey? := some key` to elaborate the full prefix while querying and

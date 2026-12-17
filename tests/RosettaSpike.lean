@@ -1356,7 +1356,7 @@ private def documentSessionReleaseQueueChecks (config : ClientConfig) (file : Sy
         "DocumentSession.release retry did not close retained overlay"
       check (← failsWith active.document.text (fun err => err matches .staleDocument _ _ _))
         "released DocumentSession overlay did not invalidate ActiveAnalysis"
-      DocumentSession.withOverlay client fun session2 => do
+      client.withDocumentSession fun session2 => do
         let (_, active2?) ← session2.analyze profile #[req2] { maxQueriesPerCodeBlock := 0 }
         let some active2 := active2? | throw <| ClientError.protocol "reopened DocumentSession returned none"
         let state ← scopeRequest client
@@ -1387,9 +1387,9 @@ private def documentSessionWithOverlayQueueChecks (config : ClientConfig) (file 
       origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
     try
       let active1TextRef ← IO.mkRef ""
-      let result ← (DocumentSession.withOverlay client fun session => do
+      let result ← (client.withDocumentSession fun session => do
         let (_, active?) ← session.analyze profile #[req1] { maxQueriesPerCodeBlock := 0 }
-        let some active := active? | throw <| ClientError.protocol "withOverlay analyze returned none"
+        let some active := active? | throw <| ClientError.protocol "withDocumentSession analyze returned none"
         active1TextRef.set active.projection.text
         scopeVersion.set (some active.document.version)
         saturateScopeQueue client writes
@@ -1399,12 +1399,12 @@ private def documentSessionWithOverlayQueueChecks (config : ClientConfig) (file 
       let recovery? ← if expire then do
         let .error (.documentCleanup cleanupUri cleanupVersion .queueFull
             (some (.invalidInput "session callback failed"))) := result
-          | throw <| ClientError.protocol "expired DocumentSession.withOverlay lost queue or callback error"
+          | throw <| ClientError.protocol "expired Client.withDocumentSession lost queue or callback error"
         check (cleanupUri == uri && (← scopeVersion.get) == some cleanupVersion)
-          "expired DocumentSession.withOverlay reported wrong document identity"
+          "expired Client.withDocumentSession reported wrong document identity"
         let some pending ← client.document? uri | throw <| ClientError.protocol "missing awaitingClose overlay"
         check (← failsWith pending.text (fun err => err matches .invalidInput "document is awaiting close"))
-          "awaitingClose overlay remained readable after withOverlay exhaustion"
+          "awaitingClose overlay remained readable after withDocumentSession exhaustion"
         resume
         drainScopeWrites writes
         let stillOpen ← scopeRequest client
@@ -1413,13 +1413,13 @@ private def documentSessionWithOverlayQueueChecks (config : ClientConfig) (file 
         client.retryDocumentClose cleanupUri cleanupVersion
         pure (some (cleanupUri, cleanupVersion))
       else do
-        check result.isOk "transient queue pressure prevented DocumentSession.withOverlay close"
+        check result.isOk "transient queue pressure prevented Client.withDocumentSession close"
         drainScopeWrites writes
         pure none
       check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
         "DocumentSession cleanup left an overlay open on the borrowed client"
       -- Reopening the same URI on the same borrowed client succeeds cleanly.
-      DocumentSession.withOverlay client fun session => do
+      client.withDocumentSession fun session => do
         let (_, active2?) ← session.analyze profile #[req2] { maxQueriesPerCodeBlock := 0 }
         let some active2 := active2? | throw <| ClientError.protocol "reopened DocumentSession returned none"
         if let some (cleanupUri, cleanupVersion) := recovery? then
@@ -1433,7 +1433,7 @@ private def documentSessionWithOverlayQueueChecks (config : ClientConfig) (file 
         check (state.getObjValD "documents" == Json.mkObj [(uri, active2.projection.text)])
           "reopened DocumentSession did not open the same URI on the borrowed client"
       check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
-        "second DocumentSession.withOverlay left an overlay open"
+        "second Client.withDocumentSession left an overlay open"
     finally
       resume
 
@@ -1454,7 +1454,7 @@ private def documentSessionCancellationChecks (server : System.FilePath) (root :
     origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
   Client.withSession config fun client => do
     -- (a) Cancellation inside `profile.overlay` on first `analyze` must not open any overlay.
-    DocumentSession.withOverlay client fun session => do
+    client.withDocumentSession fun session => do
       let tk0 ← Std.CancellationToken.new
       let cancelFirst : ContextProfile := {
         baseProfile with
@@ -1508,8 +1508,8 @@ private def documentSessionServerReplyOverflowChecks (server : System.FilePath) 
   let req : Request := {
     key := "r1", context := "ds-overflow", kind := .code, text := "alpha\n"
     origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
-  -- (a) Action error from `analyze` after transport retirement is `.disconnected` (not `.queueFull`),
-  -- and `withOverlay` reports `.documentCleanup ... .disconnected (some .disconnected)`.
+  -- (a) Action error from `analyze` after transport retirement is `.protocol` (never `.queueFull`),
+  -- and `withDocumentSession` reports `.documentCleanup ... (.protocol _) (some (.protocol _))`.
   Client.withSession config fun client => do
     let profile : ContextProfile := {
       key := "ds-overflow", languageId := "test", client := config
@@ -1517,15 +1517,15 @@ private def documentSessionServerReplyOverflowChecks (server : System.FilePath) 
       collectDiagnostics := fun _ _ => do
         waitDisconnected client
         return { coverage := "overflow", diagnostics := #[] } }
-    let res ← (DocumentSession.withOverlay client fun session => do
+    let res ← (client.withDocumentSession fun session => do
       discard <| session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 }).toBaseIO
     check (!(← client.isAlive)) "server reply overflow did not retire transport"
-    let .error (.documentCleanup cleanupUri cleanupVersion .disconnected (some .disconnected)) := res
-      | throw <| ClientError.protocol s!"expected disconnected documentCleanup on server reply overflow, got: {repr res}"
+    let .error (.documentCleanup cleanupUri cleanupVersion (.protocol _) (some (.protocol _))) := res
+      | throw <| ClientError.protocol s!"expected protocol documentCleanup on server reply overflow, got: {repr res}"
     check (cleanupUri == uri) "server reply overflow reported wrong cleanup URI"
     check (← failsWith (client.retryDocumentClose cleanupUri cleanupVersion)
-      (fun err => err matches .disconnected))
-      "retryDocumentClose after server reply overflow did not report disconnected"
+      (fun err => err matches .protocol _))
+      "retryDocumentClose after server reply overflow did not report protocol error"
   -- (b) Custom action failure after server-reply transport retirement is preserved as `original?`.
   Client.withSession config fun client => do
     let profile : ContextProfile := {
@@ -1534,14 +1534,30 @@ private def documentSessionServerReplyOverflowChecks (server : System.FilePath) 
       collectDiagnostics := fun _ _ => do
         waitDisconnected client
         throw <| ClientError.invalidInput "action failed after overflow" }
-    let res ← (DocumentSession.withOverlay client fun session => do
+    let res ← (client.withDocumentSession fun session => do
       discard <| session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 }).toBaseIO
     check (!(← client.isAlive)) "server reply overflow (b) did not retire transport"
     check (match res with
-      | .error (.documentCleanup cleanupUri _ .disconnected (some (.invalidInput "action failed after overflow"))) =>
+      | .error (.documentCleanup cleanupUri _ (.protocol _) (some (.invalidInput "action failed after overflow"))) =>
         cleanupUri == uri
       | _ => false)
-      "withOverlay did not preserve original action error alongside disconnected cleanup"
+      "withDocumentSession did not preserve original action error alongside protocol cleanup"
+  -- (c) Explicit `DocumentSession.release` clears its held handle on terminal `.protocol` failure
+  -- so a subsequent retry returns `.ok ()` instead of spinning forever on a dead client.
+  Client.withSession config fun client => do
+    let profile : ContextProfile := {
+      key := "ds-overflow", languageId := "test", client := config
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => do
+        waitDisconnected client
+        return { coverage := "overflow", diagnostics := #[] } }
+    let session ← DocumentSession.new client
+    check (← failsWith (session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 })
+      (fun err => err matches .protocol _))
+      "analyze after server reply overflow did not fail with protocol error"
+    check (← failsWith session.release (fun err => err matches .protocol _))
+      "first DocumentSession.release on retired protocol transport did not report protocol error"
+    session.release
 
 private def scopeChecks (server : String) : EIO ClientError Unit := do
   let server ← IO.FS.realPath server
@@ -3220,7 +3236,7 @@ private def leanProfileChecks : EIO ClientError Unit :=
         client := baseClient, readinessTimeoutMs := 60000
         document? := some "Persistent.lean", preamble := "open Nat" }
       let persistentUri := System.Uri.pathToUri (dir / "Persistent.lean")
-      DocumentSession.withOverlay client fun session => do
+      client.withDocumentSession fun session => do
         let (b1, active1?) ← session.analyze persistentProfile #[defs] { maxQueriesPerCodeBlock := 0 }
         let some active1 := active1? | throw (.protocol "DocumentSession.analyze did not return ActiveAnalysis")
         let some doc1 ← client.document? persistentUri
@@ -3307,7 +3323,7 @@ private def leanProfileChecks : EIO ClientError Unit :=
           (fun error => error matches .staleDocument _ _ _))
           "DocumentSession.analyze returned a bundle for a superseded document version"
       check ((← client.document? persistentUri).isNone)
-        "DocumentSession.withOverlay leaked persistent overlay on scope exit"
+        "Client.withDocumentSession leaked persistent overlay on scope exit"
       -- 8. Workspace & external library source excerpts via live lean --server.
       let helperPath := dir / "Helper.lean"
       let helperText := "def helperVal : Nat := 42\ndef helperNext : Nat := helperVal + 1\n"

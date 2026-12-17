@@ -72,10 +72,10 @@ and `kill`), with no Linux `/proc` scanning:
   against the startup root to detect moved/re-symlinked workspaces) share
   canonical root resolution. `analyzeSharedSession` runs multiple compatible
   contexts in one LSP session; `DocumentSession` (`DocumentSession.new`,
-  `DocumentSession.withOverlay`, `DocumentSession.analyze`,
-  `DocumentSession.release`, replacing `analyzeWithDocument` with its raw
-  `ownedRef`) borrows an initialized `Client` and owns one warm `OwnedDocument`
-  across edits with optional `focusKey?` and
+  `Client.withDocumentSession`, `DocumentSession.syncOverlay`,
+  `DocumentSession.analyze`, `DocumentSession.release`, replacing
+  `analyzeWithDocument` with its raw `ownedRef`) borrows an initialized `Client`
+  and owns one warm `OwnedDocument` across edits with optional `focusKey?` and
   `AnalysisOptions.includeDefinitions`, returning `(Bundle × Option ActiveAnalysis)`
   (pairing the read-only versioned `Document` with `Projection`, plus
   `Projection.projectPosition?` and `ActiveAnalysis.hover`, valid across

@@ -473,6 +473,16 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
               if let some tok := cancel? then tok.cancel
               throw <| PostAdmissionError.ofClientError (ClientError.cancelled "analysis")
           let runOptions := options.toAnalysisOptions cancel?
+          let checkedProfile : ContextProfile := { profile with
+            overlay := do
+              let prepared ← profile.overlay
+              -- Synchronously check the original cancellation sources before
+              -- `DocumentSession.analyze` calls `syncOverlay`, closing the 5ms
+              -- dual-token poller window if `options.cancel?` fired inside `overlay`.
+              if ← isEitherCancelled coreCancel? options.cancel? then
+                if let some tok := cancel? then tok.cancel
+                throw <| ClientError.cancelled "analysis"
+              return prepared }
           let state ← match reusable? with
             | some state => pure state
             | none =>
@@ -485,7 +495,7 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
           let runOnce (s : LiveSessionState) : EIO ClientError (Bundle × Option ActiveAnalysis) := do
             -- Invalidate the published active overlay before mutating the overlay session.
             slot.activeRef.set none
-            s.session.analyze profile requests runOptions (focusKey? := some request.key)
+            s.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
           let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
             | .ok res => pure (res, state)
             | .error err =>
@@ -506,6 +516,7 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
                   throw <| PostAdmissionError.ofClientError err
               else
                 throw <| PostAdmissionError.ofClientError err
+          checkCancelledSlow
           if let some analysis := active? then
             let generation ← allocGeneration
             let identity : ActiveOverlayIdentity := {
