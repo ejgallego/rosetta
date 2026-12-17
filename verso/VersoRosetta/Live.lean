@@ -551,7 +551,12 @@ private structure DeferredLiveProjection where
   registrationId : Nat
   originCancelTk? : Option IO.CancelToken
 
-private initialize deferredLiveExt : EnvExtension (Option (Array DeferredLiveProjection)) ←
+private structure DeferredScope where
+  scopeId : Nat
+  alive : IO.Ref Bool
+  entries : Array DeferredLiveProjection
+
+private initialize deferredLiveExt : EnvExtension (Option DeferredScope) ←
   registerEnvExtension (pure none) (asyncMode := .local)
 
 private def mergeCoreCancelTokens (origin? current? : Option IO.CancelToken) :
@@ -559,12 +564,11 @@ private def mergeCoreCancelTokens (origin? current? : Option IO.CancelToken) :
   match origin?, current? with
   | none, tk? | tk?, none => return tk?
   | some origin, some current =>
+    if ← origin.isSet then return some origin
+    if ← current.isSet then return some current
     let combined ← IO.CancelToken.new
-    if (← origin.isSet) || (← current.isSet) then
-      combined.set
-    else
-      origin.onSet combined.set
-      current.onSet combined.set
+    origin.onSet combined.set
+    current.onSet combined.set
     return some combined
 
 private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
@@ -573,12 +577,9 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
     (request : Request) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none)
     (checkProfile? : Option (ContextProfile → Except String Unit) := none)
-    (expectedRegistrationId? : Option Nat := none)
     (originCancelTk? : Option IO.CancelToken := none) : m Unit := do
   let env ← getEnv
   let some registered := (liveContextsExt.getState env)[request.context]? | return ()
-  if let some expectedId := expectedRegistrationId? then
-    unless registered.registrationId == expectedId do return ()
   let coreCancel? ← mergeCoreCancelTokens originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := isEitherCancelled coreCancel? registered.config.options.cancel?
   if ← isCancelledNow then return ()
@@ -666,57 +667,78 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
   let env ← getEnv
-  if (deferredLiveExt.getState env).isSome then
-    let some registered := (liveContextsExt.getState env)[request.context]? | return ()
-    let originCancelTk? := (← readThe Core.Context).cancelTk?
-    if ← isEitherCancelled originCancelTk? registered.config.options.cancel? then return ()
-    modifyEnv fun env =>
-      deferredLiveExt.modifyState env (·.map (·.push {
-        request, fallbackRef, sourceIndex?, checkProfile?
-        registrationId := registered.registrationId
-        originCancelTk? }))
-    return ()
+  if let some scope := deferredLiveExt.getState env then
+    if ← (scope.alive.get : BaseIO Bool) then
+      let some registered := (liveContextsExt.getState env)[request.context]? | return ()
+      let originCancelTk? := (← readThe Core.Context).cancelTk?
+      if ← isEitherCancelled originCancelTk? registered.config.options.cancel? then return ()
+      modifyEnv fun env =>
+        deferredLiveExt.modifyState env (·.map fun sc =>
+          { sc with entries := sc.entries.push {
+            request, fallbackRef, sourceIndex?, checkProfile?
+            registrationId := registered.registrationId
+            originCancelTk? } })
+      return ()
   projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
 
-/-- Run `action` inside a transactional live-projection scope. While active,
-calls to `projectLiveRequest` (including `lspCode`, `lspRef`, and
+/-- Run `action` inside a transactional live-projection scope. Inert (no-op
+wrapper) unless both `rosetta.live` and `Elab.inServer` are enabled. While
+active, calls to `projectLiveRequest` (including `lspCode`, `lspRef`, and
 `projectLivePendingRequest`) skip unregistered or already-cancelled contexts and
 otherwise enqueue projections in authored order — capturing the active
 registration revision and originating `Core.Context.cancelTk?` — without
 touching `livePrefixExt` or starting a prover. Scopes nest cleanly: committing
 (`some _`) an inner scope appends its queued entries to the outer scope, and
 only committing the outermost scope flushes queued projections in exact authored
-order (discarding entries superseded by a later `registerLiveContext` and
-honoring both originating and current cancellation tokens). Rolling back
-(`none`) or exiting via any exception (including `CoreM` resource limits and
-interrupts) restores any outer queue via `try`/`finally` and discards the
-scope's queued entries with zero prover work. Because the queue lives in a
-branch-local `EnvExtension`, any environment savepoint that may be restored
-before projecting further inside `action` must be taken inside
-`withDeferredLiveProjections`. -/
+order (honoring both originating and flush-time cancellation tokens).
+Re-registering a context via `registerLiveContext` inside a deferred scope
+discards earlier still-queued entries for that context (even if same-language),
+while preserving already-analyzed same-language prefixes from before the scope.
+Rolling back (`none`) or exiting `action` via any exception (including `CoreM`
+resource limits and interrupts) restores any outer queue via `try`/`finally` and
+discards the scope's queued entries with zero prover work (once outer flushing
+begins, earlier flushed LSP writes cannot roll back). Because the queue lives in
+a branch-local `EnvExtension`, any environment savepoint restored before
+projecting further inside `action` must be taken inside
+`withDeferredLiveProjections`; each scope carries a liveness flag cleared on
+exit so restoring an inner savepoint after the scope returns never leaves a dead
+queue swallowing subsequent projections. -/
 def withDeferredLiveProjections
     {m : Type → Type} {α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
     [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]
     [MonadLiftT BaseIO m] [MonadFinally m]
     (action : m (Option α)) : m (Option α) := do
-  let outer? := deferredLiveExt.getState (← getEnv)
-  modifyEnv fun env => deferredLiveExt.setState env (some #[])
+  let opts ← getOptions
+  unless rosetta.live.get opts && Elab.inServer.get opts do
+    return ← action
+  let outer? ← match deferredLiveExt.getState (← getEnv) with
+    | some scope => if ← (scope.alive.get : BaseIO Bool) then pure (some scope) else pure none
+    | none => pure none
+  let scopeId ← (allocGeneration : BaseIO Nat)
+  let alive ← (IO.mkRef true : BaseIO (IO.Ref Bool))
+  modifyEnv fun env => deferredLiveExt.setState env (some { scopeId, alive, entries := #[] })
   let (result, queued) ← try
       let result ← action
-      let queued := (deferredLiveExt.getState (← getEnv)).getD #[]
+      let queued := match deferredLiveExt.getState (← getEnv) with
+        | some scope => if scope.scopeId == scopeId then scope.entries else #[]
+        | none => #[]
       pure (result, queued)
     finally
+      (alive.set false : BaseIO Unit)
       modifyEnv fun env => deferredLiveExt.setState env outer?
   match result with
   | some value =>
     match outer? with
-    | some outerQueued =>
-      modifyEnv fun env => deferredLiveExt.setState env (some (outerQueued ++ queued))
+    | some outerScope =>
+      modifyEnv fun env =>
+        deferredLiveExt.setState env (some { outerScope with entries := outerScope.entries ++ queued })
     | none =>
       for item in queued do
-        projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
-          (expectedRegistrationId? := some item.registrationId)
-          (originCancelTk? := item.originCancelTk?)
+        let env ← getEnv
+        if let some registered := (liveContextsExt.getState env)[item.request.context]? then
+          if registered.registrationId == item.registrationId then
+            projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
+              item.originCancelTk?
     return some value
   | none =>
     return none

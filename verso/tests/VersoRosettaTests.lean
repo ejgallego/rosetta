@@ -1880,6 +1880,63 @@ run_cmd do
             !runsAfterSave[countBeforeSave]!.contains "save_discarded_1" &&
             !runsAfterSave[countBeforeSave]!.contains "save_still_deferred" do
           Lean.throwError m!"in-scope save/restore + commit mismatch: {repr runsAfterSave}"
+        -- (i1) Restoring an inner-scope `env` savepoint AFTER `withDeferredLiveProjections` returns
+        -- must NOT leave a dead queue swallowing subsequent direct or deferred projections.
+        let countBeforeDead := (← proverRuns.get).size
+        let innerSavedRef ← IO.mkRef (none : Option Lean.Environment)
+        let rDead? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "dead-inner" "dead_inner_rolled_back\n") Lean.Syntax.missing
+          innerSavedRef.set (some (← Lean.getEnv))
+          return (none : Option Unit)
+        unless rDead?.isNone && (← proverRuns.get).size == countBeforeDead do
+          Lean.throwError "dead-scope setup ran prover work unexpectedly"
+        let some leakedInnerEnv ← innerSavedRef.get | Lean.throwError "missing captured inner env"
+        Lean.Elab.Command.liftCoreM do
+          Lean.setEnv leakedInnerEnv
+          VersoRosetta.projectLiveRequest (mkTxReq "after-dead" "post_dead_env_direct\n") Lean.Syntax.missing
+        let runsAfterDead ← proverRuns.get
+        unless runsAfterDead.size == countBeforeDead + 1 &&
+            runsAfterDead[countBeforeDead]!.contains "post_dead_env_direct" &&
+            !runsAfterDead[countBeforeDead]!.contains "dead_inner_rolled_back" do
+          Lean.throwError m!"restored dead-scope env swallowed subsequent direct projection: {repr runsAfterDead}"
+        Lean.Elab.Command.liftCoreM do
+          Lean.setEnv leakedInnerEnv
+          let rAfterDeadScope? ← VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkTxReq "after-dead-scope" "post_dead_env_scope\n") Lean.Syntax.missing
+            return some ()
+          unless rAfterDeadScope?.isSome do
+            Lean.throwError "deferred scope after restored dead env did not commit"
+        let runsAfterDeadScope ← proverRuns.get
+        unless runsAfterDeadScope.size == countBeforeDead + 2 &&
+            runsAfterDeadScope[countBeforeDead + 1]!.contains "post_dead_env_scope" &&
+            !runsAfterDeadScope[countBeforeDead + 1]!.contains "dead_inner_rolled_back" do
+          Lean.throwError m!"restored dead-scope env swallowed subsequent deferred scope: {repr runsAfterDeadScope}"
+        -- (i2) Restoring an outer-scope savepoint INSIDE an inner scope that commits
+        -- must NOT duplicate outer entries (`outerQueued ++ outerQueued`).
+        let countBeforeDup := (← proverRuns.get).size
+        let rNoDup? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "nodup-outer" "nodup_outer_once\n") Lean.Syntax.missing
+          let outerSaved ← Lean.getEnv
+          discard <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkTxReq "nodup-inner" "nodup_inner_dropped\n") Lean.Syntax.missing
+            Lean.setEnv outerSaved
+            return some ()
+          return some ()
+        let runsAfterDup ← proverRuns.get
+        unless rNoDup?.isSome && runsAfterDup.size == countBeforeDup + 1 &&
+            runsAfterDup[countBeforeDup]!.contains "nodup_outer_once" &&
+            !runsAfterDup[countBeforeDup]!.contains "nodup_inner_dropped" do
+          Lean.throwError m!"restoring outer savepoint inside committing inner scope duplicated entries: {repr runsAfterDup}"
+        -- (j) Non-live fast path: when `rosetta.live = false`, `withDeferredLiveProjections` runs `action`
+        -- directly without starting provers or mutating `deferredLiveExt`.
+        let countBeforeInert := (← proverRuns.get).size
+        let rInert? ← Lean.Elab.Command.liftCoreM <|
+          Lean.withOptions (fun o => VersoRosetta.rosetta.live.set o false) do
+            VersoRosetta.withDeferredLiveProjections do
+              VersoRosetta.projectLiveRequest (mkTxReq "inert-k" "inert_never_runs\n") Lean.Syntax.missing
+              return some (42 : Nat)
+        unless rInert? == some 42 && (← proverRuns.get).size == countBeforeInert do
+          Lean.throwError m!"non-live withDeferredLiveProjections mismatch: res={repr rInert?}, runs={repr (← proverRuns.get)}"
       let (_, stTxMock) ← (actTxMock.run txCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let txMockWarns ← stTxMock.messages.toList.filterMapM fun m => do
         if m.severity == .warning || m.severity == .error then
