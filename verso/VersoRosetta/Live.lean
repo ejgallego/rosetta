@@ -556,8 +556,18 @@ private structure DeferredScope where
   alive : IO.Ref Bool
   entries : Array DeferredLiveProjection
 
-private initialize deferredLiveExt : EnvExtension (Option DeferredScope) ←
-  registerEnvExtension (pure none) (asyncMode := .local)
+private initialize deferredLiveExt : EnvExtension (List DeferredScope) ←
+  registerEnvExtension (pure []) (asyncMode := .local)
+
+private def liveDeferredStack (stack : List DeferredScope) : BaseIO (List DeferredScope) := do
+  let mut rest := stack
+  while true do
+    match rest with
+    | [] => return []
+    | top :: tail =>
+      if ← top.alive.get then return rest
+      rest := tail
+  return []
 
 private def mergeCoreCancelTokens (origin? current? : Option IO.CancelToken) :
     BaseIO (Option IO.CancelToken) := do
@@ -667,19 +677,20 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
   let env ← getEnv
-  if let some scope := deferredLiveExt.getState env then
-    if ← (scope.alive.get : BaseIO Bool) then
-      let some registered := (liveContextsExt.getState env)[request.context]? | return ()
-      let originCancelTk? := (← readThe Core.Context).cancelTk?
-      if ← isEitherCancelled originCancelTk? registered.config.options.cancel? then return ()
-      modifyEnv fun env =>
-        deferredLiveExt.modifyState env (·.map fun sc =>
-          { sc with entries := sc.entries.push {
-            request, fallbackRef, sourceIndex?, checkProfile?
-            registrationId := registered.registrationId
-            originCancelTk? } })
-      return ()
-  projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
+  match ← (liveDeferredStack (deferredLiveExt.getState env) : BaseIO _) with
+  | top :: tail =>
+    let some registered := (liveContextsExt.getState env)[request.context]? | return ()
+    let originCancelTk? := (← readThe Core.Context).cancelTk?
+    if ← isEitherCancelled originCancelTk? registered.config.options.cancel? then return ()
+    let item : DeferredLiveProjection := {
+      request, fallbackRef, sourceIndex?, checkProfile?
+      registrationId := registered.registrationId
+      originCancelTk? }
+    modifyEnv fun env =>
+      deferredLiveExt.setState env ({ top with entries := top.entries.push item } :: tail)
+    return ()
+  | [] =>
+    projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
 
 /-- Run `action` inside a transactional live-projection scope. Inert (no-op
 wrapper) unless both `rosetta.live` and `Elab.inServer` are enabled. While
@@ -698,11 +709,11 @@ Rolling back (`none`) or exiting `action` via any exception (including `CoreM`
 resource limits and interrupts) restores any outer queue via `try`/`finally` and
 discards the scope's queued entries with zero prover work (once outer flushing
 begins, earlier flushed LSP writes cannot roll back). Because the queue lives in
-a branch-local `EnvExtension`, any environment savepoint restored before
-projecting further inside `action` must be taken inside
-`withDeferredLiveProjections`; each scope carries a liveness flag cleared on
-exit so restoring an inner savepoint after the scope returns never leaves a dead
-queue swallowing subsequent projections. -/
+a branch-local `EnvExtension` stack of liveness-tracked frames, any environment
+savepoint restored before projecting further inside `action` must be taken inside
+the active transaction; restoring a completed inner scope's savepoint skips dead
+frames to reach the nearest enclosing live transaction (or runs directly once no
+live transaction remains). -/
 def withDeferredLiveProjections
     {m : Type → Type} {α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
     [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]
@@ -711,28 +722,34 @@ def withDeferredLiveProjections
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do
     return ← action
-  let outer? ← match deferredLiveExt.getState (← getEnv) with
-    | some scope => if ← (scope.alive.get : BaseIO Bool) then pure (some scope) else pure none
-    | none => pure none
+  let outerStack ← (liveDeferredStack (deferredLiveExt.getState (← getEnv)) : BaseIO _)
   let scopeId ← (allocGeneration : BaseIO Nat)
   let alive ← (IO.mkRef true : BaseIO (IO.Ref Bool))
-  modifyEnv fun env => deferredLiveExt.setState env (some { scopeId, alive, entries := #[] })
-  let (result, queued) ← try
+  modifyEnv fun env => deferredLiveExt.setState env ({ scopeId, alive, entries := #[] } :: outerStack)
+  let (result, queued, endParentStack) ← try
       let result ← action
-      let queued := match deferredLiveExt.getState (← getEnv) with
-        | some scope => if scope.scopeId == scopeId then scope.entries else #[]
-        | none => #[]
-      pure (result, queued)
+      let liveNow ← (liveDeferredStack (deferredLiveExt.getState (← getEnv)) : BaseIO _)
+      let (queued, endParentStack) := match liveNow with
+        | top :: tail =>
+          if top.scopeId == scopeId then (top.entries, tail)
+          else (#[], liveNow)
+        | [] => (#[], [])
+      pure (result, queued, endParentStack)
     finally
       (alive.set false : BaseIO Unit)
-      modifyEnv fun env => deferredLiveExt.setState env outer?
+      modifyEnv fun env => deferredLiveExt.setState env outerStack
   match result with
   | some value =>
-    match outer? with
-    | some outerScope =>
+    match outerStack with
+    | outerTop :: outerTail =>
+      let (targetTop, targetTail) := match endParentStack with
+        | parentTop :: parentTail =>
+          if parentTop.scopeId == outerTop.scopeId then (parentTop, parentTail)
+          else (outerTop, outerTail)
+        | [] => (outerTop, outerTail)
       modifyEnv fun env =>
-        deferredLiveExt.setState env (some { outerScope with entries := outerScope.entries ++ queued })
-    | none =>
+        deferredLiveExt.setState env ({ targetTop with entries := targetTop.entries ++ queued } :: targetTail)
+    | [] =>
       for item in queued do
         let env ← getEnv
         if let some registered := (liveContextsExt.getState env)[item.request.context]? then

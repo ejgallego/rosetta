@@ -1911,22 +1911,81 @@ run_cmd do
             runsAfterDeadScope[countBeforeDead + 1]!.contains "post_dead_env_scope" &&
             !runsAfterDeadScope[countBeforeDead + 1]!.contains "dead_inner_rolled_back" do
           Lean.throwError m!"restored dead-scope env swallowed subsequent deferred scope: {repr runsAfterDeadScope}"
-        -- (i2) Restoring an outer-scope savepoint INSIDE an inner scope that commits
-        -- must NOT duplicate outer entries (`outerQueued ++ outerQueued`).
-        let countBeforeDup := (← proverRuns.get).size
+        -- (i2) Restoring an outer-scope savepoint INSIDE a committing inner scope:
+        -- must NOT duplicate outer entries (verified via uncached resolve count) AND
+        -- any projection emitted after the restore inside the committing inner scope is preserved.
+        let nodupResolves ← IO.mkRef (0 : Nat)
+        let nodupRuns ← IO.mkRef (#[] : Array String)
+        let mkNoDupReq (key text : String) : Rosetta.Request := {
+          context := "tx-nodup", key, kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+        VersoRosetta.registerLiveContext "tx-nodup" {
+          resolve := do
+            nodupResolves.modify (· + 1)
+            return (TestSupport.mockProfile "tx-nodup" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => nodupRuns.modify (·.push t)), none) }
         let rNoDup? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
-          VersoRosetta.projectLiveRequest (mkTxReq "nodup-outer" "nodup_outer_once\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-outer" "nodup_outer_once\n") Lean.Syntax.missing
           let outerSaved ← Lean.getEnv
           discard <| VersoRosetta.withDeferredLiveProjections do
-            VersoRosetta.projectLiveRequest (mkTxReq "nodup-inner" "nodup_inner_dropped\n") Lean.Syntax.missing
+            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-inner" "nodup_inner_dropped\n") Lean.Syntax.missing
             Lean.setEnv outerSaved
+            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-post" "nodup_post_restore\n") Lean.Syntax.missing
             return some ()
           return some ()
-        let runsAfterDup ← proverRuns.get
-        unless rNoDup?.isSome && runsAfterDup.size == countBeforeDup + 1 &&
-            runsAfterDup[countBeforeDup]!.contains "nodup_outer_once" &&
-            !runsAfterDup[countBeforeDup]!.contains "nodup_inner_dropped" do
-          Lean.throwError m!"restoring outer savepoint inside committing inner scope duplicated entries: {repr runsAfterDup}"
+        let nodupSeen ← nodupRuns.get
+        unless rNoDup?.isSome && (← nodupResolves.get) == 2 && nodupSeen.size == 2 &&
+            nodupSeen[0]!.contains "nodup_outer_once" &&
+            !nodupSeen[0]!.contains "nodup_inner_dropped" &&
+            nodupSeen[1]!.contains "nodup_outer_once" &&
+            nodupSeen[1]!.contains "nodup_post_restore" &&
+            !nodupSeen[1]!.contains "nodup_inner_dropped" do
+          Lean.throwError m!"outer savepoint restore in committing inner scope mismatch (resolves={← nodupResolves.get}, runs={repr nodupSeen})"
+        -- (i3) Restoring a completed inner scope's savepoint WHILE an enclosing outer scope is still live:
+        -- must stay inside the live outer transaction (0 prover work during outer action, clean rollback
+        -- without leaking `after`, and `before` then `after` in authored order on outer commit).
+        for commit in #[false, true] do
+          let nestedCtx := if commit then "tx-nested-commit" else "tx-nested-rollback"
+          let nestedRuns ← IO.mkRef (#[] : Array String)
+          let mkNestedReq (key text : String) : Rosetta.Request := {
+            context := nestedCtx, key, kind := .code, text
+            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+          VersoRosetta.registerLiveContext nestedCtx <|
+            LiveContextConfig.ofProfile (pure <|
+              TestSupport.mockProfile nestedCtx "mock" "ws_tag" mockLsp txDir
+                (onText? := some fun t => nestedRuns.modify (·.push t)))
+          let rOuter? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkNestedReq "n-before" "nested_before\n") Lean.Syntax.missing
+            let some innerSaved ← VersoRosetta.withDeferredLiveProjections (do return some (← Lean.getEnv))
+              | Lean.throwError "empty inner scope failed"
+            Lean.setEnv innerSaved
+            VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_after\n") Lean.Syntax.missing
+            unless (← nestedRuns.get).isEmpty do
+              Lean.throwError s!"commit={commit}: restoring dead inner savepoint bypassed live outer transaction"
+            return if commit then some () else none
+          if commit then
+            let runsCommit ← nestedRuns.get
+            unless rOuter?.isSome && runsCommit.size == 2 &&
+                runsCommit[1]!.contains "nested_before" && runsCommit[1]!.contains "nested_after" do
+              Lean.throwError m!"nested dead-savepoint commit mismatch: {repr runsCommit}"
+            match TestSupport.indexOf? runsCommit[1]! "nested_before\n",
+                TestSupport.indexOf? runsCommit[1]! "nested_after\n" with
+            | some i1, some i2 =>
+              unless i1 < i2 do
+                Lean.throwError m!"nested dead-savepoint commit flushed out of order: {repr runsCommit[1]!}"
+            | _, _ =>
+              Lean.throwError m!"nested dead-savepoint commit missing blocks: {repr runsCommit[1]!}"
+          else
+            unless rOuter?.isNone && (← nestedRuns.get).isEmpty do
+              Lean.throwError m!"nested dead-savepoint rollback ran prover work: {repr (← nestedRuns.get)}"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_retry_direct\n") Lean.Syntax.missing
+            let runsRoll ← nestedRuns.get
+            unless runsRoll.size == 1 &&
+                runsRoll[0]!.contains "nested_retry_direct" &&
+                !runsRoll[0]!.contains "nested_before" &&
+                !runsRoll[0]!.contains "nested_after" do
+              Lean.throwError m!"nested dead-savepoint retry leaked rolled-back work: {repr runsRoll}"
         -- (j) Non-live fast path: when `rosetta.live = false`, `withDeferredLiveProjections` runs `action`
         -- directly without starting provers or mutating `deferredLiveExt`.
         let countBeforeInert := (← proverRuns.get).size
