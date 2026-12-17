@@ -324,11 +324,18 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
     `.error msg`). Transactional directive expanders can wrap body elaboration
-    in `withDeferredLiveProjections (action : m (Option α))` so nested
-    `lspCode`, `lspRef`, and custom `projectLivePendingRequest` calls enqueue in
-    authored order, flush only when the outermost scope commits (`some _`), and
-    discard without starting a prover or polluting `livePrefixExt` on rollback
-    (`none`) or exception.
+    in `withDeferredLiveProjections (action : m (Option α))` (requiring
+    `[MonadFinally m]`) so nested `lspCode`, `lspRef`, and custom
+    `projectLivePendingRequest` calls skip unregistered contexts, capture the
+    active registration revision and originating `Core.Context.cancelTk?`,
+    enqueue in authored order, flush only when the outermost scope commits
+    (`some _`)—discarding entries superseded by a later `registerLiveContext`
+    and honoring both originating and current cancellation tokens—and discard
+    without starting a prover or polluting `livePrefixExt` on rollback (`none`)
+    or any exception (including `CoreM` resource limits and interrupts). Because
+    the queue is stored in a branch-local `EnvExtension`, take any environment
+    savepoint inside `withDeferredLiveProjections` if code may restore it and
+    project again before returning.
   - Close warm sessions explicitly via `closeLiveSession context` or
     `closeLiveSessions` (which detach existing pool entries before retiring
     them, so concurrent calls allocate a fresh slot). See

@@ -548,19 +548,38 @@ private structure DeferredLiveProjection where
   fallbackRef : Syntax
   sourceIndex? : Option EditorSourceIndex
   checkProfile? : Option (ContextProfile → Except String Unit)
+  registrationId : Nat
+  originCancelTk? : Option IO.CancelToken
 
 private initialize deferredLiveExt : EnvExtension (Option (Array DeferredLiveProjection)) ←
   registerEnvExtension (pure none) (asyncMode := .local)
+
+private def mergeCoreCancelTokens (origin? current? : Option IO.CancelToken) :
+    BaseIO (Option IO.CancelToken) := do
+  match origin?, current? with
+  | none, tk? | tk?, none => return tk?
+  | some origin, some current =>
+    let combined ← IO.CancelToken.new
+    if (← origin.isSet) || (← current.isSet) then
+      combined.set
+    else
+      origin.onSet combined.set
+      current.onSet combined.set
+    return some combined
 
 private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
     (request : Request) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none)
-    (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none)
+    (expectedRegistrationId? : Option Nat := none)
+    (originCancelTk? : Option IO.CancelToken := none) : m Unit := do
   let env ← getEnv
   let some registered := (liveContextsExt.getState env)[request.context]? | return ()
-  let coreCancel? := (← readThe Core.Context).cancelTk?
+  if let some expectedId := expectedRegistrationId? then
+    unless registered.registrationId == expectedId do return ()
+  let coreCancel? ← mergeCoreCancelTokens originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := isEitherCancelled coreCancel? registered.config.options.cancel?
   if ← isCancelledNow then return ()
   let prevState : LivePrefixState :=
@@ -646,45 +665,60 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
-  if (deferredLiveExt.getState (← getEnv)).isSome then
+  let env ← getEnv
+  if (deferredLiveExt.getState env).isSome then
+    let some registered := (liveContextsExt.getState env)[request.context]? | return ()
+    let originCancelTk? := (← readThe Core.Context).cancelTk?
+    if ← isEitherCancelled originCancelTk? registered.config.options.cancel? then return ()
     modifyEnv fun env =>
-      deferredLiveExt.modifyState env (·.map (·.push { request, fallbackRef, sourceIndex?, checkProfile? }))
+      deferredLiveExt.modifyState env (·.map (·.push {
+        request, fallbackRef, sourceIndex?, checkProfile?
+        registrationId := registered.registrationId
+        originCancelTk? }))
     return ()
   projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
 
 /-- Run `action` inside a transactional live-projection scope. While active,
 calls to `projectLiveRequest` (including `lspCode`, `lspRef`, and
-`projectLivePendingRequest`) enqueue projections in authored order without
+`projectLivePendingRequest`) skip unregistered or already-cancelled contexts and
+otherwise enqueue projections in authored order — capturing the active
+registration revision and originating `Core.Context.cancelTk?` — without
 touching `livePrefixExt` or starting a prover. Scopes nest cleanly: committing
 (`some _`) an inner scope appends its queued entries to the outer scope, and
-only committing the outermost scope flushes all queued projections in exact
-authored order. Rolling back (`none`) or throwing an exception restores any
-outer queue and discards the scope's queued entries with zero prover work. -/
+only committing the outermost scope flushes queued projections in exact authored
+order (discarding entries superseded by a later `registerLiveContext` and
+honoring both originating and current cancellation tokens). Rolling back
+(`none`) or exiting via any exception (including `CoreM` resource limits and
+interrupts) restores any outer queue via `try`/`finally` and discards the
+scope's queued entries with zero prover work. Because the queue lives in a
+branch-local `EnvExtension`, any environment savepoint that may be restored
+before projecting further inside `action` must be taken inside
+`withDeferredLiveProjections`. -/
 def withDeferredLiveProjections
-    {m : Type → Type} {ε α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
+    {m : Type → Type} {α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
     [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]
-    [MonadLiftT BaseIO m] [MonadExcept ε m]
+    [MonadLiftT BaseIO m] [MonadFinally m]
     (action : m (Option α)) : m (Option α) := do
   let outer? := deferredLiveExt.getState (← getEnv)
   modifyEnv fun env => deferredLiveExt.setState env (some #[])
-  let result ← try
-      action
-    catch err =>
+  let (result, queued) ← try
+      let result ← action
+      let queued := (deferredLiveExt.getState (← getEnv)).getD #[]
+      pure (result, queued)
+    finally
       modifyEnv fun env => deferredLiveExt.setState env outer?
-      throw err
-  let queued := (deferredLiveExt.getState (← getEnv)).getD #[]
   match result with
   | some value =>
     match outer? with
     | some outerQueued =>
       modifyEnv fun env => deferredLiveExt.setState env (some (outerQueued ++ queued))
     | none =>
-      modifyEnv fun env => deferredLiveExt.setState env none
       for item in queued do
         projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
+          (expectedRegistrationId? := some item.registrationId)
+          (originCancelTk? := item.originCancelTk?)
     return some value
   | none =>
-    modifyEnv fun env => deferredLiveExt.setState env outer?
     return none
 
 private def findLiveHoverTarget (env : Environment) (pos : Lsp.Position) :
