@@ -1941,6 +1941,58 @@ run_cmd do
             nodupSeen[1]!.contains "nodup_post_restore" &&
             !nodupSeen[1]!.contains "nodup_inner_dropped" do
           Lean.throwError m!"outer savepoint restore in committing inner scope mismatch (resolves={← nodupResolves.get}, runs={repr nodupSeen})"
+        -- (i2b) Three-level (grandparent) savepoint restore: A saves after `before`, B queues `middle`,
+        -- C queues `inner`, restores A, queues `after`, and C/B/A commit (or A rolls back).
+        for commit in #[false, true] do
+          let gpCtx := if commit then "tx-gp-commit" else "tx-gp-rollback"
+          let gpResolves ← IO.mkRef (0 : Nat)
+          let gpRuns ← IO.mkRef (#[] : Array String)
+          let mkGpReq (key text : String) : Rosetta.Request := {
+            context := gpCtx, key, kind := .code, text
+            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+          VersoRosetta.registerLiveContext gpCtx {
+            resolve := do
+              gpResolves.modify (· + 1)
+              return (TestSupport.mockProfile gpCtx "mock" "ws_tag" mockLsp txDir
+                (onText? := some fun t => gpRuns.modify (·.push t)), none) }
+          let rGp? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkGpReq "gp-before" "gp_before\n") Lean.Syntax.missing
+            let savedA ← Lean.getEnv
+            discard <| VersoRosetta.withDeferredLiveProjections do
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-middle" "gp_middle\n") Lean.Syntax.missing
+              discard <| VersoRosetta.withDeferredLiveProjections do
+                VersoRosetta.projectLiveRequest (mkGpReq "gp-inner" "gp_inner\n") Lean.Syntax.missing
+                Lean.setEnv savedA
+                VersoRosetta.projectLiveRequest (mkGpReq "gp-after" "gp_after\n") Lean.Syntax.missing
+                return some ()
+              return some ()
+            unless (← gpRuns.get).isEmpty do
+              Lean.throwError s!"grandparent restore commit={commit}: ran prover work during outer action"
+            return if commit then some () else none
+          if commit then
+            let gpSeen ← gpRuns.get
+            unless rGp?.isSome && (← gpResolves.get) == 2 && gpSeen.size == 2 &&
+                gpSeen[1]!.contains "gp_before" && gpSeen[1]!.contains "gp_after" &&
+                !gpSeen[1]!.contains "gp_middle" && !gpSeen[1]!.contains "gp_inner" do
+              Lean.throwError m!"grandparent savepoint commit mismatch (resolves={← gpResolves.get}, runs={repr gpSeen})"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
+            let gpAfterDirect ← gpRuns.get
+            unless gpAfterDirect.size == 3 &&
+                gpAfterDirect[2]!.contains "gp_before" && gpAfterDirect[2]!.contains "gp_after" &&
+                gpAfterDirect[2]!.contains "gp_direct" &&
+                !gpAfterDirect[2]!.contains "gp_middle" && !gpAfterDirect[2]!.contains "gp_inner" do
+              Lean.throwError m!"grandparent savepoint post-commit direct mismatch: {repr gpAfterDirect}"
+          else
+            unless rGp?.isNone && (← gpResolves.get) == 0 && (← gpRuns.get).isEmpty do
+              Lean.throwError m!"grandparent savepoint rollback ran prover work: {repr (← gpRuns.get)}"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
+            let gpAfterRoll ← gpRuns.get
+            unless gpAfterRoll.size == 1 && gpAfterRoll[0]!.contains "gp_direct" &&
+                !gpAfterRoll[0]!.contains "gp_before" && !gpAfterRoll[0]!.contains "gp_middle" &&
+                !gpAfterRoll[0]!.contains "gp_after" do
+              Lean.throwError m!"grandparent savepoint rollback direct leaked work: {repr gpAfterRoll}"
         -- (i3) Restoring a completed inner scope's savepoint WHILE an enclosing outer scope is still live:
         -- must stay inside the live outer transaction (0 prover work during outer action, clean rollback
         -- without leaking `after`, and `before` then `after` in authored order on outer commit).

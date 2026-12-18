@@ -744,7 +744,7 @@ def withDeferredLiveProjections
     | outerTop :: outerTail =>
       let (targetTop, targetTail) := match endParentStack with
         | parentTop :: parentTail =>
-          if parentTop.scopeId == outerTop.scopeId then (parentTop, parentTail)
+          if outerStack.any (·.scopeId == parentTop.scopeId) then (parentTop, parentTail)
           else (outerTop, outerTail)
         | [] => (outerTop, outerTail)
       modifyEnv fun env =>
