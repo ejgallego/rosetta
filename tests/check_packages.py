@@ -136,7 +136,12 @@ def main():
         for name, dependency, imports, subdir in [
             ("core", "rosetta", "import Rosetta\n#check Rosetta.analyze\n"
              "#check Rosetta.analyzeSharedSession\n"
-             "#check Rosetta.analyzeWithDocument\n"
+             "#check Rosetta.DocumentSession\n"
+             "#check Rosetta.DocumentSession.new\n"
+             "#check Rosetta.DocumentSession.syncOverlay\n"
+             "#check Rosetta.DocumentSession.analyze\n"
+             "#check Rosetta.DocumentSession.release\n"
+             "#check Rosetta.Client.withDocumentSession\n"
              "#check Rosetta.ActiveAnalysis\n"
              "#check Rosetta.ActiveAnalysis.hover\n"
              "#check Rosetta.Projection.projectPosition?\n"

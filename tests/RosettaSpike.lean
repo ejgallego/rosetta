@@ -1245,26 +1245,37 @@ private def scopeOwnershipChecks (config : ClientConfig) (uri alias : String) : 
     check ((← owner.text) == overlayText) "release changed the caller's shared overlay"
     owner.close
 
+private def saturateScopeQueue (client : Client)
+    (writes : IO.Ref (Array (Task (Except ClientError Json)))) : EIO ClientError Unit := do
+  let ping := fun params => client.request "test/scope-ping" params 15000
+  discard <| scopeRequest client "test/scope-pause"
+  let payload := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
+  let blocked ← EIO.asTask (ping (toJson payload)) .dedicated
+  awaitNotification client "test/scope-write-started"
+  -- Exactly one filler can take the only queue slot behind the stalled write.
+  let first ← EIO.asTask (ping .null) .dedicated
+  let second ← EIO.asTask (ping .null) .dedicated
+  writes.set #[blocked, first, second]
+  check ((← IO.waitAny [first, second]) matches .error .queueFull)
+    "the stalled writer failed to saturate the outbound queue"
+
+private def drainScopeWrites (writes : IO.Ref (Array (Task (Except ClientError Json)))) :
+    EIO ClientError Unit := do
+  for task in ← writes.get do
+    check (match ← IO.wait task with | .ok (.bool true) | .error .queueFull => true | _ => false)
+      "the peer did not finish draining the stalled writer"
+  writes.set #[]
+
 private def scopeQueueChecks (config : ClientConfig) (uri : String) (expire : Bool) : EIO ClientError Unit :=
   Client.withSession { config with maxQueuedMessages := 1, timeoutMs := 2500 } fun client => do
     let initial ← scopeRequest client
     let resume := IO.FS.writeFile (config.root / "resume") ""
     let writes ← IO.mkRef (#[] : Array (Task (Except ClientError Json)))
     let scopeVersion ← IO.mkRef (none : Option Int)
-    let ping := fun params => client.request "test/scope-ping" params 15000
     try
       let result ← (client.withDocument uri "test" "first overlay" fun document => do
         scopeVersion.set (some document.version)
-        discard <| scopeRequest client "test/scope-pause"
-        let payload := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
-        let blocked ← EIO.asTask (ping (toJson payload)) .dedicated
-        awaitNotification client "test/scope-write-started"
-        -- Exactly one filler can take the only queue slot behind the stalled write.
-        let first ← EIO.asTask (ping .null) .dedicated
-        let second ← EIO.asTask (ping .null) .dedicated
-        writes.set #[blocked, first, second]
-        check ((← IO.waitAny [first, second]) matches .error .queueFull)
-          "the stalled writer failed to saturate the outbound queue"
+        saturateScopeQueue client writes
         if expire then throw <| ClientError.invalidInput "scoped callback failed"
         -- Leave the queue full as the callback finishes, then let the writer drain.
         discard <| IO.asTask (IO.sleep 125 *> resume) .dedicated
@@ -1295,9 +1306,7 @@ private def scopeQueueChecks (config : ClientConfig) (uri : String) (expire : Bo
       else do
         check result.isOk "transient queue pressure prevented scoped close"
         pure none
-      for task in ← writes.get do
-        check (match ← IO.wait task with | .ok (.bool true) | .error .queueFull => true | _ => false)
-          "the peer did not finish draining the stalled writer"
+      drainScopeWrites writes
       check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
         "scoped close left an overlay or changed the server process"
       client.withDocument uri "test" "second overlay" fun replacement => do
@@ -1314,6 +1323,242 @@ private def scopeQueueChecks (config : ClientConfig) (uri : String) (expire : Bo
     finally
       resume
 
+private def documentSessionReleaseQueueChecks (config : ClientConfig) (file : System.FilePath)
+    (uri : String) : EIO ClientError Unit :=
+  Client.withSession { config with maxQueuedMessages := 1, timeoutMs := 2500 } fun client => do
+    let initial ← scopeRequest client
+    let resume := IO.FS.writeFile (config.root / "resume") ""
+    let writes ← IO.mkRef (#[] : Array (Task (Except ClientError Json)))
+    let profile : ContextProfile := {
+      key := "ds", languageId := "test"
+      client := { config with maxQueuedMessages := 1, timeoutMs := 2500 }
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => pure { coverage := "scope", diagnostics := #[] } }
+    let req1 : Request := {
+      key := "r1", context := "ds", kind := .code, text := "first overlay\n"
+      origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+    let req2 : Request := {
+      key := "r2", context := "ds", kind := .code, text := "second overlay\n"
+      origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+    try
+      let session ← DocumentSession.new client
+      let (_, active?) ← session.analyze profile #[req1] { maxQueriesPerCodeBlock := 0 }
+      let some active := active? | throw <| ClientError.protocol "DocumentSession.analyze returned none"
+      saturateScopeQueue client writes
+      check (← failsWith session.release (fun err => err matches .queueFull))
+        "DocumentSession.release did not report queueFull under queue saturation"
+      check ((← client.document? uri).isSome && (← active.document.text) == active.projection.text)
+        "DocumentSession.release lost or invalidated overlay on retryable queueFull"
+      resume
+      drainScopeWrites writes
+      session.release
+      check ((← client.document? uri).isNone && (← scopeRequest client) == initial)
+        "DocumentSession.release retry did not close retained overlay"
+      check (← failsWith active.document.text (fun err => err matches .staleDocument _ _ _))
+        "released DocumentSession overlay did not invalidate ActiveAnalysis"
+      client.withDocumentSession fun session2 => do
+        let (_, active2?) ← session2.analyze profile #[req2] { maxQueriesPerCodeBlock := 0 }
+        let some active2 := active2? | throw <| ClientError.protocol "reopened DocumentSession returned none"
+        let state ← scopeRequest client
+        check (state.getObjValD "documents" == Json.mkObj [(uri, active2.projection.text)])
+          "reopened DocumentSession after release failed on the borrowed client"
+      check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
+        "reopened DocumentSession left an overlay open"
+    finally
+      resume
+
+private def documentSessionWithOverlayQueueChecks (config : ClientConfig) (file : System.FilePath)
+    (uri : String) (expire : Bool) : EIO ClientError Unit :=
+  Client.withSession { config with maxQueuedMessages := 1, timeoutMs := 2500 } fun client => do
+    let initial ← scopeRequest client
+    let resume := IO.FS.writeFile (config.root / "resume") ""
+    let writes ← IO.mkRef (#[] : Array (Task (Except ClientError Json)))
+    let scopeVersion ← IO.mkRef (none : Option Int)
+    let profile : ContextProfile := {
+      key := "ds", languageId := "test"
+      client := { config with maxQueuedMessages := 1, timeoutMs := 2500 }
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => pure { coverage := "scope", diagnostics := #[] } }
+    let req1 : Request := {
+      key := "r1", context := "ds", kind := .code, text := "first overlay\n"
+      origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+    let req2 : Request := {
+      key := "r2", context := "ds", kind := .code, text := "second overlay\n"
+      origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+    try
+      let active1TextRef ← IO.mkRef ""
+      let result ← (client.withDocumentSession fun session => do
+        let (_, active?) ← session.analyze profile #[req1] { maxQueriesPerCodeBlock := 0 }
+        let some active := active? | throw <| ClientError.protocol "withDocumentSession analyze returned none"
+        active1TextRef.set active.projection.text
+        scopeVersion.set (some active.document.version)
+        saturateScopeQueue client writes
+        if expire then throw <| ClientError.invalidInput "session callback failed"
+        discard <| IO.asTask (IO.sleep 125 *> resume) .dedicated).toBaseIO
+      let active1Text ← active1TextRef.get
+      let recovery? ← if expire then do
+        let .error (.documentCleanup cleanupUri cleanupVersion .queueFull
+            (some (.invalidInput "session callback failed"))) := result
+          | throw <| ClientError.protocol "expired Client.withDocumentSession lost queue or callback error"
+        check (cleanupUri == uri && (← scopeVersion.get) == some cleanupVersion)
+          "expired Client.withDocumentSession reported wrong document identity"
+        let some pending ← client.document? uri | throw <| ClientError.protocol "missing awaitingClose overlay"
+        check (← failsWith pending.text (fun err => err matches .invalidInput "document is awaiting close"))
+          "awaitingClose overlay remained readable after withDocumentSession exhaustion"
+        resume
+        drainScopeWrites writes
+        let stillOpen ← scopeRequest client
+        check (stillOpen.getObjValD "documents" == Json.mkObj [(uri, active1Text)])
+          "peer forgot awaitingClose overlay before retryDocumentClose"
+        client.retryDocumentClose cleanupUri cleanupVersion
+        pure (some (cleanupUri, cleanupVersion))
+      else do
+        check result.isOk "transient queue pressure prevented Client.withDocumentSession close"
+        drainScopeWrites writes
+        pure none
+      check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
+        "DocumentSession cleanup left an overlay open on the borrowed client"
+      -- Reopening the same URI on the same borrowed client succeeds cleanly.
+      client.withDocumentSession fun session => do
+        let (_, active2?) ← session.analyze profile #[req2] { maxQueriesPerCodeBlock := 0 }
+        let some active2 := active2? | throw <| ClientError.protocol "reopened DocumentSession returned none"
+        if let some (cleanupUri, cleanupVersion) := recovery? then
+          check (← failsWith (client.retryDocumentClose cleanupUri cleanupVersion) (fun err =>
+            match err with
+            | .staleDocument actual expected current? =>
+              actual == cleanupUri && expected == cleanupVersion && current? == some active2.document.version
+            | _ => false))
+            "retrying old close affected reopened DocumentSession overlay"
+        let state ← scopeRequest client
+        check (state.getObjValD "documents" == Json.mkObj [(uri, active2.projection.text)])
+          "reopened DocumentSession did not open the same URI on the borrowed client"
+      check ((← scopeRequest client) == initial && (← client.document? uri).isNone)
+        "second Client.withDocumentSession left an overlay open"
+    finally
+      resume
+
+private def documentSessionCancellationChecks (server : System.FilePath) (root : System.FilePath) :
+    EIO ClientError Unit := do
+  let file := root / "Warm.mock"
+  let uri := System.Uri.pathToUri file
+  let config : ClientConfig := {
+    command := "python3", args := #[server.toString], root
+    initializationOptions := Json.mkObj [("mode", "analysis")] }
+  let baseProfile : ContextProfile := {
+    key := "ds-cancel", languageId := "test"
+    client := config
+    overlay := AnalysisOverlay.static file
+    collectDiagnostics := fun _ _ => pure { coverage := "analysis", diagnostics := #[] } }
+  let mkReq (text : String) : Request := {
+    key := "r1", context := "ds-cancel", kind := .code, text
+    origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+  Client.withSession config fun client => do
+    -- (a) Cancellation inside `profile.overlay` on first `analyze` must not open any overlay.
+    client.withDocumentSession fun session => do
+      let tk0 ← Std.CancellationToken.new
+      let cancelFirst : ContextProfile := {
+        baseProfile with
+        overlay := do
+          tk0.cancel
+          baseProfile.overlay }
+      check (← failsWith (session.analyze cancelFirst #[mkReq "initial\n"]
+          { maxQueriesPerCodeBlock := 0, cancel? := some tk0 })
+        (fun err => err matches .cancelled _))
+        "first DocumentSession.analyze did not cancel after overlay preparation"
+      check ((← client.document? uri).isNone)
+        "cancelled first DocumentSession.analyze opened an overlay despite cancellation"
+      -- (b) After opening `"initial\n"`, cancellation inside `profile.overlay` on `"replacement\n"`
+      -- must leave prior text, version, and `ActiveAnalysis.hover` intact.
+      let (_, active1?) ← session.analyze baseProfile #[mkReq "initial\n"] { maxQueriesPerCodeBlock := 0 }
+      let some active1 := active1? | throw <| ClientError.protocol "initial DocumentSession.analyze returned none"
+      let initialVersion := active1.document.version
+      let initialText := active1.projection.text
+      let tk1 ← Std.CancellationToken.new
+      let cancelSecond : ContextProfile := {
+        baseProfile with
+        overlay := do
+          tk1.cancel
+          baseProfile.overlay }
+      check (← failsWith (session.analyze cancelSecond #[mkReq "replacement\n"]
+          { maxQueriesPerCodeBlock := 0, cancel? := some tk1 })
+        (fun err => err matches .cancelled _))
+        "second DocumentSession.analyze did not cancel before syncOverlay"
+      let some currentDoc ← client.document? uri
+        | throw <| ClientError.protocol "cancelled second DocumentSession.analyze closed prior overlay"
+      check (currentDoc.version == initialVersion && (← currentDoc.text) == initialText)
+        "cancelled second DocumentSession.analyze mutated prior overlay version or text"
+      let hover? ← active1.hover "r1" ⟨0, 0⟩
+      check (hover?.any (fun h => h.text == "mock hover initial"))
+        "cancelled second DocumentSession.analyze broke prior ActiveAnalysis.hover"
+
+private def documentSessionServerReplyOverflowChecks (server : System.FilePath) (root : System.FilePath) :
+    EIO ClientError Unit := do
+  let file := root / "Overflow.mock"
+  let uri := System.Uri.pathToUri file
+  let largeConfig := String.ofList (List.replicate 5000 'x')
+  let config : ClientConfig := {
+    command := "python3", args := #[server.toString], root
+    maxQueuedBytes := 4096, timeoutMs := 2500
+    configuration := #[("large", toJson largeConfig)]
+    initializationOptions := Json.mkObj [("mode", "scope"), ("configOverflow", true)] }
+  let waitDisconnected (client : Client) : BaseIO Unit := do
+    let deadline := (← IO.monoMsNow) + 3000
+    while (← client.isAlive) && (← IO.monoMsNow) < deadline do
+      IO.sleep 10
+  let req : Request := {
+    key := "r1", context := "ds-overflow", kind := .code, text := "alpha\n"
+    origins := #[⟨"authored", 0, 0⟩, ⟨"authored", 1, 0⟩] }
+  -- (a) Action error from `analyze` after transport retirement is `.protocol` (never `.queueFull`),
+  -- and `withDocumentSession` reports `.documentCleanup ... (.protocol _) (some (.protocol _))`.
+  Client.withSession config fun client => do
+    let profile : ContextProfile := {
+      key := "ds-overflow", languageId := "test", client := config
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => do
+        waitDisconnected client
+        return { coverage := "overflow", diagnostics := #[] } }
+    let res ← (client.withDocumentSession fun session => do
+      discard <| session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 }).toBaseIO
+    check (!(← client.isAlive)) "server reply overflow did not retire transport"
+    let .error (.documentCleanup cleanupUri cleanupVersion (.protocol _) (some (.protocol _))) := res
+      | throw <| ClientError.protocol s!"expected protocol documentCleanup on server reply overflow, got: {repr res}"
+    check (cleanupUri == uri) "server reply overflow reported wrong cleanup URI"
+    check (← failsWith (client.retryDocumentClose cleanupUri cleanupVersion)
+      (fun err => err matches .protocol _))
+      "retryDocumentClose after server reply overflow did not report protocol error"
+  -- (b) Custom action failure after server-reply transport retirement is preserved as `original?`.
+  Client.withSession config fun client => do
+    let profile : ContextProfile := {
+      key := "ds-overflow", languageId := "test", client := config
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => do
+        waitDisconnected client
+        throw <| ClientError.invalidInput "action failed after overflow" }
+    let res ← (client.withDocumentSession fun session => do
+      discard <| session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 }).toBaseIO
+    check (!(← client.isAlive)) "server reply overflow (b) did not retire transport"
+    check (match res with
+      | .error (.documentCleanup cleanupUri _ (.protocol _) (some (.invalidInput "action failed after overflow"))) =>
+        cleanupUri == uri
+      | _ => false)
+      "withDocumentSession did not preserve original action error alongside protocol cleanup"
+  -- (c) Explicit `DocumentSession.release` clears its held handle on terminal `.protocol` failure
+  -- so a subsequent retry returns `.ok ()` instead of spinning forever on a dead client.
+  Client.withSession config fun client => do
+    let profile : ContextProfile := {
+      key := "ds-overflow", languageId := "test", client := config
+      overlay := AnalysisOverlay.static file
+      collectDiagnostics := fun _ _ => do
+        waitDisconnected client
+        return { coverage := "overflow", diagnostics := #[] } }
+    let session ← DocumentSession.new client
+    check (← failsWith (session.analyze profile #[req] { maxQueriesPerCodeBlock := 0 })
+      (fun err => err matches .protocol _))
+      "analyze after server reply overflow did not fail with protocol error"
+    check (← failsWith session.release (fun err => err matches .protocol _))
+      "first DocumentSession.release on retired protocol transport did not report protocol error"
+    session.release
+
 private def scopeChecks (server : String) : EIO ClientError Unit := do
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun temporary => do
@@ -1326,10 +1571,18 @@ private def scopeChecks (server : String) : EIO ClientError Unit := do
       command := "python3", args := #[server.toString], root
       initializationOptions := Json.mkObj [("mode", "scope")] }
     scopeOwnershipChecks config uri alias
+    documentSessionCancellationChecks server root
+    documentSessionServerReplyOverflowChecks server root
     if System.Platform.isLinux then
       scopeQueueChecks config uri false
       IO.FS.removeFile (root / "resume")
       scopeQueueChecks config uri true
+      IO.FS.removeFile (root / "resume")
+      documentSessionReleaseQueueChecks config (root / "probe.lean") uri
+      IO.FS.removeFile (root / "resume")
+      documentSessionWithOverlayQueueChecks config (root / "probe.lean") uri false
+      IO.FS.removeFile (root / "resume")
+      documentSessionWithOverlayQueueChecks config (root / "probe.lean") uri true
 
 private def snapshotInterruptionChecks (config : ClientConfig) (file : System.FilePath)
     (location : Lsp.Location) (text : String) : EIO ClientError Unit := do
@@ -2978,98 +3231,99 @@ private def leanProfileChecks : EIO ClientError Unit :=
       check (okRefSnap.queries[0]?.any (fun q => q.localTargets == #["ok"]))
         "Lean session did not recover cleanly after waitForDiagnostics cancellation"
 
-      -- 7. analyzeWithDocument keeps a persistent OwnedDocument warm via didChange across edits.
-      let slot ← IO.mkRef (none : Option OwnedDocument)
+      -- 7. DocumentSession borrows `Client` and keeps one persistent `OwnedDocument` warm via `didChange`.
       let persistentProfile ← leanProfile "lean" {
         client := baseClient, readinessTimeoutMs := 60000
         document? := some "Persistent.lean", preamble := "open Nat" }
-      let (b1, active1?) ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
-      let some doc1 ← slot.get | throw (.protocol "analyzeWithDocument did not populate ownedRef")
-      let some active1 := active1? | throw (.protocol "analyzeWithDocument did not return ActiveAnalysis")
-      check (active1.document.uri == doc1.uri && active1.document.version == doc1.version)
-        "ActiveAnalysis document handle did not match admitted OwnedDocument"
-      check (b1.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
-        "first analyzeWithDocument version mismatch"
-      -- On-demand ActiveAnalysis.hover queries top-level constants even when maxQueriesPerCodeBlock := 0.
-      let hoverNat? ← active1.hover defs.key ⟨3, 14⟩ 60000
-      let hoverSucc? ← active1.hover defs.key ⟨3, 29⟩ 60000
-      check (hoverNat?.any (fun h => h.text.contains "Nat") &&
-          hoverSucc?.any (fun h => h.text.contains "succ"))
-        "ActiveAnalysis.hover did not return hover for top-level constants Nat / succ"
-      check ((← active1.hover "missing" ⟨0, 0⟩ 60000).isNone)
-        "ActiveAnalysis.hover returned hover for unknown request key"
-      -- Unchanged text reuses the exact same admitted version (0 didChange).
-      let (b1Again, active1Again?) ← analyzeWithDocument client persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 }
-      let some doc1Again ← slot.get | throw (.protocol "analyzeWithDocument cleared ownedRef unexpectedly")
-      check (doc1Again.version == doc1.version &&
-          active1Again?.any (fun a => a.document.version == doc1.version) &&
-          b1Again.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
-        "unchanged analyzeWithDocument did not reuse admitted document version"
-      -- Appending a block updates in place via didChange (same URI, strictly newer version).
-      let (b2, active2?) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
-      let some doc2 ← slot.get | throw (.protocol "analyzeWithDocument lost ownedRef on change")
-      let some active2 := active2? | throw (.protocol "second analyzeWithDocument did not return ActiveAnalysis")
-      let b2Step ← EIO.ofExcept <| (b2.find refStep).mapError ClientError.invalidInput
-      check (doc2.uri == doc1.uri && doc2.version > doc1.version &&
-          active2.document.version == doc2.version &&
-          b2Step.queries[0]?.any (fun q => q.localTargets == #["defs"]))
-        "analyzeWithDocument did not update persistent overlay via didChange"
-      -- Prior ActiveAnalysis handle is rejected with staleDocument once the overlay advances.
-      check (← failsWith (active1.hover defs.key ⟨3, 14⟩ 60000)
-        (fun error => error matches .staleDocument _ _ _))
-        "superseded ActiveAnalysis.hover did not reject stale document version"
-      -- Focused query with default includeDefinitions := true preserves LSP definitions while filtering
-      -- bundle-localTargets to snapshots present in the returned bundle (passes Bundle.validate).
-      let (bFocusDef, _) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
-        {} (focusKey? := some refStep.key)
-      check (bFocusDef.requests.size == 1 && bFocusDef.requests[0]?.any (fun s =>
-          s.key == refStep.key &&
-          s.queries[0]?.any (fun q =>
-            (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
-            (match q.definitions with | .ok targets => !targets.isEmpty | _ => false) &&
-            q.localTargets.isEmpty)))
-        "focused analyzeWithDocument with default definitions did not preserve definitions / filter localTargets"
-      -- Focused query + includeDefinitions := false returns only the focused snapshot and skips definition RPCs.
-      let (bFocus, _) ← analyzeWithDocument client persistentProfile #[defs, proof, refStep] slot
-        { includeDefinitions := false } (focusKey? := some refStep.key)
-      check (bFocus.requests.size == 1 && bFocus.requests[0]?.any (fun s =>
-          s.key == refStep.key &&
-          s.queries[0]?.any (fun q =>
-            (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
-            (match q.definitions with | .unsupported => true | _ => false) &&
-            q.localTargets.isEmpty)))
-        "focused analyzeWithDocument with includeDefinitions := false did not restrict snapshot/definitions"
-      check (← failsWith (analyzeWithDocument client persistentProfile #[defs] slot {} (focusKey? := some "missing"))
-        (fun error => match error with
-          | .invalidInput msg => msg.contains "focus key 'missing'"
-          | _ => false))
-        "analyzeWithDocument accepted an unknown focusKey?"
-      -- Client.matchesConfig compares canonicalized root paths and rejects differing configs.
-      check (← client.matchesConfig profile.client) "Client.matchesConfig rejected matching config"
-      check (!(← client.matchesConfig { profile.client with timeoutMs := profile.client.timeoutMs + 1 }))
-        "Client.matchesConfig accepted mismatched timeoutMs"
-      -- Wrong-client ownedRef is rejected before sending requests.
-      Client.withSession profile.client fun otherClient => do
-        check (← otherClient.isAlive) "fresh client should report isAlive = true"
-        check (← failsWith (analyzeWithDocument otherClient persistentProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
+      let persistentUri := System.Uri.pathToUri (dir / "Persistent.lean")
+      client.withDocumentSession fun session => do
+        let (b1, active1?) ← session.analyze persistentProfile #[defs] { maxQueriesPerCodeBlock := 0 }
+        let some active1 := active1? | throw (.protocol "DocumentSession.analyze did not return ActiveAnalysis")
+        let some doc1 ← client.document? persistentUri
+          | throw (.protocol "DocumentSession.analyze did not open persistent overlay")
+        check (active1.document.uri == doc1.uri && active1.document.version == doc1.version)
+          "ActiveAnalysis document handle did not match admitted overlay"
+        check (b1.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
+          "first DocumentSession.analyze version mismatch"
+        -- On-demand ActiveAnalysis.hover queries top-level constants even when maxQueriesPerCodeBlock := 0.
+        let hoverNat? ← active1.hover defs.key ⟨3, 14⟩ 60000
+        let hoverSucc? ← active1.hover defs.key ⟨3, 29⟩ 60000
+        check (hoverNat?.any (fun h => h.text.contains "Nat") &&
+            hoverSucc?.any (fun h => h.text.contains "succ"))
+          "ActiveAnalysis.hover did not return hover for top-level constants Nat / succ"
+        check ((← active1.hover "missing" ⟨0, 0⟩ 60000).isNone)
+          "ActiveAnalysis.hover returned hover for unknown request key"
+        -- Unchanged text reuses the exact same admitted version (0 didChange), keeping `active1` valid.
+        let (b1Again, active1Again?) ← session.analyze persistentProfile #[defs] { maxQueriesPerCodeBlock := 0 }
+        check (active1Again?.any (fun a => a.document.version == doc1.version) &&
+            b1Again.contexts[0]?.any (fun c => c.completion.getObjValD "admittedDocumentVersion" == toJson doc1.version))
+          "unchanged DocumentSession.analyze did not reuse admitted document version"
+        let hoverStillValid? ← active1.hover defs.key ⟨3, 14⟩ 60000
+        check (hoverStillValid?.any (fun h => h.text.contains "Nat"))
+          "unchanged-text DocumentSession.analyze invalidated ActiveAnalysis unexpectedly"
+        -- Appending a block updates in place via didChange (same URI, strictly newer version).
+        let (b2, active2?) ← session.analyze persistentProfile #[defs, proof, refStep]
+        let some active2 := active2? | throw (.protocol "second DocumentSession.analyze did not return ActiveAnalysis")
+        let b2Step ← EIO.ofExcept <| (b2.find refStep).mapError ClientError.invalidInput
+        check (active2.document.uri == doc1.uri && active2.document.version > doc1.version &&
+            b2Step.queries[0]?.any (fun q => q.localTargets == #["defs"]))
+          "DocumentSession.analyze did not update persistent overlay via didChange"
+        -- Prior ActiveAnalysis handle is rejected with staleDocument once the overlay advances.
+        check (← failsWith (active1.hover defs.key ⟨3, 14⟩ 60000)
+          (fun error => error matches .staleDocument _ _ _))
+          "superseded ActiveAnalysis.hover did not reject stale document version"
+        -- Focused query with default includeDefinitions := true preserves LSP definitions while filtering
+        -- bundle-localTargets to snapshots present in the returned bundle (passes Bundle.validate).
+        let (bFocusDef, _) ← session.analyze persistentProfile #[defs, proof, refStep]
+          {} (focusKey? := some refStep.key)
+        check (bFocusDef.requests.size == 1 && bFocusDef.requests[0]?.any (fun s =>
+            s.key == refStep.key &&
+            s.queries[0]?.any (fun q =>
+              (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
+              (match q.definitions with | .ok targets => !targets.isEmpty | _ => false) &&
+              q.localTargets.isEmpty)))
+          "focused DocumentSession.analyze with default definitions did not preserve definitions / filter localTargets"
+        -- Focused query + includeDefinitions := false returns only the focused snapshot and skips definition RPCs.
+        let (bFocus, _) ← session.analyze persistentProfile #[defs, proof, refStep]
+          { includeDefinitions := false } (focusKey? := some refStep.key)
+        check (bFocus.requests.size == 1 && bFocus.requests[0]?.any (fun s =>
+            s.key == refStep.key &&
+            s.queries[0]?.any (fun q =>
+              (match q.hover with | .ok (some h) => h.text.contains "step" | _ => false) &&
+              (match q.definitions with | .unsupported => true | _ => false) &&
+              q.localTargets.isEmpty)))
+          "focused DocumentSession.analyze with includeDefinitions := false did not restrict snapshot/definitions"
+        check (← failsWith (session.analyze persistentProfile #[defs] {} (focusKey? := some "missing"))
           (fun error => match error with
-            | .invalidInput msg => msg.contains "does not belong to this client"
+            | .invalidInput msg => msg.contains "focus key 'missing'"
             | _ => false))
-          "analyzeWithDocument accepted an OwnedDocument from another client"
-      -- Superseded version during collectDiagnostics (with direct tokens, no later document RPC) must fail staleDocument.
-      let supersedingProfile : ContextProfile := {
-        persistentProfile with
-        collectDiagnostics := fun _ _ => do
-          if let some current ← slot.get then
-            let updated ← current.change "-- newer text\n"
-            slot.set (some updated)
-          return {
-            coverage := "direct-tokens-superseded"
-            diagnostics := #[]
-            tokens? := some (.ok #[]) } }
-      check (← failsWith (analyzeWithDocument client supersedingProfile #[defs] slot { maxQueriesPerCodeBlock := 0 })
-        (fun error => error matches .staleDocument _ _ _))
-        "analyzeWithDocument returned a bundle for a superseded document version"
+          "DocumentSession.analyze accepted an unknown focusKey?"
+        -- Client.matchesConfig compares canonicalized root paths and rejects differing configs.
+        check (← client.matchesConfig profile.client) "Client.matchesConfig rejected matching config"
+        check (!(← client.matchesConfig { profile.client with timeoutMs := profile.client.timeoutMs + 1 }))
+          "Client.matchesConfig accepted mismatched timeoutMs"
+        -- Explicit `release` closes the overlay without closing the borrowed client and invalidates `active2`.
+        session.release
+        check ((← client.document? persistentUri).isNone)
+          "DocumentSession.release did not close the overlay"
+        check (← failsWith (active2.hover defs.key ⟨3, 14⟩ 60000)
+          (fun error => error matches .staleDocument _ _ _))
+          "released DocumentSession did not invalidate ActiveAnalysis"
+        -- Reopening the same URI on the same borrowed client works, and superseding during
+        -- collectDiagnostics (with direct tokens, no later document RPC) fails with `staleDocument`.
+        let supersedingProfile : ContextProfile := {
+          persistentProfile with
+          collectDiagnostics := fun _ _ => do
+            session.release
+            return {
+              coverage := "direct-tokens-superseded"
+              diagnostics := #[]
+              tokens? := some (.ok #[]) } }
+        check (← failsWith (session.analyze supersedingProfile #[defs] { maxQueriesPerCodeBlock := 0 })
+          (fun error => error matches .staleDocument _ _ _))
+          "DocumentSession.analyze returned a bundle for a superseded document version"
+      check ((← client.document? persistentUri).isNone)
+        "Client.withDocumentSession leaked persistent overlay on scope exit"
       -- 8. Workspace & external library source excerpts via live lean --server.
       let helperPath := dir / "Helper.lean"
       let helperText := "def helperVal : Nat := 42\ndef helperNext : Nat := helperVal + 1\n"
@@ -3109,9 +3363,6 @@ private def leanProfileChecks : EIO ClientError Unit :=
           | .invalidInput msg => msg.contains "analysis overlay"
           | _ => false))
         "captureExcerpt allowed a definition resolving to the analysis overlay"
-      if let some current ← slot.get then
-        current.close
-        slot.set none
     check (!(← (do
       let c ← Client.start profile.client
       check (← c.isAlive) "started client must be alive"

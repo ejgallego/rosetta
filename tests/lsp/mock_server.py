@@ -95,6 +95,7 @@ held_feature = None
 hover_override = None
 cancelled_requests = []
 mode = None
+config_overflow = False
 shutdown_seen = False
 source_uri = None
 target_uri = None
@@ -351,6 +352,7 @@ while True:
     if method == "initialize":
         options = params.get("initializationOptions") or {}
         mode = options.get("mode")
+        config_overflow = bool(options.get("configOverflow", False))
         source_uri = options.get("sourceUri")
         target_uri = options.get("targetUri")
         token_mode = options.get("tokenMode")
@@ -558,6 +560,8 @@ while True:
             continue
         if mode == "scope":
             uri = Path(unquote(urlsplit(document["uri"]).path)).resolve().as_uri()
+            if config_overflow:
+                send({"id": 9001, "method": "workspace/configuration", "params": {"items": [{"section": "large"}]}})
             diagnostics(uri, document["version"], "current canonical warning")
             diagnostics(uri, document["version"] - 1, "stale canonical warning")
             continue

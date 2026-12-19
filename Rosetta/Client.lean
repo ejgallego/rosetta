@@ -326,9 +326,8 @@ def OwnedDocument.change (document : OwnedDocument) (text : String) : EIO Client
   return { document with version }
 
 private def Client.closeDocument (client : Client) (uri : String) (version : Int)
-    (owner : OverlayOwner) : EIO ClientError Unit := do
+    (owner : OverlayOwner) (allowRetry : Bool := owner == .scoped) : EIO ClientError Unit := do
   let payload := notification "textDocument/didClose" (some (didCloseParams uri))
-  let releaseScope := owner == .scoped
   let retryDeadline := (← IO.monoMsNow) + client.config.timeoutMs
   let mut retry := false
   repeat
@@ -350,7 +349,7 @@ private def Client.closeDocument (client : Client) (uri : String) (version : Int
         wakePendingForUri s uri
         return true
       catch
-      | .queueFull => if releaseScope then return false else throw ClientError.queueFull
+      | .queueFull => if allowRetry then return false else throw ClientError.queueFull
       | error => throw error
     if closed then return
     retry := true
@@ -384,8 +383,9 @@ def Client.document? (client : Client) (uri : String) : EIO ClientError (Option 
   let .ok (some filePath) ← (fileIdentity? uri).toBaseIO | return none
   lookup (some filePath)
 
-/-- Retry closing a temporary overlay whose release could not admit its close.
-Pass the original wire URI and version from `ClientError.documentCleanup`. -/
+/-- Retry closing an overlay whose scoped release (from `Client.withDocument`
+or `Client.withDocumentSession`) could not admit its close. Pass the original
+wire URI and version from `ClientError.documentCleanup`. -/
 def Client.retryDocumentClose (client : Client) (uri : String) (version : Int) : EIO ClientError Unit :=
   client.closeDocument uri version .awaitingClose
 
@@ -421,6 +421,100 @@ def Client.withDocument (client : Client) (uri languageId text : String)
   match ← client.admitDocument uri languageId text (temporary := true) with
   | .opened document => document.withRelease (client.closeDocument document.uri document.version .scoped) action
   | .borrowed document => document.withBorrowed languageId action (some text)
+
+/-- Persistent single-overlay session borrowing an initialized `Client` and
+owning at most one warm `OwnedDocument` across incremental edits. Callers must
+serialize mutating operations (`syncOverlay`, `DocumentSession.analyze`,
+`release`) against a given `DocumentSession`; read-only queries on returned
+`Document` / `ActiveAnalysis` handles remain lock-free against `Client`. Use
+`Client.withSession` to own the underlying language server process. -/
+structure DocumentSession where
+  private mk ::
+  client : Client
+  private ownedRef : IO.Ref (Option OwnedDocument)
+
+/-- Create a persistent overlay session borrowing an initialized `Client`. -/
+def DocumentSession.new (client : Client) : BaseIO DocumentSession := do
+  return { client, ownedRef := ← IO.mkRef none }
+
+private def DocumentSession.releaseImpl (session : DocumentSession) (allowRetry : Bool) :
+    EIO ClientError Unit := do
+  let some existing ← session.ownedRef.get | return ()
+  match ← (session.client.closeDocument existing.uri existing.version .caller allowRetry).toBaseIO with
+  | .ok () => session.ownedRef.set none
+  | .error err =>
+    if allowRetry || !(err matches .queueFull) then
+      session.ownedRef.set none
+    throw err
+
+/-- Close the currently held overlay (if any) without closing the borrowed
+`Client`. Retains the owned overlay only across retryable `ClientError.queueFull`
+failures so the caller can retry `release`, and clears it on success or any
+other error (including `staleDocument`, `disconnected`, `closed`, `io`,
+`deadline`, and `protocol`). -/
+def DocumentSession.release (session : DocumentSession) : EIO ClientError Unit :=
+  session.releaseImpl (allowRetry := false)
+
+/-- Scope a `DocumentSession` over a borrowed `Client`. On exit, closes any
+held overlay with bounded retries (`client.config.timeoutMs`); if retries
+exhaust on `queueFull`, transitions the overlay to `.awaitingClose` (clearing
+the session handle) and throws `ClientError.documentCleanup uri version cause
+original?` so `client.retryDocumentClose uri version` can finish teardown.
+Preserves both action and cleanup failures. -/
+def Client.withDocumentSession (client : Client)
+    (action : DocumentSession → EIO ClientError α) : EIO ClientError α := do
+  let session ← DocumentSession.new client
+  let result ← (action session).toBaseIO
+  let some existing ← session.ownedRef.get
+    | return ← EIO.ofExcept result
+  let released ← (session.releaseImpl (allowRetry := true)).toBaseIO
+  match result, released with
+  | .ok value, .ok () => return value
+  | .error err, .ok () => throw err
+  | .ok _, .error cause =>
+    throw <| ClientError.documentCleanup existing.uri existing.version cause none
+  | .error err, .error cause =>
+    throw <| ClientError.documentCleanup existing.uri existing.version cause (some err)
+
+/-- Open or update the session's persistent warm overlay to `(uri, languageId, text)`,
+returning the admitted read-only `Document` handle. Uses `didChange` in place when
+`uri` and `languageId` match (falling back to close + reopen if the server does not
+support document synchronization or the URI/language changes). Retains the held
+overlay handle only across retryable `ClientError.queueFull` errors and clears it
+otherwise. -/
+def DocumentSession.syncOverlay (session : DocumentSession)
+    (uri languageId text : String) : EIO ClientError Document := do
+  let openFresh : EIO ClientError Document := do
+    let opened ← session.client.openDocument uri languageId text
+    session.ownedRef.set (some opened)
+    return opened.toDocument
+  match ← session.ownedRef.get with
+  | some existing =>
+    if existing.uri == uri && existing.languageId == languageId then
+      let existingText ← match ← existing.text.toBaseIO with
+        | .ok t => pure t
+        | .error err =>
+          if !(err matches .queueFull) then
+            session.ownedRef.set none
+          throw err
+      if existingText == text then
+        return existing.toDocument
+      else
+        match ← (existing.change text).toBaseIO with
+        | .ok updated =>
+          session.ownedRef.set (some updated)
+          return updated.toDocument
+        | .error (.unsupported _) =>
+          session.release
+          openFresh
+        | .error err =>
+          if !(err matches .queueFull) then
+            session.ownedRef.set none
+          throw err
+    else
+      session.release
+      openFresh
+  | none => openFresh
 
 def Document.diagnostics (document : Document) : EIO ClientError (Option DiagnosticSnapshot) := do
   return (← document.snapshot).diagnostics?

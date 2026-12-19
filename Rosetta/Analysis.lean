@@ -586,8 +586,13 @@ def analyzeWithClient (client : Client) (profile : ContextProfile) (requests : A
   checkedBundle { requests := snapshots, contexts := #[observation], excerpts := captured } options
 
 /-- Immutable record of the live, versioned overlay document and its exact
-source projection after a successful `analyzeWithDocument` run. Exposes only
-the read-only `Document` handle (never `OwnedDocument` mutation ownership). -/
+source projection after a successful `DocumentSession.analyze` run. Exposes
+only the read-only `Document` handle (never `OwnedDocument` mutation ownership).
+Remains valid as long as its admitted document version stays current (including
+across unchanged-text reuse), and fails with `ClientError.staleDocument` once
+an edit, reopen, or release advances or closes that version (or
+`ClientError.invalidInput "document is awaiting close"` if scoped teardown
+exhausted `queueFull` retries). -/
 structure ActiveAnalysis where
   document : Document
   projection : Projection
@@ -607,53 +612,27 @@ def ActiveAnalysis.hover (active : ActiveAnalysis) (requestKey : String)
   unless supports caps "hoverProvider" do return none
   active.document.hover overlayPos timeoutMs cancel?
 
-/-- Analyze one context using a persistent caller-owned document slot inside an
-initialized session. Opens the overlay on first use and updates it in place via
+/-- Analyze one context using this session's persistent warm overlay inside the
+borrowed `Client`. Opens the overlay on first use and updates it in place via
 `OwnedDocument.change` on subsequent edits (falling back to close + reopen if
 the server does not support document synchronization or the URI/language
 changes), keeping per-file workers and incremental snapshots warm across edits.
-Updates `ownedRef` immediately on open/change/close so cancellation or errors
-never leave a stale handle in the slot. When `focusKey?` is supplied, the full
-prefix is elaborated in the overlay while feature queries and returned snapshots
-are restricted to that single request key. Returns the validated `Bundle`
-together with the live `ActiveAnalysis` (when `requests` is non-empty). -/
-def analyzeWithDocument (client : Client) (profile : ContextProfile) (requests : Array Request)
-    (ownedRef : IO.Ref (Option OwnedDocument)) (options : AnalysisOptions := {})
+When `focusKey?` is supplied, the full prefix is elaborated in the overlay
+while feature queries and returned snapshots are restricted to that single
+request key. Returns the validated `Bundle` together with the immutable
+`ActiveAnalysis` (when `requests` is non-empty). -/
+def DocumentSession.analyze (session : DocumentSession) (profile : ContextProfile)
+    (requests : Array Request) (options : AnalysisOptions := {})
     (focusKey? : Option String := none) :
     EIO ClientError (Bundle × Option ActiveAnalysis) := do
-  let (some prepared, _) ← prepareSessionContext client profile requests options focusKey?
+  let (some prepared, _) ← prepareSessionContext session.client profile requests options focusKey?
     | return (← checkedBundle { requests := #[], contexts := #[] } options, none)
+  options.checkCancelled
   let ⟨_, path, projection, _, _⟩ := prepared
-  let path := if path.isAbsolute then path else client.config.root / path
+  let path := if path.isAbsolute then path else session.client.config.root / path
   let uri := (System.Uri.pathToUri path : String)
-  let openFresh : EIO ClientError OwnedDocument := do
-    let opened ← client.openDocument uri profile.languageId projection.text
-    ownedRef.set (some opened)
-    return opened
-  let owned ← match ← ownedRef.get with
-    | some existing =>
-      unless existing.toDocument.belongsTo client do
-        throw <| ClientError.invalidInput "owned document does not belong to this client"
-      if existing.uri == uri && existing.languageId == profile.languageId then
-        if (← existing.text) == projection.text then
-          pure existing
-        else
-          match ← (existing.change projection.text).toBaseIO with
-          | .ok updated =>
-            ownedRef.set (some updated)
-            pure updated
-          | .error (.unsupported _) =>
-            existing.close
-            ownedRef.set none
-            openFresh
-          | .error err => throw err
-      else
-        existing.close
-        ownedRef.set none
-        openFresh
-    | none => openFresh
-  let document := owned.toDocument
-  let (snapshots, observation) ← analyzePreparedDocument client document prepared options focusKey?
+  let document ← session.syncOverlay uri profile.languageId projection.text
+  let (snapshots, observation) ← analyzePreparedDocument session.client document prepared options focusKey?
   let bundle ← checkedBundle { requests := snapshots, contexts := #[observation] } options
   return (bundle, some { document, projection })
 
