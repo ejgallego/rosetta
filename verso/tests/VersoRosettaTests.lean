@@ -1641,6 +1641,468 @@ run_cmd do
         discard <| VersoRosetta.closeLiveSession "dual-overlay-cancel"
         unless (← prepRef.get) == 2 && analyzed.size == 1 && (docTextRes matches .ok _) do
           Lean.throwError m!"dual-overlay-cancel iter {iter}: cancelled second overlay mutated warm document (preps={← prepRef.get}, analyzed={repr analyzed}, firstDoc={repr docTextRes})"
+
+    -- 4. Transactional deferred live projections (`withDeferredLiveProjections`):
+    --    (a) Mixed foreign card + `{lspRef}` + `lspCode` inside a Verso directive flush in exact authored order
+    --        on outer commit, while a preceding rolled-back directive with the exact same keys runs zero prover work.
+    --    (b) Nested commit followed by outer rollback runs zero prover work.
+    --    (c) Inner exception caught by outer discards inner work while preserving outer work; outer exception
+    --        restores `deferredLiveExt` to `none` with zero prover work.
+    --    (d) Retry with the exact same keys after rollback succeeds without key conflicts.
+    IO.FS.withTempDir fun txTmp => do
+      let txDir ← IO.FS.realPath txTmp
+      let txDoc := String.intercalate "\n" [
+        "open Verso Verso.Doc Verso.Doc.Elab Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+        s!"run_cmd VersoRosetta.registerLiveProfile \"tx-lean\" (Rosetta.ProverProfiles.leanProfile · \{",
+        s!"  client := \{ command := \"lean\", args := #[\"--server\"], root := {repr txDir.toString}, timeoutMs := 60000 }",
+        "  document? := some \"_TxDeferred.lean\" })",
+        "@[code_block]",
+        "def txForeignCard : CodeBlockExpanderOf CodeConfig",
+        "  | config, contents => do",
+        "    let req ← pendingCodeRequest config contents",
+        "    projectLivePendingRequest req (← Lean.getRef)",
+        "    ``(Block.other (Block.lspCode $(Lean.quote req)) #[])",
+        "private def runTxDirective (rollback : Bool) (blocks : Array Lean.Doc.VersoBlock) : DocElabM Lean.Term := do",
+        "  let res? ← VersoRosetta.withDeferredLiveProjections do",
+        "    let savedEnv ← Lean.getEnv",
+        "    let elaborated ← blocks.mapM elabBlock",
+        "    if rollback then",
+        "      Lean.setEnv savedEnv",
+        "      return none",
+        "    return some elaborated",
+        "  match res? with",
+        "  | some elaborated => ``(Block.concat #[$elaborated,*])",
+        "  | none => ``(Block.concat #[])",
+        "@[directive]",
+        "def txRollback : DirectiveExpanderOf Unit",
+        "  | (), blocks => runTxDirective true blocks",
+        "@[directive]",
+        "def txCommit : DirectiveExpanderOf Unit",
+        "  | (), blocks => runTxDirective false blocks",
+        "#docs (Genre.Manual) txManual \"Transactional Live\" :=",
+        ":::::::",
+        ":::txRollback",
+        "```txForeignCard \"c1\" (context := \"tx-lean\")",
+        "def cardVal : String := \"rolled_back_broken\"",
+        "```",
+        "",
+        "Broken ref: {lspRef \"r1\" (context := \"tx-lean\")}[`missing_rolled_back`].",
+        "",
+        "```lspCode \"c2\" (context := \"tx-lean\")",
+        "theorem brokenCard : cardVal = 0 := rfl",
+        "```",
+        ":::",
+        "",
+        ":::txCommit",
+        "```txForeignCard \"c1\" (context := \"tx-lean\")",
+        "def cardVal : Nat := 41",
+        "```",
+        "",
+        "Ref: {lspRef \"r1\" (context := \"tx-lean\")}[`cardVal`].",
+        "",
+        "```lspCode \"c2\" (context := \"tx-lean\")",
+        "theorem checkCard : cardVal + 1 = 42 := rfl",
+        "```",
+        ":::",
+        ":::::::",
+        ""]
+      let (txMsgs, txInfo, txEnv) ← elabOpts liveServerOpts txDoc
+      unless txMsgs.toList.isEmpty do
+        let ts ← txMsgs.toList.mapM (·.data.toString)
+        Lean.throwError m!"withDeferredLiveProjections Verso directive test emitted unexpected messages: {repr ts}"
+      let txHovers := txInfo.trees.foldl (init := #[]) fun acc t => collectHovers txInfo t acc
+      unless txHovers.any (fun (_, md) => md.contains "cardVal : Nat") do
+        Lean.throwError m!"missing live CustomHover for cardVal after committed deferred directive: {repr (txHovers.map (·.2))}"
+      let txSemToks := VersoRosetta.Internal.editorSemanticTokens txEnv
+      if txSemToks.isEmpty then
+        Lean.throwError "missing live semantic tokens after committed deferred directive"
+      -- Unit tests with a counting mock verifying exact flush timing (only outer commit runs prover work),
+      -- nested commit + outer rollback, inner/outer exceptions, and retry with identical keys after rollback.
+      let proverRuns ← IO.mkRef (#[] : Array String)
+      let txFileMap := Lean.FileMap.ofString "def good1 := 1\n"
+      let txCmdCtx : Lean.Elab.Command.Context := {
+        fileName := "<tx-deferred>", fileMap := txFileMap, snap? := none, cancelTk? := none }
+      let mkTxReq (key text : String) : Rosetta.Request := {
+        context := "tx-mock", key, kind := .code, text
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let actTxMock : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "tx-mock" <|
+          LiveContextConfig.ofProfile (pure <|
+            TestSupport.mockProfile "tx-mock" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => proverRuns.modify (·.push t)))
+        -- (b) Nested commit followed by outer rollback -> 0 prover runs at every step.
+        let rNested? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "nested-outer" "outer_discarded\n") Lean.Syntax.missing
+          let innerRes? ← VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkTxReq "nested-inner" "inner_discarded\n") Lean.Syntax.missing
+            return some ()
+          unless innerRes?.isSome do
+            Lean.throwError "inner deferred scope failed to commit"
+          unless (← proverRuns.get).isEmpty do
+            Lean.throwError "inner commit ran prover work before outer scope committed"
+          return (none : Option Unit)
+        unless rNested?.isNone && (← proverRuns.get).isEmpty do
+          Lean.throwError m!"outer rollback after nested commit ran prover work: {repr (← proverRuns.get)}"
+        -- (c1) Inner exception caught by outer: inner request discarded, outer request flushed on outer commit.
+        let rCatch? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "catch-outer" "outer_kept\n") Lean.Syntax.missing
+          try
+            discard <| VersoRosetta.withDeferredLiveProjections (α := Unit) do
+              VersoRosetta.projectLiveRequest (mkTxReq "catch-inner" "inner_thrown\n") Lean.Syntax.missing
+              Lean.throwError "inner boom"
+          catch _ =>
+            pure ()
+          unless (← proverRuns.get).isEmpty do
+            Lean.throwError "outer scope ran prover work before committing"
+          return some ()
+        let runsAfterCatch ← proverRuns.get
+        unless rCatch?.isSome && runsAfterCatch.size == 1 &&
+            runsAfterCatch[0]!.contains "outer_kept" && !runsAfterCatch[0]!.contains "inner_thrown" do
+          Lean.throwError m!"caught inner exception mismatch: {repr runsAfterCatch}"
+        -- (c2) Outer exception: discards queued work, restores `deferredLiveExt` to `none`,
+        -- so a subsequent direct `projectLiveRequest` runs immediately.
+        let mut outerThrew := false
+        try
+          discard <| Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections (α := Unit) do
+            VersoRosetta.projectLiveRequest (mkTxReq "outer-boom" "outer_thrown\n") Lean.Syntax.missing
+            Lean.throwError "outer boom"
+        catch _ =>
+          outerThrew := true
+        unless outerThrew && (← proverRuns.get).size == 1 do
+          Lean.throwError m!"outer exception ran prover work or did not propagate: {repr (← proverRuns.get)}"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkTxReq "after-throw" "post_throw_direct\n") Lean.Syntax.missing
+        let runsAfterDirect ← proverRuns.get
+        unless runsAfterDirect.size == 2 &&
+            runsAfterDirect[1]!.contains "post_throw_direct" && !runsAfterDirect[1]!.contains "outer_thrown" do
+          Lean.throwError m!"deferredLiveExt was not restored after outer exception: {repr runsAfterDirect}"
+        -- (d) Rollback then retry with the EXACT SAME keys (`retry-k1`, `retry-k2`) and different text:
+        -- zero prover work on rollback, zero key conflicts on retry, exact authored order on commit.
+        let rRoll? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k1" "rolled_back_k1\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k2" "rolled_back_k2\n") Lean.Syntax.missing
+          return (none : Option Unit)
+        unless rRoll?.isNone && (← proverRuns.get).size == 2 do
+          Lean.throwError m!"rolled-back retry attempt ran prover work: {repr (← proverRuns.get)}"
+        let rRetry? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k1" "committed_k1\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkTxReq "retry-k2" "committed_k2\n") Lean.Syntax.missing
+          return some ()
+        let runsFinal ← proverRuns.get
+        unless rRetry?.isSome && runsFinal.size == 4 do
+          Lean.throwError m!"committed retry did not flush both deferred requests: {repr runsFinal}"
+        let finalOverlay := runsFinal[3]!
+        unless !finalOverlay.contains "rolled_back" do
+          Lean.throwError m!"rolled-back text leaked into committed retry overlay: {repr finalOverlay}"
+        match TestSupport.indexOf? finalOverlay "committed_k1\n",
+            TestSupport.indexOf? finalOverlay "committed_k2\n" with
+        | some i1, some i2 =>
+          unless i1 < i2 do
+            Lean.throwError m!"committed retry flushed out of authored order: {repr finalOverlay}"
+        | _, _ =>
+          Lean.throwError m!"committed retry missing expected blocks: {repr finalOverlay}"
+        -- (e) CoreM internal/runtime exception (`throwMaxRecDepthAt`) caught by outer `tryCatchRuntimeEx`:
+        -- `finally` must restore `deferredLiveExt` so queued work is discarded and the next direct call runs immediately.
+        let countBeforeRt := (← proverRuns.get).size
+        let rtCaughtRef ← IO.mkRef false
+        Lean.Elab.Command.liftCoreM <|
+          Lean.Core.tryCatchRuntimeEx
+            (discard <| VersoRosetta.withDeferredLiveProjections (α := Unit) do
+              VersoRosetta.projectLiveRequest (mkTxReq "rt-discarded" "runtime_ex_discarded\n") Lean.Syntax.missing
+              Lean.throwMaxRecDepthAt Lean.Syntax.missing)
+            (fun _ => rtCaughtRef.set true)
+        let caughtRt ← rtCaughtRef.get
+        unless caughtRt && (← proverRuns.get).size == countBeforeRt do
+          Lean.throwError m!"runtime exception ran prover work or was not caught (caught={caughtRt}, runs={repr (← proverRuns.get)})"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkTxReq "after-rt-ex" "post_runtime_ex_direct\n") Lean.Syntax.missing
+        let runsAfterRt ← proverRuns.get
+        unless runsAfterRt.size == countBeforeRt + 1 &&
+            runsAfterRt[countBeforeRt]!.contains "post_runtime_ex_direct" &&
+            !runsAfterRt[countBeforeRt]!.contains "runtime_ex_discarded" do
+          Lean.throwError m!"deferredLiveExt was not restored after CoreM runtime exception: {repr runsAfterRt}"
+        -- (f1) Registration isolation within a transaction:
+        -- unregistered requests never activate retroactively, and cross-language re-registration
+        -- discards stale deferred entries queued under the superseded registration.
+        let reregRuns ← IO.mkRef (#[] : Array String)
+        let mkReregReq (key text : String) : Rosetta.Request := {
+          context := "tx-rereg", key, kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+        let rRereg? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          -- Unregistered at enqueue -> skipped (must not retroactively activate after registration below).
+          VersoRosetta.projectLiveRequest (mkReregReq "unreg" "unregistered_never_runs\n") Lean.Syntax.missing
+          VersoRosetta.registerLiveContext "tx-rereg" <|
+            LiveContextConfig.ofProfile (pure <|
+              TestSupport.mockProfile "tx-rereg" "rust" "ws_tag" mockLsp txDir
+                (onText? := some fun t => reregRuns.modify (·.push s!"rust:{t}")))
+          VersoRosetta.projectLiveRequest (mkReregReq "r1" "rust_code\n") Lean.Syntax.missing
+          VersoRosetta.registerLiveContext "tx-rereg" <|
+            LiveContextConfig.ofProfile (pure <|
+              TestSupport.mockProfile "tx-rereg" "lean4" "ws_tag" mockLsp txDir
+                (onText? := some fun t => reregRuns.modify (·.push s!"lean:{t}")))
+          VersoRosetta.projectLiveRequest (mkReregReq "l1" "lean_code\n") Lean.Syntax.missing
+          return some ()
+        let reregSeen ← reregRuns.get
+        unless rRereg?.isSome && reregSeen.size == 1 &&
+            reregSeen[0]!.startsWith "lean:" &&
+            reregSeen[0]!.contains "lean_code" &&
+            !reregSeen[0]!.contains "rust_code" &&
+            !reregSeen[0]!.contains "unregistered_never_runs" do
+          Lean.throwError m!"deferred registration isolation failed: {repr reregSeen}"
+        -- (f2) Same-language re-registration preserves already-analyzed prefix requests.
+        let sameRuns ← IO.mkRef (#[] : Array String)
+        let mkSameReq (key text : String) : Rosetta.Request := {
+          context := "tx-same-lang", key, kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+        VersoRosetta.registerLiveContext "tx-same-lang" <|
+          LiveContextConfig.ofProfile (pure <|
+            TestSupport.mockProfile "tx-same-lang" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => sameRuns.modify (·.push t)))
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkSameReq "s1" "prior_same\n") Lean.Syntax.missing
+        let rSame? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.registerLiveContext "tx-same-lang" <|
+            LiveContextConfig.ofProfile (pure <|
+              TestSupport.mockProfile "tx-same-lang" "mock" "ws_tag" mockLsp txDir
+                (onText? := some fun t => sameRuns.modify (·.push t)))
+          VersoRosetta.projectLiveRequest (mkSameReq "s2" "after_same\n") Lean.Syntax.missing
+          return some ()
+        let sameSeen ← sameRuns.get
+        unless rSame?.isSome && sameSeen.size == 2 &&
+            sameSeen[1]!.contains "prior_same" && sameSeen[1]!.contains "after_same" do
+          Lean.throwError m!"same-language re-registration dropped already-analyzed prefix: {repr sameSeen}"
+        -- (g) Originating `Core.Context.cancelTk?` retained & honored at flush even in an uncancelled outer scope:
+        -- cancelled deferred item does not invoke `resolve`, does not pollute `livePrefixExt`,
+        -- and allows a later retry with the exact same key.
+        let originResolves ← IO.mkRef (0 : Nat)
+        let originRuns ← IO.mkRef (#[] : Array String)
+        let mkOriginReq (key text : String) : Rosetta.Request := {
+          context := "tx-origin-cancel", key, kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+        VersoRosetta.registerLiveContext "tx-origin-cancel" {
+          resolve := do
+            originResolves.modify (· + 1)
+            return (TestSupport.mockProfile "tx-origin-cancel" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => originRuns.modify (·.push t)), some "v1") }
+        let originTk ← IO.CancelToken.new
+        let rOriginCancel? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          withReader (fun c : Lean.Core.Context => { c with cancelTk? := some originTk }) do
+            VersoRosetta.projectLiveRequest (mkOriginReq "origin-k1" "cancelled_origin\n") Lean.Syntax.missing
+          originTk.set
+          return some ()
+        unless rOriginCancel?.isSome && (← originResolves.get) == 0 && (← originRuns.get).isEmpty do
+          Lean.throwError m!"originating cancelTk? was ignored at deferred flush (resolves={← originResolves.get}, runs={repr (← originRuns.get)})"
+        -- Subsequent retry with the exact same key `"origin-k1"` under an uncancelled context must succeed with no conflict.
+        let rOriginRetry? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkOriginReq "origin-k1" "retried_origin\n") Lean.Syntax.missing
+          return some ()
+        let originRunsAfter ← originRuns.get
+        unless rOriginRetry?.isSome && (← originResolves.get) == 1 && originRunsAfter.size == 1 &&
+            originRunsAfter[0]!.contains "retried_origin" && !originRunsAfter[0]!.contains "cancelled_origin" do
+          Lean.throwError m!"retry after originating cancelTk? failed: {repr originRunsAfter}"
+        -- (h) Save/restore of `env` taken INSIDE `withDeferredLiveProjections`:
+        -- restoring discards pre-restore projections while preserving the active deferred scope
+        -- for subsequent projections (both on rollback and on commit).
+        let countBeforeSave := (← proverRuns.get).size
+        let rSaveRoll? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          let saved ← Lean.getEnv
+          VersoRosetta.projectLiveRequest (mkTxReq "save-a" "save_discarded_1\n") Lean.Syntax.missing
+          Lean.setEnv saved
+          VersoRosetta.projectLiveRequest (mkTxReq "save-b" "save_still_deferred\n") Lean.Syntax.missing
+          return (none : Option Unit)
+        unless rSaveRoll?.isNone && (← proverRuns.get).size == countBeforeSave do
+          Lean.throwError m!"in-scope save/restore + rollback ran prover work: {repr (← proverRuns.get)}"
+        let rSaveCommit? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          let saved ← Lean.getEnv
+          VersoRosetta.projectLiveRequest (mkTxReq "save-c" "save_rolled_back_only\n") Lean.Syntax.missing
+          Lean.setEnv saved
+          VersoRosetta.projectLiveRequest (mkTxReq "save-d" "save_kept_after_restore\n") Lean.Syntax.missing
+          return some ()
+        let runsAfterSave ← proverRuns.get
+        unless rSaveCommit?.isSome && runsAfterSave.size == countBeforeSave + 1 &&
+            runsAfterSave[countBeforeSave]!.contains "save_kept_after_restore" &&
+            !runsAfterSave[countBeforeSave]!.contains "save_rolled_back_only" &&
+            !runsAfterSave[countBeforeSave]!.contains "save_discarded_1" &&
+            !runsAfterSave[countBeforeSave]!.contains "save_still_deferred" do
+          Lean.throwError m!"in-scope save/restore + commit mismatch: {repr runsAfterSave}"
+        -- (i1) Restoring an inner-scope `env` savepoint AFTER `withDeferredLiveProjections` returns
+        -- must NOT leave a dead queue swallowing subsequent direct or deferred projections.
+        let countBeforeDead := (← proverRuns.get).size
+        let innerSavedRef ← IO.mkRef (none : Option Lean.Environment)
+        let rDead? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkTxReq "dead-inner" "dead_inner_rolled_back\n") Lean.Syntax.missing
+          innerSavedRef.set (some (← Lean.getEnv))
+          return (none : Option Unit)
+        unless rDead?.isNone && (← proverRuns.get).size == countBeforeDead do
+          Lean.throwError "dead-scope setup ran prover work unexpectedly"
+        let some leakedInnerEnv ← innerSavedRef.get | Lean.throwError "missing captured inner env"
+        Lean.Elab.Command.liftCoreM do
+          Lean.setEnv leakedInnerEnv
+          VersoRosetta.projectLiveRequest (mkTxReq "after-dead" "post_dead_env_direct\n") Lean.Syntax.missing
+        let runsAfterDead ← proverRuns.get
+        unless runsAfterDead.size == countBeforeDead + 1 &&
+            runsAfterDead[countBeforeDead]!.contains "post_dead_env_direct" &&
+            !runsAfterDead[countBeforeDead]!.contains "dead_inner_rolled_back" do
+          Lean.throwError m!"restored dead-scope env swallowed subsequent direct projection: {repr runsAfterDead}"
+        Lean.Elab.Command.liftCoreM do
+          Lean.setEnv leakedInnerEnv
+          let rAfterDeadScope? ← VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkTxReq "after-dead-scope" "post_dead_env_scope\n") Lean.Syntax.missing
+            return some ()
+          unless rAfterDeadScope?.isSome do
+            Lean.throwError "deferred scope after restored dead env did not commit"
+        let runsAfterDeadScope ← proverRuns.get
+        unless runsAfterDeadScope.size == countBeforeDead + 2 &&
+            runsAfterDeadScope[countBeforeDead + 1]!.contains "post_dead_env_scope" &&
+            !runsAfterDeadScope[countBeforeDead + 1]!.contains "dead_inner_rolled_back" do
+          Lean.throwError m!"restored dead-scope env swallowed subsequent deferred scope: {repr runsAfterDeadScope}"
+        -- (i2) Restoring an outer-scope savepoint INSIDE a committing inner scope:
+        -- must NOT duplicate outer entries (verified via uncached resolve count) AND
+        -- any projection emitted after the restore inside the committing inner scope is preserved.
+        let nodupResolves ← IO.mkRef (0 : Nat)
+        let nodupRuns ← IO.mkRef (#[] : Array String)
+        let mkNoDupReq (key text : String) : Rosetta.Request := {
+          context := "tx-nodup", key, kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+        VersoRosetta.registerLiveContext "tx-nodup" {
+          resolve := do
+            nodupResolves.modify (· + 1)
+            return (TestSupport.mockProfile "tx-nodup" "mock" "ws_tag" mockLsp txDir
+              (onText? := some fun t => nodupRuns.modify (·.push t)), none) }
+        let rNoDup? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-outer" "nodup_outer_once\n") Lean.Syntax.missing
+          let outerSaved ← Lean.getEnv
+          discard <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-inner" "nodup_inner_dropped\n") Lean.Syntax.missing
+            Lean.setEnv outerSaved
+            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-post" "nodup_post_restore\n") Lean.Syntax.missing
+            return some ()
+          return some ()
+        let nodupSeen ← nodupRuns.get
+        unless rNoDup?.isSome && (← nodupResolves.get) == 2 && nodupSeen.size == 2 &&
+            nodupSeen[0]!.contains "nodup_outer_once" &&
+            !nodupSeen[0]!.contains "nodup_inner_dropped" &&
+            nodupSeen[1]!.contains "nodup_outer_once" &&
+            nodupSeen[1]!.contains "nodup_post_restore" &&
+            !nodupSeen[1]!.contains "nodup_inner_dropped" do
+          Lean.throwError m!"outer savepoint restore in committing inner scope mismatch (resolves={← nodupResolves.get}, runs={repr nodupSeen})"
+        -- (i2b) Three-level (grandparent) savepoint restore: A saves after `before`, B queues `middle`,
+        -- C queues `inner`, restores A, queues `after`, and C/B/A commit (or A rolls back).
+        for commit in #[false, true] do
+          let gpCtx := if commit then "tx-gp-commit" else "tx-gp-rollback"
+          let gpResolves ← IO.mkRef (0 : Nat)
+          let gpRuns ← IO.mkRef (#[] : Array String)
+          let mkGpReq (key text : String) : Rosetta.Request := {
+            context := gpCtx, key, kind := .code, text
+            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+          VersoRosetta.registerLiveContext gpCtx {
+            resolve := do
+              gpResolves.modify (· + 1)
+              return (TestSupport.mockProfile gpCtx "mock" "ws_tag" mockLsp txDir
+                (onText? := some fun t => gpRuns.modify (·.push t)), none) }
+          let rGp? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkGpReq "gp-before" "gp_before\n") Lean.Syntax.missing
+            let savedA ← Lean.getEnv
+            discard <| VersoRosetta.withDeferredLiveProjections do
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-middle" "gp_middle\n") Lean.Syntax.missing
+              discard <| VersoRosetta.withDeferredLiveProjections do
+                VersoRosetta.projectLiveRequest (mkGpReq "gp-inner" "gp_inner\n") Lean.Syntax.missing
+                Lean.setEnv savedA
+                VersoRosetta.projectLiveRequest (mkGpReq "gp-after" "gp_after\n") Lean.Syntax.missing
+                return some ()
+              return some ()
+            unless (← gpRuns.get).isEmpty do
+              Lean.throwError s!"grandparent restore commit={commit}: ran prover work during outer action"
+            return if commit then some () else none
+          if commit then
+            let gpSeen ← gpRuns.get
+            unless rGp?.isSome && (← gpResolves.get) == 2 && gpSeen.size == 2 &&
+                gpSeen[1]!.contains "gp_before" && gpSeen[1]!.contains "gp_after" &&
+                !gpSeen[1]!.contains "gp_middle" && !gpSeen[1]!.contains "gp_inner" do
+              Lean.throwError m!"grandparent savepoint commit mismatch (resolves={← gpResolves.get}, runs={repr gpSeen})"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
+            let gpAfterDirect ← gpRuns.get
+            unless gpAfterDirect.size == 3 &&
+                gpAfterDirect[2]!.contains "gp_before" && gpAfterDirect[2]!.contains "gp_after" &&
+                gpAfterDirect[2]!.contains "gp_direct" &&
+                !gpAfterDirect[2]!.contains "gp_middle" && !gpAfterDirect[2]!.contains "gp_inner" do
+              Lean.throwError m!"grandparent savepoint post-commit direct mismatch: {repr gpAfterDirect}"
+          else
+            unless rGp?.isNone && (← gpResolves.get) == 0 && (← gpRuns.get).isEmpty do
+              Lean.throwError m!"grandparent savepoint rollback ran prover work: {repr (← gpRuns.get)}"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
+            let gpAfterRoll ← gpRuns.get
+            unless gpAfterRoll.size == 1 && gpAfterRoll[0]!.contains "gp_direct" &&
+                !gpAfterRoll[0]!.contains "gp_before" && !gpAfterRoll[0]!.contains "gp_middle" &&
+                !gpAfterRoll[0]!.contains "gp_after" do
+              Lean.throwError m!"grandparent savepoint rollback direct leaked work: {repr gpAfterRoll}"
+        -- (i3) Restoring a completed inner scope's savepoint WHILE an enclosing outer scope is still live:
+        -- must stay inside the live outer transaction (0 prover work during outer action, clean rollback
+        -- without leaking `after`, and `before` then `after` in authored order on outer commit).
+        for commit in #[false, true] do
+          let nestedCtx := if commit then "tx-nested-commit" else "tx-nested-rollback"
+          let nestedRuns ← IO.mkRef (#[] : Array String)
+          let mkNestedReq (key text : String) : Rosetta.Request := {
+            context := nestedCtx, key, kind := .code, text
+            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+          VersoRosetta.registerLiveContext nestedCtx <|
+            LiveContextConfig.ofProfile (pure <|
+              TestSupport.mockProfile nestedCtx "mock" "ws_tag" mockLsp txDir
+                (onText? := some fun t => nestedRuns.modify (·.push t)))
+          let rOuter? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkNestedReq "n-before" "nested_before\n") Lean.Syntax.missing
+            let some innerSaved ← VersoRosetta.withDeferredLiveProjections (do return some (← Lean.getEnv))
+              | Lean.throwError "empty inner scope failed"
+            Lean.setEnv innerSaved
+            VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_after\n") Lean.Syntax.missing
+            unless (← nestedRuns.get).isEmpty do
+              Lean.throwError s!"commit={commit}: restoring dead inner savepoint bypassed live outer transaction"
+            return if commit then some () else none
+          if commit then
+            let runsCommit ← nestedRuns.get
+            unless rOuter?.isSome && runsCommit.size == 2 &&
+                runsCommit[1]!.contains "nested_before" && runsCommit[1]!.contains "nested_after" do
+              Lean.throwError m!"nested dead-savepoint commit mismatch: {repr runsCommit}"
+            match TestSupport.indexOf? runsCommit[1]! "nested_before\n",
+                TestSupport.indexOf? runsCommit[1]! "nested_after\n" with
+            | some i1, some i2 =>
+              unless i1 < i2 do
+                Lean.throwError m!"nested dead-savepoint commit flushed out of order: {repr runsCommit[1]!}"
+            | _, _ =>
+              Lean.throwError m!"nested dead-savepoint commit missing blocks: {repr runsCommit[1]!}"
+          else
+            unless rOuter?.isNone && (← nestedRuns.get).isEmpty do
+              Lean.throwError m!"nested dead-savepoint rollback ran prover work: {repr (← nestedRuns.get)}"
+            Lean.Elab.Command.liftCoreM <|
+              VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_retry_direct\n") Lean.Syntax.missing
+            let runsRoll ← nestedRuns.get
+            unless runsRoll.size == 1 &&
+                runsRoll[0]!.contains "nested_retry_direct" &&
+                !runsRoll[0]!.contains "nested_before" &&
+                !runsRoll[0]!.contains "nested_after" do
+              Lean.throwError m!"nested dead-savepoint retry leaked rolled-back work: {repr runsRoll}"
+        -- (j) Non-live fast path: when `rosetta.live = false`, `withDeferredLiveProjections` runs `action`
+        -- directly without starting provers or mutating `deferredLiveExt`.
+        let countBeforeInert := (← proverRuns.get).size
+        let rInert? ← Lean.Elab.Command.liftCoreM <|
+          Lean.withOptions (fun o => VersoRosetta.rosetta.live.set o false) do
+            VersoRosetta.withDeferredLiveProjections do
+              VersoRosetta.projectLiveRequest (mkTxReq "inert-k" "inert_never_runs\n") Lean.Syntax.missing
+              return some (42 : Nat)
+        unless rInert? == some 42 && (← proverRuns.get).size == countBeforeInert do
+          Lean.throwError m!"non-live withDeferredLiveProjections mismatch: res={repr rInert?}, runs={repr (← proverRuns.get)}"
+      let (_, stTxMock) ← (actTxMock.run txCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let txMockWarns ← stTxMock.messages.toList.filterMapM fun m => do
+        if m.severity == .warning || m.severity == .error then
+          let t ← m.data.toString
+          -- Ignore expected `from-` diagnostic from ws_tag mock; reject any Rosetta conflict/failure warning.
+          if t.contains "conflicting" || t.contains "live analysis failed:" then
+            return some t
+        return none
+      unless txMockWarns.isEmpty do
+        Lean.throwError m!"withDeferredLiveProjections mock tests emitted unexpected warnings: {repr txMockWarns}"
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

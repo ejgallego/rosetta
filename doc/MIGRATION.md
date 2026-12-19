@@ -121,7 +121,8 @@ and `kill`), with no Linux `/proc` scanning:
     (`requestTimeoutMs?` and `cancel?`; `LiveAnalysisOptions.toAnalysisOptions`
     always disables `maxQueriesPerCodeBlock` and `includeDefinitions`),
     `LiveContextConfig`, `registerLiveContext`, `registerLiveProfile`,
-    `projectLiveRequest`, `projectLivePendingRequest`, `closeLiveSession`,
+    `projectLiveRequest`, `projectLivePendingRequest`,
+    `withDeferredLiveProjections`, `closeLiveSession`,
     `closeLiveSessions`, and a chained on-demand `textDocument/hover` handler
     backed by explicitly published `ActiveAnalysis` overlays (with `Std.Condvar`
     slot locking, 256-entry prefix caching, language-isolated prefix resets,
