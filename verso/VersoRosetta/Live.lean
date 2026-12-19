@@ -171,8 +171,7 @@ private def defaultLiveHoverTimeoutMs : Nat := 2000
 private structure LiveSessionState where
   sessionId : Nat
   registrationId : Nat
-  client : Client
-  ownedRef : IO.Ref (Option OwnedDocument)
+  session : DocumentSession
   cache : Std.HashMap PrefixCacheKey CachedPrefix := {}
   cacheOrder : Array PrefixCacheKey := #[]
 
@@ -257,7 +256,7 @@ private def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport
     slot.activeRef.set none
     if let some state ← slot.stateRef.get then
       slot.stateRef.set none
-      return some (← state.client.close)
+      return some (← state.session.client.close)
     return none
   finally
     releaseSlot slot
@@ -302,44 +301,52 @@ private def cacheInsert (state : LiveSessionState) (key : PrefixCacheKey) (value
   else
     { state with cache := state.cache.insert key value, cacheOrder := state.cacheOrder.push key }
 
+private structure PostAdmissionError where
+  err : ClientError
+  failedCmd? : Option String := none
+
+private def PostAdmissionError.ofClientError (err : ClientError) : PostAdmissionError :=
+  { err }
+
 private def closeSlotState (slot : SessionSlot) (state : LiveSessionState)
     (cause? : Option ClientError := none) : EIO ClientError Unit := do
   slot.activeRef.set none
   slot.stateRef.set none
-  let report ← state.client.close
+  let report ← state.session.client.close
   unless report.complete do
     throw <| ClientError.cleanup report cause?
 
 private def startFreshState (registrationId : Nat) (profile : ContextProfile)
     (cancel? : Option Std.CancellationToken) :
-    EIO (ClientError × Option String) LiveSessionState := do
+    EIO PostAdmissionError LiveSessionState := do
   match ← (Client.start profile.client cancel?).toBaseIO with
   | .ok client =>
     let sessionId ← allocGeneration
-    let ownedRef ← IO.mkRef none
-    return { sessionId, registrationId, client, ownedRef }
+    let session ← DocumentSession.new client
+    return { sessionId, registrationId, session }
   | .error err =>
     let failedCmd? := if err matches .cancelled _ then none else some profile.client.command
-    throw (err, failedCmd?)
+    throw { err, failedCmd? }
 
 private def isRestartableError : ClientError → Bool
   | .disconnected | .closed | .staleDocument .. => true
   | _ => false
 
-private def withCancelBridge (coreCancel? : Option IO.CancelToken)
+private def withCancelBridge {ε α : Type} (mkCancelled : String → ε)
+    (coreCancel? : Option IO.CancelToken)
     (userCancel? : Option Std.CancellationToken)
-    (action : Option Std.CancellationToken → EIO ClientError α) : EIO ClientError α := do
+    (action : Option Std.CancellationToken → EIO ε α) : EIO ε α := do
   match coreCancel?, userCancel? with
   | none, _ => action userCancel?
   | some coreTk, none =>
     if ← coreTk.isSet then
-      throw <| ClientError.cancelled "analysis"
+      throw <| mkCancelled "analysis"
     let combined ← Std.CancellationToken.new
     coreTk.onSet combined.cancel
     action (some combined)
   | some coreTk, some u =>
     if (← coreTk.isSet) || (← u.isCancelled) then
-      throw <| ClientError.cancelled "analysis"
+      throw <| mkCancelled "analysis"
     let combined ← Std.CancellationToken.new
     coreTk.onSet combined.cancel
     let done ← IO.mkRef false
@@ -423,14 +430,12 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
       let prefixMeta : ResolvedPrefixMeta := {
         requests, isDuplicate, languageId := profile.languageId, provenance
         providerKey := resolvedProviderKey, resetGenErrors := languageChanged }
-      let postAdmission : EIO (ClientError × Option String) (CachedPrefix × Nat) := do
-        let checkCancelledPost : EIO (ClientError × Option String) Unit := do
+      let postAdmission : EIO PostAdmissionError (CachedPrefix × Nat) := do
+        let checkCancelledPost : EIO PostAdmissionError Unit := do
           if ← isEitherCancelled coreCancel? options.cancel? then
-            throw (ClientError.cancelled "analysis", none)
-        let liftNoCmd {α} (act : EIO ClientError α) : EIO (ClientError × Option String) α := do
-          match ← act.toBaseIO with
-          | .ok a => return a
-          | .error e => throw (e, none)
+            throw <| PostAdmissionError.ofClientError (ClientError.cancelled "analysis")
+        let liftClient {α} (act : EIO ClientError α) : EIO PostAdmissionError α :=
+          act.adapt PostAdmissionError.ofClientError
         let items := requests.map fun r => ⟨r.key, r.kind, r.text⟩
         let cacheKey? : Option PrefixCacheKey := providerCacheKey?.map fun providerKey => {
           providerKey
@@ -441,7 +446,7 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
         let existing? ← slot.stateRef.get
         let reusable? ← match existing? with
           | some existing =>
-            if (← existing.client.isAlive) && (← liftNoCmd <| existing.client.matchesConfig profile.client) then
+            if (← existing.session.client.isAlive) && (← liftClient <| existing.session.client.matchesConfig profile.client) then
               if existing.registrationId == registered.registrationId then
                 checkCancelledPost
                 if let some cacheKey := cacheKey? then
@@ -461,75 +466,84 @@ private def analyzeLivePrefix (context : String) (registered : RegisteredLiveCon
         -- Start the dual-token cancellation bridge only on the slow path (client startup
         -- or LSP analysis) so warm cache hits never spawn or join a polling thread.
         checkCancelledPost
-        let slowRes ← liftNoCmd <| withCancelBridge coreCancel? options.cancel? fun cancel? => do
-          let checkCancelledSlow : EIO (ClientError × Option String) Unit := do
+        withCancelBridge (fun op => PostAdmissionError.ofClientError (ClientError.cancelled op))
+            coreCancel? options.cancel? fun cancel? => do
+          let checkCancelledSlow : EIO PostAdmissionError Unit := do
             if ← isEitherCancelled coreCancel? options.cancel? then
               if let some tok := cancel? then tok.cancel
-              throw (ClientError.cancelled "analysis", none)
+              throw <| PostAdmissionError.ofClientError (ClientError.cancelled "analysis")
           let runOptions := options.toAnalysisOptions cancel?
-          let runSlow : EIO (ClientError × Option String) (CachedPrefix × Nat) := do
-            let state ← match reusable? with
-              | some state => pure state
-              | none =>
-                if let some existing := existing? then
-                  checkCancelledSlow
-                  liftNoCmd <| closeSlotState slot existing
+          let checkedProfile : ContextProfile := { profile with
+            overlay := do
+              let prepared ← profile.overlay
+              -- Synchronously check the original cancellation sources before
+              -- `DocumentSession.analyze` calls `syncOverlay`, closing the 5ms
+              -- dual-token poller window if `options.cancel?` fired inside `overlay`.
+              if ← isEitherCancelled coreCancel? options.cancel? then
+                if let some tok := cancel? then tok.cancel
+                throw <| ClientError.cancelled "analysis"
+              return prepared }
+          let state ← match reusable? with
+            | some state => pure state
+            | none =>
+              if let some existing := existing? then
                 checkCancelledSlow
-                startFreshState registered.registrationId profile cancel?
-            slot.stateRef.set (some state)
-            let runOnce (s : LiveSessionState) : EIO ClientError (Bundle × Option ActiveAnalysis) := do
-              -- Invalidate the published active overlay before mutating `ownedRef`.
-              slot.activeRef.set none
-              analyzeWithDocument s.client profile requests s.ownedRef runOptions (focusKey? := some request.key)
-            let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
-              | .ok res => pure (res, state)
-              | .error err =>
-                let alive ← state.client.isAlive
-                if !alive || isRestartableError err then
-                  liftNoCmd <| closeSlotState slot state (some err)
-                  if isRestartableError err then
-                    checkCancelledSlow
-                    let restarted ← startFreshState registered.registrationId profile cancel?
-                    slot.stateRef.set (some restarted)
-                    match ← (runOnce restarted).toBaseIO with
-                    | .ok res => pure (res, restarted)
-                    | .error retryErr =>
-                      if !(← restarted.client.isAlive) then
-                        liftNoCmd <| closeSlotState slot restarted (some retryErr)
-                      throw (retryErr, none)
-                  else
-                    throw (err, none)
+                liftClient <| closeSlotState slot existing
+              checkCancelledSlow
+              startFreshState registered.registrationId profile cancel?
+          slot.stateRef.set (some state)
+          let runOnce (s : LiveSessionState) : EIO ClientError (Bundle × Option ActiveAnalysis) := do
+            -- Invalidate the published active overlay before mutating the overlay session.
+            slot.activeRef.set none
+            s.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
+          let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
+            | .ok res => pure (res, state)
+            | .error err =>
+              let alive ← state.session.client.isAlive
+              if !alive || isRestartableError err then
+                liftClient <| closeSlotState slot state (some err)
+                if isRestartableError err then
+                  checkCancelledSlow
+                  let restarted ← startFreshState registered.registrationId profile cancel?
+                  slot.stateRef.set (some restarted)
+                  match ← (runOnce restarted).toBaseIO with
+                  | .ok res => pure (res, restarted)
+                  | .error retryErr =>
+                    if !(← restarted.session.client.isAlive) then
+                      liftClient <| closeSlotState slot restarted (some retryErr)
+                    throw <| PostAdmissionError.ofClientError retryErr
                 else
-                  throw (err, none)
-            if let some analysis := active? then
-              let generation ← allocGeneration
-              let identity : ActiveOverlayIdentity := {
-                registrationId := registered.registrationId
-                sessionId := activeState.sessionId
-                providerKey := resolvedProviderKey
-                languageId := profile.languageId
-                provenance
-                items }
-              let hoverTimeoutMs := options.requestTimeoutMs?.getD
-                (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
-              slot.activeRef.set (some { generation, identity, analysis, hoverTimeoutMs })
-            let generatedErrors := match bundle.contexts[0]? with
-              | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
-              | none => #[]
-            let entry : CachedPrefix := {
-              snapshot? := bundle.requests.find? (·.key == request.key)
-              generatedErrors }
-            let updated := match cacheKey? with
-              | some cacheKey => cacheInsert activeState cacheKey entry
-              | none => activeState
-            slot.stateRef.set (some updated)
-            return (entry, activeState.sessionId)
-          runSlow.toBaseIO
-        EIO.ofExcept slowRes
+                  throw <| PostAdmissionError.ofClientError err
+              else
+                throw <| PostAdmissionError.ofClientError err
+          checkCancelledSlow
+          if let some analysis := active? then
+            let generation ← allocGeneration
+            let identity : ActiveOverlayIdentity := {
+              registrationId := registered.registrationId
+              sessionId := activeState.sessionId
+              providerKey := resolvedProviderKey
+              languageId := profile.languageId
+              provenance
+              items }
+            let hoverTimeoutMs := options.requestTimeoutMs?.getD
+              (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
+            slot.activeRef.set (some { generation, identity, analysis, hoverTimeoutMs })
+          let generatedErrors := match bundle.contexts[0]? with
+            | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
+            | none => #[]
+          let entry : CachedPrefix := {
+            snapshot? := bundle.requests.find? (·.key == request.key)
+            generatedErrors }
+          let updated := match cacheKey? with
+            | some cacheKey => cacheInsert activeState cacheKey entry
+            | none => activeState
+          slot.stateRef.set (some updated)
+          return (entry, activeState.sessionId)
       match ← postAdmission.toBaseIO with
       | .ok (entry, sessionId) => return some (.ok entry sessionId prefixMeta)
-      | .error (.cancelled _, _) => return some .cancelled
-      | .error (err, failedCmd?) => return some (.failed err failedCmd? (some prefixMeta))).toBaseIO
+      | .error { err := .cancelled _, .. } => return some .cancelled
+      | .error { err, failedCmd? } => return some (.failed err failedCmd? (some prefixMeta))).toBaseIO
     match outcome with
     | .ok (some result) => return result
     | .ok none => continue

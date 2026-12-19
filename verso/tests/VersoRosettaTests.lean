@@ -1093,7 +1093,7 @@ run_cmd do
       let hitMs := (← IO.monoMsNow) - t0
       unless hitMs < 80 do
         Lean.throwError s!"10 core-cancel cache hits took {hitMs}ms (expected < 80ms with zero-sleep onSet bridge)"
-      -- Mid-flight cancellation via Core.Context.cancelTk? (onSet) and dual-token (Selectable.one).
+      -- Mid-flight cancellation via Core.Context.cancelTk? (onSet) and dual-token bridge.
       let coreTkMid ← IO.CancelToken.new
       let midObserved ← IO.mkRef false
       let midCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some coreTkMid }
@@ -1140,7 +1140,7 @@ run_cmd do
                     dualObserved.set true
                     throw <| Rosetta.ClientError.cancelled "dual-user"
                 IO.sleep 5
-              throw <| Rosetta.ClientError.deadline "dual-token Selectable.one did not cancel bridged token" })
+              throw <| Rosetta.ClientError.deadline "dual-token bridge did not cancel bridged token" })
             { cancel? := some userTk2 }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with context := "dual-cancel" } Lean.Syntax.missing
@@ -1596,6 +1596,51 @@ run_cmd do
       let j1Out ← IO.Process.output { cmd := "lean", args := #["-j1", "--run", j1Script.toString] }
       unless j1Out.exitCode == 0 do
         Lean.throwError m!"-j1 slot cancellation regression failed (exit {j1Out.exitCode}):\nstdout: {j1Out.stdout}\nstderr: {j1Out.stderr}"
+
+      -- Dual-token synchronous `userTk.cancel` inside `profile.overlay` must abort BEFORE
+      -- `DocumentSession.syncOverlay` sends `didChange`, keeping the warm v1 Document readable.
+      for iter in List.range 10 do
+        let dualCoreTk ← IO.CancelToken.new
+        let dualUserTk ← Std.CancellationToken.new
+        let firstDocRef ← IO.mkRef (none : Option Rosetta.Document)
+        let prepRef ← IO.mkRef (0 : Nat)
+        let analyzedRef ← IO.mkRef (#[] : Array String)
+        let baseProf := TestSupport.mockProfile "dual-overlay-cancel" "mock" "ws_tag" mockLsp dir
+        let overlayCancelProf : Rosetta.ContextProfile := { baseProf with
+          overlay := do
+            let n ← prepRef.get
+            prepRef.set (n + 1)
+            if n == 1 then
+              dualUserTk.cancel
+            baseProf.overlay
+          collectDiagnostics := fun doc _ => do
+            if (← firstDocRef.get).isNone then
+              firstDocRef.set (some doc)
+            let src ← doc.text
+            analyzedRef.modify (·.push src)
+            return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
+        let dualOverlayCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some dualCoreTk }
+        let mkDualReq (key text : String) : Rosetta.Request := {
+          key, context := "dual-overlay-cancel", kind := .code, text
+          origins := #[⟨"authored:///<editor>", 0, 0⟩] }
+        let actDualOverlay : Lean.Elab.Command.CommandElabM Unit := do
+          VersoRosetta.registerLiveContext "dual-overlay-cancel"
+            (LiveContextConfig.ofProfile (pure overlayCancelProf) { cancel? := some dualUserTk })
+          Lean.Elab.Command.liftCoreM <|
+            VersoRosetta.projectLiveRequest (mkDualReq "first" "first") Lean.Syntax.missing
+          Lean.Elab.Command.liftCoreM <|
+            VersoRosetta.projectLiveRequest (mkDualReq "second" "second") Lean.Syntax.missing
+        let (_, stDualOverlay) ← (actDualOverlay.run dualOverlayCtx).run
+          (Lean.Elab.Command.mkState env {} liveServerOpts)
+        unless stDualOverlay.messages.toList.isEmpty do
+          Lean.throwError m!"dual-overlay-cancel iter {iter} logged unexpected messages: {repr (← stDualOverlay.messages.toList.mapM (·.data.toString))}"
+        let some firstDoc ← firstDocRef.get
+          | Lean.throwError s!"dual-overlay-cancel iter {iter}: missing first document"
+        let analyzed ← analyzedRef.get
+        let docTextRes ← firstDoc.text.toBaseIO
+        discard <| VersoRosetta.closeLiveSession "dual-overlay-cancel"
+        unless (← prepRef.get) == 2 && analyzed.size == 1 && (docTextRes matches .ok _) do
+          Lean.throwError m!"dual-overlay-cancel iter {iter}: cancelled second overlay mutated warm document (preps={← prepRef.get}, analyzed={repr analyzed}, firstDoc={repr docTextRes})"
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

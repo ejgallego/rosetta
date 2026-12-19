@@ -251,7 +251,16 @@ private def dispatch (config : ClientConfig) (state : Std.Mutex State) (message 
       let deadline := (← IO.monoMsNow) + config.timeoutMs
       state.atomically do
         let s ← get
-        unless s.stopWriter do set (← enqueue config s { payload, deadline })
+        unless s.stopWriter do
+          match ← (enqueue config s { payload, deadline }).toBaseIO with
+          | .ok s => set s
+          | .error .queueFull =>
+            -- Retiring the transport on a server-reply overflow must never leave
+            -- `failure? := some .queueFull` (which callers treat as retryable
+            -- backpressure). Classify as a terminal protocol error so sessions
+            -- clear handles cleanly without triggering restart loops.
+            throw <| ClientError.protocol "server reply exceeded outbound transport queue capacity"
+          | .error err => throw err
     else if method == "textDocument/publishDiagnostics" then
       let params ← protocol <| fromJson? (α := Lsp.PublishDiagnosticsParams) params
       state.atomically do
