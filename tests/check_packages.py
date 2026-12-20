@@ -45,6 +45,7 @@ open VersoRosetta
 #check VersoRosetta.EditorSourceIndex.ofString
 #check VersoRosetta.projectSnapshotToEditor
 #check VersoRosetta.LiveAnalysisOptions
+#check VersoRosetta.LiveAnalysisOptions.restoreTimeoutMs?
 #check VersoRosetta.LiveAnalysisOptions.toAnalysisOptions
 #check VersoRosetta.LiveContextConfig
 #check VersoRosetta.LiveContextConfig.ofProfile
@@ -140,6 +141,7 @@ def main():
              "#check Rosetta.DocumentSession.new\n"
              "#check Rosetta.DocumentSession.syncOverlay\n"
              "#check Rosetta.DocumentSession.analyze\n"
+             "#check Rosetta.DocumentSession.restoreOverlay\n"
              "#check Rosetta.DocumentSession.release\n"
              "#check Rosetta.Client.withDocumentSession\n"
              "#check Rosetta.ActiveAnalysis\n"

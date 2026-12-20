@@ -24,6 +24,10 @@ structure LiveAnalysisOptions where
   `ClientConfig.timeoutMs` during elaboration and `min 2000 client.timeoutMs`
   for on-demand live hover). -/
   requestTimeoutMs? : Option Nat := none
+  /-- Wall-clock deadline in milliseconds for lazy cached-undo hover overlay
+  restoration (covering profile resolution, overlay sync, and `collectDiagnostics`
+  readiness). Defaults to `min 5000 client.timeoutMs`. -/
+  restoreTimeoutMs? : Option Nat := none
   /-- Checked between live analysis phases and forwarded to session startup,
   `collectDiagnostics`, and feature RPCs. -/
   cancel? : Option Std.CancellationToken := none
@@ -138,6 +142,11 @@ def maxPrefixCacheEntries : Nat := 256
 
 def defaultLiveHoverTimeoutMs : Nat := 2000
 
+def defaultLiveRestoreTimeoutMs : Nat := 5000
+
+def effectiveRestoreTimeoutMs (options : LiveAnalysisOptions) (clientTimeoutMs : Nat) : Nat :=
+  options.restoreTimeoutMs?.getD (min defaultLiveRestoreTimeoutMs clientTimeoutMs)
+
 structure LiveSessionState where
   sessionId : Nat
   registrationId : Nat
@@ -145,12 +154,22 @@ structure LiveSessionState where
   cache : Std.HashMap PrefixCacheKey CachedPrefix := {}
   cacheOrder : Array PrefixCacheKey := #[]
 
+structure PendingRestore where
+  restoreId : Nat
+  analysisId : AnalysisId
+  registrationId : Nat
+  sessionId : Nat
+  cancel : Std.CancellationToken
+  result : IO.Promise (Option ActiveOverlay)
+  deadlineMs : Nat
+
 structure SessionSlot where
   inUse : Std.Mutex Bool
   released : Std.Condvar
   retired : IO.Ref Bool
   stateRef : IO.Ref (Option LiveSessionState)
   activeRef : IO.Ref (Option ActiveOverlay)
+  restoreLock : Std.Mutex (Option PendingRestore)
 
 initialize liveSessionSlots : Std.Mutex (Std.HashMap String SessionSlot) ←
   Std.Mutex.new {}
@@ -169,9 +188,18 @@ def getOrCreateSlot (context : String) : BaseIO SessionSlot :=
       released := ← Std.Condvar.new
       retired := ← IO.mkRef false
       stateRef := ← IO.mkRef none
-      activeRef := ← IO.mkRef none }
+      activeRef := ← IO.mkRef none
+      restoreLock := ← Std.Mutex.new none }
     set (map.insert context slot)
     return slot
+
+def cancelPendingRestore (slot : SessionSlot) : BaseIO Unit := do
+  let pending? ← slot.restoreLock.atomically do
+    let cur? ← get
+    set (none : Option PendingRestore)
+    return cur?
+  if let some pending := pending? then
+    pending.cancel.cancel
 
 def isAnyCancelled (coreCancels : Array IO.CancelToken)
     (userCancel? : Option Std.CancellationToken) : BaseIO Bool := do
@@ -200,6 +228,8 @@ def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
   if ← isAnyCancelled coreCancels userCancel? then
     throw <| ClientError.cancelled "analysis"
   if ← tryAcquireSlot slot then return ()
+  cancelPendingRestore slot
+  if ← tryAcquireSlot slot then return ()
   if coreCancels.isEmpty && userCancel?.isNone then
     acquireSlotBlocking slot
   else
@@ -210,6 +240,7 @@ def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
       IO.sleep 5
       if ← isAnyCancelled coreCancels userCancel? then
         throw <| ClientError.cancelled "analysis"
+      cancelPendingRestore slot
       if ← tryAcquireSlot slot then return ()
 
 def withSlotLock (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
@@ -220,9 +251,10 @@ def withSlotLock (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
   finally releaseSlot slot
 
 def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport) := do
+  slot.retired.set true
+  cancelPendingRestore slot
   acquireSlotBlocking slot
   try
-    slot.retired.set true
     slot.activeRef.set none
     if let some state ← slot.stateRef.get then
       slot.stateRef.set none
@@ -346,6 +378,7 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     if ← isAnyCancelled coreCancels options.cancel? then
       return .cancelled
     let slot ← getOrCreateSlot context
+    cancelPendingRestore slot
     let outcome ← (withSlotLock slot coreCancels options.cancel? do
       if ← slot.retired.get then
         return none
@@ -501,6 +534,229 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     | .error (.cancelled _) => return .cancelled
     | .error err => return .failed err none none
   return .failed (ClientError.protocol "unreachable live session loop") none none
+
+/-- Bounded 256-entry single-cache scan locating the cached prefix entry for
+`expectedId` whose ordered items match `items`. Never trusts an ID outside the
+current live session's cache. -/
+private def findCacheKeyByAnalysisId? (state : LiveSessionState) (expectedId : AnalysisId)
+    (items : Array PrefixItem) : Option PrefixCacheKey := Id.run do
+  for (key, entry) in state.cache do
+    if entry.analysisId == expectedId && key.items == items then
+      return some key
+  return none
+
+private inductive RestoreReservation where
+  | alreadyActive (active : ActiveOverlay)
+  | joined (pending : PendingRestore)
+  | started (pending : PendingRestore) (state : LiveSessionState) (cacheKey : PrefixCacheKey)
+  | unavailable
+
+/-- Run `action` synchronously when `cancelTk` is cancelled by a document edit,
+ignoring promise drop (`none`) when an individual waiter exits after
+`$/cancelRequest`. (Unlike `IO.CancelToken.onSet`, which fires on both set and
+drop, matching `some ()` on `editCancellationPromise.result?` never cancels a
+shared restore when one waiter is cancelled individually.) -/
+private def onEditCancelled (cancelTk : Server.RequestCancellationToken)
+    (action : BaseIO Unit) : BaseIO Unit :=
+  discard <| BaseIO.chainTask cancelTk.editCancellationPromise.result? (sync := true) fun
+    | some () => action
+    | none => pure ()
+
+private def awaitPendingRestore (pending : PendingRestore)
+    (cancelTk : Server.RequestCancellationToken)
+    (userCancel? : Option Std.CancellationToken)
+    (attachEditCancel : Bool := true) : BaseIO (Option ActiveOverlay) := do
+  -- Attach edit cancellation on EVERY waiter (initiator and joiners alike) so
+  -- all-block deletion cancels the shared restore while any hover waiter remains.
+  if attachEditCancel then
+    onEditCancelled cancelTk pending.cancel.cancel
+  if ← cancelTk.wasCancelledByEdit then
+    pending.cancel.cancel
+    return none
+  if ← cancelTk.wasCancelled then
+    return none
+  let task := pending.result.result?
+  repeat
+    if ← IO.hasFinished task then
+      return (task.get).join
+    if ← cancelTk.wasCancelledByEdit then
+      pending.cancel.cancel
+      return none
+    if ← cancelTk.wasCancelled then
+      return none
+    if let some u := userCancel? then
+      if ← u.isCancelled then
+        pending.cancel.cancel
+        return none
+    if (← IO.monoMsNow) ≥ pending.deadlineMs then
+      pending.cancel.cancel
+      return none
+    IO.sleep 5
+
+/-- Lazily restore the warm overlay for a cached-undo hover miss via a single
+in-flight restore task (`PendingRestore`) coalesced across concurrent hovers.
+Non-blocking against elaboration (`tryAcquireSlot`), bounded by
+`LiveAnalysisOptions.restoreTimeoutMs?` (defaulting to `min 5000 client.timeoutMs`)
+independently of provider cancellation compliance, and strictly revalidated
+before publication. -/
+def restoreCachedOverlay (context : String) (snapEnv : Environment)
+    (expectedId : AnalysisId) (slot : SessionSlot) (cancelTk : Server.RequestCancellationToken)
+    (isFrontierStillCurrent : BaseIO Bool) : BaseIO (Option ActiveOverlay) := do
+  if ← cancelTk.wasCancelled then return none
+  if ← slot.retired.get then return none
+  if !(← isFrontierStillCurrent) then return none
+  let some registered := (liveContextsExt.getState snapEnv)[context]? | return none
+  let some prefixState := (livePrefixExt.getState snapEnv)[context]? | return none
+  unless prefixState.registrationId == registered.registrationId &&
+      prefixState.activeAnalysisId? == some expectedId &&
+      !prefixState.requests.isEmpty do
+    return none
+  if let some u := registered.config.options.cancel? then
+    if ← u.isCancelled then return none
+  let some state ← slot.stateRef.get | return none
+  unless state.registrationId == registered.registrationId do return none
+  unless ← state.session.client.isAlive do return none
+  let items := prefixState.requests.map fun r => ⟨r.key, r.kind, r.text⟩
+  let some preCacheKey := findCacheKeyByAnalysisId? state expectedId items | return none
+  let _ := preCacheKey
+  -- Lock order: `slot.restoreLock` -> non-blocking `tryAcquireSlot` (`slot.inUse`).
+  let reservation ← slot.restoreLock.atomically do
+    if let some active ← slot.activeRef.get then
+      if active.analysisId == expectedId then
+        return RestoreReservation.alreadyActive active
+    if ← slot.retired.get then
+      return .unavailable
+    if let some existing ← get then
+      if existing.analysisId == expectedId &&
+          existing.registrationId == registered.registrationId &&
+          existing.sessionId == state.sessionId &&
+          !(← existing.cancel.isCancelled) &&
+          !(← IO.hasFinished existing.result.result?) then
+        return .joined existing
+      else
+        existing.cancel.cancel
+        set (none : Option PendingRestore)
+    if !(← tryAcquireSlot slot) then
+      return .unavailable
+    if ← slot.retired.get then
+      releaseSlot slot
+      return .unavailable
+    if let some active ← slot.activeRef.get then
+      if active.analysisId == expectedId then
+        releaseSlot slot
+        return .alreadyActive active
+    let some lockedState ← slot.stateRef.get | do
+      releaseSlot slot
+      return .unavailable
+    unless lockedState.sessionId == state.sessionId &&
+        lockedState.registrationId == registered.registrationId do
+      releaseSlot slot
+      return .unavailable
+    let some cacheKey := findCacheKeyByAnalysisId? lockedState expectedId items | do
+      releaseSlot slot
+      return .unavailable
+    let restoreId ← allocGeneration
+    let cancel ← Std.CancellationToken.new
+    let result ← IO.Promise.new
+    let timeoutMs := effectiveRestoreTimeoutMs registered.config.options
+      lockedState.session.client.config.timeoutMs
+    let deadlineMs := (← IO.monoMsNow) + timeoutMs
+    let pending : PendingRestore := {
+      restoreId, analysisId := expectedId
+      registrationId := registered.registrationId
+      sessionId := lockedState.sessionId
+      cancel, result, deadlineMs }
+    set (some pending)
+    return .started pending lockedState cacheKey
+  match reservation with
+  | .alreadyActive active => return some active
+  | .unavailable => return none
+  | .joined existing => awaitPendingRestore existing cancelTk registered.config.options.cancel?
+  | .started pending lockedState cacheKey =>
+    -- Attach initiator edit cancellation before spawning the dedicated worker task.
+    onEditCancelled cancelTk pending.cancel.cancel
+    if ← cancelTk.wasCancelledByEdit then
+      pending.cancel.cancel
+    let _ ← BaseIO.asTask (prio := .dedicated) do
+      let publishedRef ← IO.mkRef (none : Option ActiveOverlay)
+      try
+        let doneRef ← IO.mkRef false
+        let watchdog ← IO.asTask (prio := .dedicated) do
+          repeat
+            if ← doneRef.get then break
+            if ← pending.cancel.isCancelled then break
+            if let some u := registered.config.options.cancel? then
+              if ← u.isCancelled then
+                pending.cancel.cancel
+                break
+            if (← IO.monoMsNow) ≥ pending.deadlineMs then
+              pending.cancel.cancel
+              break
+            IO.sleep 10
+        try
+          let runRestore : EIO ClientError (Option ActiveOverlay) := do
+            let checkCancel : EIO ClientError Unit := do
+              if ← pending.cancel.isCancelled then
+                throw <| ClientError.cancelled "restore"
+              if let some u := registered.config.options.cancel? then
+                if ← u.isCancelled then
+                  pending.cancel.cancel
+                  throw <| ClientError.cancelled "restore"
+              if (← IO.monoMsNow) ≥ pending.deadlineMs then
+                pending.cancel.cancel
+                throw <| ClientError.deadline "restore"
+            checkCancel
+            if ← slot.retired.get then return none
+            if !(← isFrontierStillCurrent) then return none
+            let (profile, providerCacheKey?) ← registered.config.resolve
+            checkCancel
+            unless profile.key == context do return none
+            let some pk := providerCacheKey? | return none
+            unless pk == cacheKey.providerKey &&
+                profile.languageId == cacheKey.languageId &&
+                profile.provenance.compress == cacheKey.provenance do
+              return none
+            unless ← lockedState.session.client.isAlive do return none
+            unless ← lockedState.session.client.matchesConfig profile.client do return none
+            checkCancel
+            -- Invalidate the published active overlay right before mutating the overlay session.
+            slot.activeRef.set none
+            let checkedProfile : ContextProfile := { profile with
+              overlay := do
+                let prepared ← profile.overlay
+                checkCancel
+                return prepared }
+            let some analysis ← lockedState.session.restoreOverlay checkedProfile
+                prefixState.requests (some pending.cancel) | return none
+            -- Strict pre-publication revalidation.
+            checkCancel
+            if ← slot.retired.get then return none
+            let some curState ← slot.stateRef.get | return none
+            unless curState.sessionId == lockedState.sessionId &&
+                curState.registrationId == registered.registrationId do
+              return none
+            if !(← isFrontierStillCurrent) then return none
+            let generation ← allocGeneration
+            let hoverTimeoutMs := registered.config.options.requestTimeoutMs?.getD
+              (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
+            let active : ActiveOverlay := {
+              analysisId := expectedId, generation, analysis, hoverTimeoutMs }
+            slot.activeRef.set (some active)
+            return some active
+          match ← runRestore.toBaseIO with
+          | .ok res? => publishedRef.set res?
+          | .error _ => publishedRef.set none
+        finally
+          doneRef.set true
+          discard <| IO.wait watchdog
+      finally
+        pending.result.resolve (← publishedRef.get)
+        releaseSlot slot
+        slot.restoreLock.atomically do
+          if let some cur ← get then
+            if cur.restoreId == pending.restoreId then
+              set (none : Option PendingRestore)
+    awaitPendingRestore pending cancelTk registered.config.options.cancel? (attachEditCancel := false)
 
 end SessionPrivate
 

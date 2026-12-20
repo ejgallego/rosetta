@@ -73,7 +73,8 @@ and `kill`), with no Linux `/proc` scanning:
   canonical root resolution. `analyzeSharedSession` runs multiple compatible
   contexts in one LSP session; `DocumentSession` (`DocumentSession.new`,
   `Client.withDocumentSession`, `DocumentSession.syncOverlay`,
-  `DocumentSession.analyze`, `DocumentSession.release`, replacing
+  `DocumentSession.analyze`, `DocumentSession.restoreOverlay`,
+  `DocumentSession.release`, replacing
   `analyzeWithDocument` with its raw `ownedRef`) borrows an initialized `Client`
   and owns one warm `OwnedDocument` across edits with optional `focusKey?` and
   `AnalysisOptions.includeDefinitions`, returning `(Bundle × Option ActiveAnalysis)`
@@ -119,18 +120,20 @@ and `kill`), with no Linux `/proc` scanning:
   - `VersoRosetta.Live` (split internally into `VersoRosetta.Live.Session`,
     `VersoRosetta.Live.Hover`, and the `VersoRosetta.Live` facade) adds
     `rosetta.live` (active only when both `rosetta.live = true` and
-    `Elab.inServer = true`), `LiveAnalysisOptions` (`requestTimeoutMs?` and
-    `cancel?`; `LiveAnalysisOptions.toAnalysisOptions` always disables
-    `maxQueriesPerCodeBlock` and `includeDefinitions`), `LiveContextConfig`,
-    `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
-    `projectLivePendingRequest`, `withDeferredLiveProjections`,
-    `closeLiveSession`, `closeLiveSessions`, and a chained on-demand
-    `textDocument/hover` handler backed by explicitly published `ActiveAnalysis`
-    overlays keyed by opaque process-unique `AnalysisId` + fresh publication
-    `generation` (with `Std.Condvar` slot locking, single 256-entry prefix
-    caching, language-isolated prefix resets, startup-error latching, and safe
-    fallback to the underlying Lean/Verso hover when the active `AnalysisId`
-    mismatches, such as after a cached undo).
+    `Elab.inServer = true`), `LiveAnalysisOptions` (`requestTimeoutMs?`,
+    `restoreTimeoutMs?`, and `cancel?`; `LiveAnalysisOptions.toAnalysisOptions`
+    always disables `maxQueriesPerCodeBlock` and `includeDefinitions`),
+    `LiveContextConfig`, `registerLiveContext`, `registerLiveProfile`,
+    `projectLiveRequest`, `projectLivePendingRequest`,
+    `withDeferredLiveProjections`, `closeLiveSession`, `closeLiveSessions`, and
+    a chained on-demand `textDocument/hover` handler backed by explicitly
+    published `ActiveAnalysis` overlays keyed by opaque process-unique
+    `AnalysisId` + fresh publication `generation` (with `Std.Condvar` slot
+    locking, single 256-entry prefix caching, language-isolated prefix resets,
+    startup-error latching, lazy single-flight cached-undo overlay restoration
+    via `DocumentSession.restoreOverlay` bounded by `restoreTimeoutMs?`, and
+    safe fallback to the underlying Lean/Verso hover whenever restoration is
+    unavailable, drifts, or times out).
   - `projectLiveRequest` and `projectLivePendingRequest` accept an optional
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,

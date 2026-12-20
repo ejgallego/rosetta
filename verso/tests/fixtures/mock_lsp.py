@@ -18,25 +18,69 @@ Modes:
              matching $/cancelRequest arrives (writing ROSETTA_SLOW_CANCELLED
              and replying -32800).
   ws_hover   Advertise hoverProvider and return `hover-from-<cwd basename>`.
+  restore_probe
+             Advertise hoverProvider, track overlay text across didOpen/didChange,
+             log events to ROSETTA_PROBE_LOG, optionally hold textDocument/diagnostic
+             while ROSETTA_HOLD_DIAG exists (signalling ROSETTA_DIAG_STARTED and
+             releasing on ROSETTA_RELEASE_DIAG or $/cancelRequest unless
+             ROSETTA_IGNORE_CANCEL exists), and return `hover:<text>` on hover.
 """
 
 import json
 import os
+import select
 import subprocess
 import sys
 
 
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
+class MsgReader:
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = bytearray()
+        self.eof = False
+
+    def _try_parse(self):
+        sep = self.buf.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep == -1:
+            sep = self.buf.find(b"\n\n")
+            sep_len = 2
+        if sep == -1:
             return None
-        if line in (b"\r\n", b"\n"):
-            break
-        k, v = line.decode().split(":", 1)
-        headers[k.strip().lower()] = v.strip()
-    return json.loads(sys.stdin.buffer.read(int(headers["content-length"])).decode())
+        headers = {}
+        for line in bytes(self.buf[:sep]).splitlines():
+            if b":" in line:
+                k, v = line.decode().split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        length = int(headers["content-length"])
+        total = sep + sep_len + length
+        if len(self.buf) < total:
+            return None
+        body = bytes(self.buf[sep + sep_len : total])
+        del self.buf[:total]
+        return json.loads(body.decode())
+
+    def read_msg(self, timeout=None):
+        msg = self._try_parse()
+        if msg is not None:
+            return (True, msg)
+        if self.eof:
+            return (True, None)
+        while True:
+            if timeout is None:
+                select.select([self.fd], [], [])
+            else:
+                ready, _, _ = select.select([self.fd], [], [], timeout)
+                if not ready:
+                    return (False, None)
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                self.eof = True
+                return (True, None)
+            self.buf.extend(chunk)
+            msg = self._try_parse()
+            if msg is not None:
+                return (True, msg)
 
 
 def send(msg):
@@ -46,8 +90,23 @@ def send(msg):
 
 
 VALID_MODES = frozenset(
-    {"ws_tag", "hold_stdio", "count_rpc", "tokenless", "slow_hover", "ws_hover"}
+    {
+        "ws_tag",
+        "hold_stdio",
+        "count_rpc",
+        "tokenless",
+        "slow_hover",
+        "ws_hover",
+        "restore_probe",
+    }
 )
+
+
+def append_probe_log(entry):
+    path = os.environ.get("ROSETTA_PROBE_LOG")
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
 
 
 def main():
@@ -64,9 +123,27 @@ def main():
     bad_once = os.environ.get("BAD_ONCE") == "1"
     tripped_flag = os.path.join(os.getcwd(), "tripped")
     pending_hover = None
+    pending_diag = None
+    last_text = ""
+    hold_diag_path = os.environ.get("ROSETTA_HOLD_DIAG")
+    release_diag_path = os.environ.get("ROSETTA_RELEASE_DIAG")
+    diag_started_path = os.environ.get("ROSETTA_DIAG_STARTED")
+    diag_cancelled_path = os.environ.get("ROSETTA_DIAG_CANCELLED")
+    ignore_cancel_path = os.environ.get("ROSETTA_IGNORE_CANCEL")
+    reader = MsgReader(sys.stdin.fileno())
 
     while True:
-        msg = read_msg()
+        if mode == "restore_probe" and pending_diag is not None:
+            if release_diag_path and os.path.exists(release_diag_path):
+                append_probe_log({"event": "diag_done", "id": pending_diag})
+                send({"id": pending_diag, "result": {"items": []}})
+                pending_diag = None
+                continue
+            has_msg, msg = reader.read_msg(timeout=0.01)
+            if not has_msg:
+                continue
+        else:
+            _, msg = reader.read_msg(timeout=None)
         if msg is None:
             break
         meth = msg.get("method")
@@ -75,7 +152,7 @@ def main():
             caps = {"textDocumentSync": 1}
             if mode == "count_rpc":
                 caps.update({"hoverProvider": True, "definitionProvider": True})
-            elif mode in ("tokenless", "slow_hover", "ws_hover"):
+            elif mode in ("tokenless", "slow_hover", "ws_hover", "restore_probe"):
                 caps["hoverProvider"] = True
             elif mode == "hold_stdio" and os.environ.get("ROSETTA_HOLD", "1") == "1":
                 rel = os.environ["ROSETTA_RELEASE"]
@@ -95,6 +172,16 @@ def main():
                     stderr=sys.stderr,
                 )
             send({"id": msg["id"], "result": {"capabilities": caps}})
+
+        elif meth == "textDocument/didOpen" and mode == "restore_probe":
+            last_text = msg["params"]["textDocument"]["text"]
+            append_probe_log({"event": "didOpen", "text": last_text})
+
+        elif meth == "textDocument/didChange" and mode == "restore_probe":
+            changes = msg["params"].get("contentChanges", [])
+            if changes:
+                last_text = changes[-1].get("text", last_text)
+            append_probe_log({"event": "didChange", "text": last_text})
 
         elif meth == "textDocument/didOpen" and mode == "ws_tag":
             doc = msg["params"]["textDocument"]
@@ -143,6 +230,18 @@ def main():
                         },
                     }
                 )
+            elif mode == "restore_probe":
+                append_probe_log(
+                    {"event": "diag_start", "id": msg["id"], "text": last_text}
+                )
+                if hold_diag_path and os.path.exists(hold_diag_path):
+                    pending_diag = msg["id"]
+                    if diag_started_path:
+                        with open(diag_started_path, "w") as f:
+                            f.write(str(msg["id"]))
+                else:
+                    append_probe_log({"event": "diag_done", "id": msg["id"]})
+                    send({"id": msg["id"], "result": {"items": []}})
             else:
                 send({"id": msg["id"], "result": {"items": []}})
 
@@ -190,6 +289,25 @@ def main():
                         },
                     }
                 )
+            elif mode == "restore_probe":
+                append_probe_log(
+                    {
+                        "event": "hover",
+                        "pos": msg["params"]["position"],
+                        "text": last_text,
+                    }
+                )
+                send(
+                    {
+                        "id": msg["id"],
+                        "result": {
+                            "contents": {
+                                "kind": "markdown",
+                                "value": "hover:" + last_text.strip(),
+                            }
+                        },
+                    }
+                )
             else:
                 send({"id": msg["id"], "result": None})
 
@@ -200,6 +318,21 @@ def main():
                     + "\n"
                 )
             send({"id": msg["id"], "result": []})
+
+        elif meth == "$/cancelRequest" and mode == "restore_probe":
+            if pending_diag is not None and msg["params"].get("id") == pending_diag:
+                append_probe_log({"event": "diag_cancel", "id": pending_diag})
+                if diag_cancelled_path:
+                    with open(diag_cancelled_path, "w") as f:
+                        f.write(str(pending_diag))
+                if not (ignore_cancel_path and os.path.exists(ignore_cancel_path)):
+                    send(
+                        {
+                            "id": pending_diag,
+                            "error": {"code": -32800, "message": "cancelled"},
+                        }
+                    )
+                    pending_diag = None
 
         elif meth == "$/cancelRequest" and mode == "slow_hover":
             if pending_hover is not None and msg["params"].get("id") == pending_hover:

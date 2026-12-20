@@ -88,8 +88,24 @@ private def handleLiveHover (p : Lsp.HoverParams)
         | return Server.ServerTask.pure (.ok prevHover?)
       if ← slot.retired.get then
         return Server.ServerTask.pure (.ok prevHover?)
-      let some active ← slot.activeRef.get
-        | return Server.ServerTask.pure (.ok prevHover?)
+      let restore := do
+        let isFrontierStillCurrent : BaseIO Bool := do
+          let (curFinished, _, _) ← doc.cmdSnaps.getFinishedPrefix
+          match curFinished.getLast? with
+          | some latest =>
+            return latest.endPos ≥ snap.endPos &&
+              (SessionPrivate.livePrefixExt.getState latest.env)[context]?.bind
+                SessionPrivate.LivePrefixState.activeAnalysisId? == some expectedId
+          | none => return false
+        SessionPrivate.restoreCachedOverlay context snap.env expectedId slot rc.cancelTk isFrontierStillCurrent
+      let active? ← match ← slot.activeRef.get with
+        | some active =>
+          if active.analysisId == expectedId then pure (some active) else restore
+        | none => restore
+      let some active := active?
+        | do
+          Server.RequestM.checkCancelled
+          return Server.ServerTask.pure (.ok prevHover?)
       unless active.analysisId == expectedId do
         return Server.ServerTask.pure (.ok prevHover?)
       -- Bridge both explicit LSP cancellation and edit cancellation to the foreign RPC,

@@ -1490,6 +1490,47 @@ private def documentSessionCancellationChecks (server : System.FilePath) (root :
       let hover? ← active1.hover "r1" ⟨0, 0⟩
       check (hover?.any (fun h => h.text == "mock hover initial"))
         "cancelled second DocumentSession.analyze broke prior ActiveAnalysis.hover"
+      -- (c) `DocumentSession.restoreOverlay`: empty returns `none`, non-empty restores warm overlay
+      -- via `didChange` without running token/query/bundle collection, respects `cancel?` before
+      -- `syncOverlay` and inside `collectDiagnostics`, and returns a hoverable `ActiveAnalysis`.
+      check (← session.restoreOverlay baseProfile #[]).isNone
+        "DocumentSession.restoreOverlay on empty requests did not return none"
+      let tkRestoreOverlay ← Std.CancellationToken.new
+      let cancelRestoreOverlay : ContextProfile := { baseProfile with
+        overlay := do
+          tkRestoreOverlay.cancel
+          baseProfile.overlay }
+      check (← failsWith (session.restoreOverlay cancelRestoreOverlay #[mkReq "never\n"] (some tkRestoreOverlay))
+        (fun err => err matches .cancelled _))
+        "DocumentSession.restoreOverlay did not cancel before syncOverlay"
+      check ((← active1.document.text) == initialText)
+        "cancelled DocumentSession.restoreOverlay mutated prior overlay"
+      let diagSawCancel ← IO.mkRef false
+      let tkRestoreDiag ← Std.CancellationToken.new
+      let cancelRestoreDiag : ContextProfile := { baseProfile with
+        collectDiagnostics := fun _ cancel? => do
+          tkRestoreDiag.cancel
+          if let some tk := cancel? then
+            if ← tk.isCancelled then
+              diagSawCancel.set true
+              throw <| ClientError.cancelled "collectDiagnostics"
+          return { coverage := "restore", diagnostics := #[] } }
+      check (← failsWith (session.restoreOverlay cancelRestoreDiag #[mkReq "cancelled-diag\n"] (some tkRestoreDiag))
+        (fun err => err matches .cancelled _))
+        "DocumentSession.restoreOverlay did not propagate cancel? to collectDiagnostics"
+      check (← diagSawCancel.get)
+        "DocumentSession.restoreOverlay did not forward cancel? into collectDiagnostics"
+      let diagRan ← IO.mkRef false
+      let restoreProfile : ContextProfile := { baseProfile with
+        collectDiagnostics := fun _ _ => do
+          diagRan.set true
+          return { coverage := "restore", diagnostics := #[] } }
+      let some restored ← session.restoreOverlay restoreProfile #[mkReq "restored\n"]
+        | throw <| ClientError.protocol "DocumentSession.restoreOverlay returned none"
+      check (← diagRan.get) "DocumentSession.restoreOverlay did not run collectDiagnostics"
+      let restoredHover? ← restored.hover "r1" ⟨0, 0⟩
+      check (restoredHover?.any (fun h => h.text == "mock hover restored"))
+        s!"DocumentSession.restoreOverlay did not produce hoverable ActiveAnalysis: {repr (restoredHover?.map (·.text))}"
 
 private def documentSessionServerReplyOverflowChecks (server : System.FilePath) (root : System.FilePath) :
     EIO ClientError Unit := do

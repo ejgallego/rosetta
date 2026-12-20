@@ -63,6 +63,10 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   pairs the read-only versioned `Document` handle with the composed `Projection`
   (exposing `ActiveAnalysis.hover requestKey position` via
   `Projection.projectPosition?`, never `OwnedDocument` mutation ownership).
+  `DocumentSession.restoreOverlay` re-syncs the overlay and awaits
+  `collectDiagnostics` readiness without collecting semantic tokens, running
+  feature queries, or building a `Bundle`, returning `Option ActiveAnalysis` for
+  lazy cached-undo hover recovery.
   `DocumentSession.release` closes the overlay without closing `Client`,
   retaining the owned overlay only across retryable `ClientError.queueFull`
   errors and clearing it on success or any other error (including
@@ -314,18 +318,29 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     alone (reusing the same `AnalysisId` within a live session only across
     identical focus-only prefixes when `providerCacheKey?` is `some _`, never
     from composed overlay text alone).
-  - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?` and
-    `cancel?`, converting via `LiveAnalysisOptions.toAnalysisOptions` with
-    `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`), so partial
-    overrides such as `{ requestTimeoutMs? := some 2000 }` never re-enable
-    speculative per-token code-block hover bursts. Explicit `{lspRef}` queries
-    remain eager, while `textDocument/hover` is served on demand through a
-    chained LSP handler (covering Lean top-level constants, tokenless servers
-    such as `coq-lsp`, Rust, C++, and Isabelle; lock-free against elaboration,
+  - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?`,
+    `restoreTimeoutMs?`, and `cancel?`, converting via
+    `LiveAnalysisOptions.toAnalysisOptions` with `maxQueriesPerCodeBlock := 0`
+    and `includeDefinitions := false`), so partial overrides such as
+    `{ requestTimeoutMs? := some 2000 }` never re-enable speculative per-token
+    code-block hover bursts. Explicit `{lspRef}` queries remain eager, while
+    `textDocument/hover` is served on demand through a chained LSP handler
+    (covering Lean top-level constants, tokenless servers such as `coq-lsp`,
+    Rust, C++, and Isabelle; lock-free against elaboration on fast-path hits,
     preserving native/`CustomHover` results, bridging both LSP and edit
-    cancellation, and falling back safely to the underlying Lean/Verso hover on
-    overlay identity/generation mismatch, including cached undo until the next
-    non-cached edit refreshes the active overlay).
+    cancellation, and lazily recovering cached-undo misses via a single-flight
+    `DocumentSession.restoreOverlay` task coalesced across concurrent hovers).
+    Lazy restoration never spawns a new prover process, uses non-blocking slot
+    acquisition (`tryAcquireSlot`) so elaboration always preempts restores,
+    bounds waiter and readiness time with `restoreTimeoutMs?` (defaulting to
+    `min 5000 client.timeoutMs`) independently of provider cancellation
+    compliance, cancels immediately on any waiter's `cancelledByEdit` or
+    incoming elaboration/teardown (individual `$/cancelRequest` cancels only
+    that waiter while keeping the bounded single-flight restore alive for
+    remaining waiters or fast completion), and revalidates profile identity,
+    cache partition key, session/registration revision, and document frontier
+    before publishing an `ActiveOverlay`—falling back safely to the underlying
+    Lean/Verso hover whenever restoration is unavailable, aborted, or drifts.
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
     resets the accumulated prefix for `context` whenever `profile.languageId`
     changes (via `registerLiveContext` or dynamically in `resolve`) while

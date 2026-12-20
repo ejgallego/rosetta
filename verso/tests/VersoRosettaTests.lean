@@ -2309,7 +2309,10 @@ run_cmd do
           "open VersoRosetta.SessionPrivate\nexample : AnalysisId := ⟨0⟩",
           "open VersoRosetta.SessionPrivate\n#check liveSessionSlots",
           "open VersoRosetta.SessionPrivate\n#check SessionSlot",
-          "open VersoRosetta.SessionPrivate\n#check releaseSlot"] do
+          "open VersoRosetta.SessionPrivate\n#check releaseSlot",
+          "open VersoRosetta.SessionPrivate\n#check PendingRestore",
+          "open VersoRosetta.SessionPrivate\n#check restoreCachedOverlay",
+          "open VersoRosetta.SessionPrivate\n#check cancelPendingRestore"] do
         let (probeMsgs, _, _) ← elabOpts baseOpts probe
         unless probeMsgs.hasErrors do
           Lean.throwError m!"ordinary downstream consumer unexpectedly accessed private live session API:\n{probe}"
@@ -3106,6 +3109,303 @@ private def sanitizationChecks : IO Unit := do
       serialized.contains "see B.lean:7")
     s!"serialized sanitizeBundle leaked host path or lost sanitized text: {serialized}"
 
+private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : System.FilePath)
+    (initDoc : Rosetta.OwnedDocument) : IO Unit := do
+  let probeLog := hoverRoot / "restore_probe.log"
+  let holdDiag := hoverRoot / "hold_diag"
+  let releaseDiag := hoverRoot / "release_diag"
+  let diagStarted := hoverRoot / "diag_started"
+  let diagCancelled := hoverRoot / "diag_cancelled"
+  let ignoreCancel := hoverRoot / "ignore_cancel"
+  let dynLog := hoverRoot / "restore_dyn.log"
+  let dynPreambleFile := hoverRoot / "dyn_preamble.txt"
+  let rmIfExists (p : System.FilePath) : IO Unit := do
+    if ← p.pathExists then IO.FS.removeFile p
+  let resetProbeFlags : IO Unit := do
+    rmIfExists holdDiag
+    rmIfExists releaseDiag
+    rmIfExists diagStarted
+    rmIfExists diagCancelled
+    rmIfExists ignoreCancel
+  let countProbeEvents (logPath : System.FilePath) (eventName : String) : IO Nat := do
+    if !(← logPath.pathExists) then return 0
+    let content ← IO.FS.readFile logPath
+    let pat := s!"\"event\": \"{eventName}\""
+    return (content.splitOn "\n").foldl (init := 0) fun acc line =>
+      if line.contains pat then acc + 1 else acc
+  let waitProbeEvents (logPath : System.FilePath) (eventName : String)
+      (target : Nat) (timeoutMs : Nat := 3000) : IO Bool := do
+    let deadline := (← IO.monoMsNow) + timeoutMs
+    repeat
+      if (← countProbeEvents logPath eventName) ≥ target then
+        return true
+      if (← IO.monoMsNow) ≥ deadline then
+        return false
+      IO.sleep 10
+  let findLine (docText needle : String) : IO Nat := do
+    let rec go (i : Nat) : List String → IO Nat
+      | [] => throw (IO.userError s!"needle {repr needle} not found in test document")
+      | l :: ls => if l.contains needle then pure i else go (i + 1) ls
+    go 0 (docText.splitOn "\n")
+  let mkProbeDoc (optsExpr : String) (blocks : List (String × String))
+      (forwardCancel : Bool := true) : String :=
+    let cancelParam := if forwardCancel then "cancel?" else "_"
+    let cancelArg := if forwardCancel then "cancel?" else "none"
+    String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      "run_cmd VersoRosetta.registerLiveProfile \"restore-probe\" (fun k => pure {",
+      "    key := k, languageId := \"mock-restore\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_PROBE_LOG\", some {repr probeLog.toString}), (\"ROSETTA_HOLD_DIAG\", some {repr holdDiag.toString}), (\"ROSETTA_RELEASE_DIAG\", some {repr releaseDiag.toString}), (\"ROSETTA_DIAG_STARTED\", some {repr diagStarted.toString}), (\"ROSETTA_DIAG_CANCELLED\", some {repr diagCancelled.toString}), (\"ROSETTA_IGNORE_CANCEL\", some {repr ignoreCancel.toString})], timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Probe.mock\",",
+      s!"    collectDiagnostics := fun doc {cancelParam} => do",
+      s!"      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 {cancelArg}",
+      s!"      return \{ coverage := \"probe\", diagnostics := #[] } }) ({optsExpr})",
+      "#docs (Genre.Manual) probeDoc \"Restore Probe\" :=",
+      ":::::::"] ++
+      (blocks.flatMap fun (key, body) =>
+        [s!"```lspCode {repr key} (context := \"restore-probe\")", body, "```", ""]) ++
+      [":::::::", ""])
+  let mkDynDoc (blocks : List (String × String)) : String :=
+    String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      "run_cmd VersoRosetta.registerLiveContext \"restore-dyn\" {",
+      "    resolve := do",
+      s!"      let pre := (← IO.FS.readFile {repr dynPreambleFile.toString}).trimAscii.toString",
+      "      return ({",
+      "        key := \"restore-dyn\", languageId := \"mock-restore\",",
+      s!"        client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_PROBE_LOG\", some {repr dynLog.toString})], timeoutMs := 15000 },",
+      "        overlay := pure { document := \"Dyn.mock\", preamble := pre },",
+      "        collectDiagnostics := fun doc cancel? => do",
+      "          discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+      "          return { coverage := \"probe\", diagnostics := #[] } }, some pre) }",
+      "#docs (Genre.Manual) dynDoc \"Dynamic Restore Probe\" :=",
+      ":::::::"] ++
+      (blocks.flatMap fun (key, body) =>
+        [s!"```lspCode {repr key} (context := \"restore-dyn\")", body, "```", ""]) ++
+      [":::::::", ""])
+  let stepChange (doc : Rosetta.OwnedDocument) (text : String) : IO Rosetta.OwnedDocument := do
+    let next ← IO.ofExcept <| (← (doc.change text).toBaseIO).mapError toString
+    discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics next.toDocument 60000 none).toBaseIO).mapError toString
+    return next
+  -- (1) Latest-context-only: hovering `b1` in `[b1, b2]` hits fast path with 0 restores.
+  resetProbeFlags
+  let p12Text := mkProbeDoc "{}" [("b1", "alpha"), ("b2", "beta")]
+  let pDoc12 ← stepChange initDoc p12Text
+  let dBefore12 ← countProbeEvents probeLog "diag_start"
+  let lAlpha12 ← findLine p12Text "alpha"
+  let lBeta12 ← findLine p12Text "beta"
+  let hAlpha12 ← IO.ofExcept <| (← (pDoc12.hover ⟨lAlpha12, 2⟩ 15000).toBaseIO).mapError toString
+  let hBeta12 ← IO.ofExcept <| (← (pDoc12.hover ⟨lBeta12, 2⟩ 15000).toBaseIO).mapError toString
+  check (hAlpha12.any (fun h => h.text.contains "hover:alpha" && h.text.contains "beta") &&
+      hBeta12.any (fun h => h.text.contains "hover:alpha" && h.text.contains "beta") &&
+      (← countProbeEvents probeLog "diag_start") == dBefore12)
+    s!"latest-context-only check triggered restore or mismatched hover: a={repr (hAlpha12.map (·.text))}, b={repr (hBeta12.map (·.text))}"
+  -- (2) Truncated undo (`[b1, b2]` -> `[b1]` cache hit) + 3 concurrent hovers coalesce to 1 restore + 4th hover fast path.
+  let p1Text := mkProbeDoc "{}" [("b1", "alpha")]
+  let pDoc1 ← stepChange pDoc12 p1Text
+  check ((← countProbeEvents probeLog "diag_start") == dBefore12)
+    "truncated undo to [b1] did not hit prefix cache"
+  let lAlpha1 ← findLine p1Text "alpha"
+  IO.FS.writeFile holdDiag "1"
+  let mut coalTasks := #[]
+  for _ in [:3] do
+    let t ← IO.asTask (prio := .dedicated) do
+      (pDoc1.hover ⟨lAlpha1, 2⟩ 15000).toBaseIO
+    coalTasks := coalTasks.push t
+  check (← TestSupport.waitForPath diagStarted 5000) "coalesced restore never reached mock collectDiagnostics"
+  IO.sleep 100
+  check ((← countProbeEvents probeLog "diag_start") == dBefore12 + 1)
+    s!"3 concurrent hovers triggered more than 1 restore: {← countProbeEvents probeLog "diag_start"} vs {dBefore12 + 1}"
+  IO.FS.writeFile releaseDiag "1"
+  for t in coalTasks do
+    let hs ← IO.ofExcept <| (← IO.ofExcept (← IO.wait t)).mapError toString
+    check (hs.any (fun h => h.text.contains "hover:alpha" && !h.text.contains "beta"))
+      s!"coalesced hover waiter did not receive restored [b1] hover: {repr (hs.map (·.text))}"
+  resetProbeFlags
+  let hAlphaFast ← IO.ofExcept <| (← (pDoc1.hover ⟨lAlpha1, 2⟩ 15000).toBaseIO).mapError toString
+  check (hAlphaFast.any (fun h => h.text.contains "hover:alpha" && !h.text.contains "beta") &&
+      (← countProbeEvents probeLog "diag_start") == dBefore12 + 1)
+    s!"4th hover after restore did not hit fast path: {repr (hAlphaFast.map (·.text))}"
+  -- (3) Cancelling 1 of 2 waiters aborts only that waiter without cancelling the shared restore.
+  let pDocGamma ← stepChange pDoc1 (mkProbeDoc "{}" [("b1", "gamma")])
+  let pDocUndo3 ← stepChange pDocGamma p1Text
+  let dBefore3 ← countProbeEvents probeLog "diag_start"
+  IO.FS.writeFile holdDiag "1"
+  let cancelA ← Std.CancellationToken.new
+  let taskA ← IO.asTask (prio := .dedicated) do
+    let t0 ← IO.monoMsNow
+    let r ← (pDocUndo3.hover ⟨lAlpha1, 2⟩ 15000 (some cancelA)).toBaseIO
+    return (r, (← IO.monoMsNow) - t0)
+  check (← TestSupport.waitForPath diagStarted 5000) "waiter-A restore did not start"
+  let taskB ← IO.asTask (prio := .dedicated) do
+    (pDocUndo3.hover ⟨lAlpha1, 2⟩ 15000).toBaseIO
+  IO.sleep 100
+  cancelA.cancel
+  let (resA, elapsedA) ← IO.ofExcept (← IO.wait taskA)
+  check (elapsedA < 3000 && (match resA with | .error (.cancelled _) => true | _ => false))
+    s!"cancelled waiter A did not abort promptly: elapsed={elapsedA}ms"
+  check (!(← diagCancelled.pathExists))
+    "cancelling individual waiter A unexpectedly cancelled shared restore"
+  IO.FS.writeFile releaseDiag "1"
+  let resB ← IO.ofExcept <| (← IO.ofExcept (← IO.wait taskB)).mapError toString
+  check (resB.any (fun h => h.text.contains "hover:alpha" && !h.text.contains "gamma") &&
+      (← countProbeEvents probeLog "diag_start") == dBefore3 + 1)
+    s!"surviving waiter B did not receive restored hover: {repr (resB.map (·.text))}"
+  resetProbeFlags
+  -- (4) Multi-waiter all-block deletion (`A starts -> B joins -> A gets $/cancelRequest -> didChange deletes all blocks`).
+  let pDocDelta ← stepChange pDocUndo3 (mkProbeDoc "{}" [("b1", "delta")])
+  let pDocUndo4 ← stepChange pDocDelta p1Text
+  IO.FS.writeFile holdDiag "1"
+  let pDocEmpty ← try
+      let cancelA4 ← Std.CancellationToken.new
+      let taskA4 ← IO.asTask (prio := .dedicated) do
+        (pDocUndo4.hover ⟨lAlpha1, 2⟩ 15000 (some cancelA4)).toBaseIO
+      check (← TestSupport.waitForPath diagStarted 5000) "multi-waiter initiator A never started restore"
+      let taskB4 ← IO.asTask (prio := .dedicated) do
+        let t0 ← IO.monoMsNow
+        let r ← (pDocUndo4.hover ⟨lAlpha1, 2⟩ 15000).toBaseIO
+        return (r, (← IO.monoMsNow) - t0)
+      IO.sleep 100
+      cancelA4.cancel
+      let resA4 ← IO.ofExcept (← IO.wait taskA4)
+      check (match resA4 with | .error (.cancelled _) => true | _ => false)
+        "multi-waiter initiator A did not observe cancellation"
+      -- Drop client `$/cancelRequest` in the proxy so ONLY `didChange` (`cancelledByEdit` on B)
+      -- can cancel the shared restore, while the edited document removes EVERY foreign block.
+      IO.FS.writeFile dropCancelFlag "1"
+      let pDocEmpty ← IO.ofExcept <| (← (pDocUndo4.change (mkProbeDoc "{}" [])).toBaseIO).mapError toString
+      check (← TestSupport.waitForPath diagCancelled 3000)
+        "joiner B's cancelledByEdit did not cancel shared restore on all-block deletion"
+      let (_, elapsedB4) ← IO.ofExcept (← IO.wait taskB4)
+      check (elapsedB4 < 5000)
+        s!"joiner B did not exit promptly after all-block deletion: elapsed={elapsedB4}ms"
+      pure pDocEmpty
+    finally
+      rmIfExists dropCancelFlag
+      resetProbeFlags
+  -- (5) Wall-clock `restoreTimeoutMs?` deadline + unresponsive-IO waiter bound + post-timeout recovery.
+  let p5Opts := "{ restoreTimeoutMs? := some 350 }"
+  let p5aText := mkProbeDoc p5Opts [("b1", "t5a")]
+  let pDoc5a ← stepChange pDocEmpty p5aText
+  let pDoc5b ← stepChange pDoc5a (mkProbeDoc p5Opts [("b1", "t5b")])
+  let pDoc5Undo ← stepChange pDoc5b p5aText
+  let lT5a ← findLine p5aText "t5a"
+  let dDone5a ← countProbeEvents probeLog "diag_done"
+  IO.FS.writeFile holdDiag "1"
+  IO.FS.writeFile ignoreCancel "1"
+  let t5Start ← IO.monoMsNow
+  let h5a ← IO.ofExcept <| (← (pDoc5Undo.hover ⟨lT5a, 1⟩ 15000).toBaseIO).mapError toString
+  let t5Elapsed := (← IO.monoMsNow) - t5Start
+  check (t5Elapsed < 3000 && !(h5a.any (fun h => h.text.contains "hover:t5a" || h.text.contains "hover:t5b")))
+    s!"restoreTimeoutMs? deadline did not bound hover fallback: elapsed={t5Elapsed}ms, hovers={repr (h5a.map (·.text))}"
+  check (← TestSupport.waitForPath diagCancelled 2000)
+    "restoreTimeoutMs? watchdog did not forward $/cancelRequest on deadline"
+  IO.FS.writeFile releaseDiag "1"
+  check (← waitProbeEvents probeLog "diag_done" (dDone5a + 1))
+    "released mock diagnostic (5a) did not finish cleanly"
+  resetProbeFlags
+  -- (5b) Truly unresponsive provider (`collectDiagnostics` passes `none`, ignoring `cancel?` completely).
+  let p5uAText := mkProbeDoc p5Opts [("b1", "u5a")] (forwardCancel := false)
+  let pDoc5uA ← stepChange pDoc5Undo p5uAText
+  let pDoc5uB ← stepChange pDoc5uA (mkProbeDoc p5Opts [("b1", "u5b")] (forwardCancel := false))
+  let pDoc5uUndo ← stepChange pDoc5uB p5uAText
+  let lU5a ← findLine p5uAText "u5a"
+  let dDone5b ← countProbeEvents probeLog "diag_done"
+  IO.FS.writeFile holdDiag "1"
+  let t5uStart ← IO.monoMsNow
+  let h5u ← IO.ofExcept <| (← (pDoc5uUndo.hover ⟨lU5a, 1⟩ 15000).toBaseIO).mapError toString
+  let t5uElapsed := (← IO.monoMsNow) - t5uStart
+  check (t5uElapsed < 3000 && !(h5u.any (fun h => h.text.contains "hover:u5a" || h.text.contains "hover:u5b")))
+    s!"unresponsive-IO restore did not bound hover waiter: elapsed={t5uElapsed}ms, hovers={repr (h5u.map (·.text))}"
+  IO.FS.writeFile releaseDiag "1"
+  check (← waitProbeEvents probeLog "diag_done" (dDone5b + 1))
+    "released mock diagnostic (5b) did not finish cleanly"
+  IO.sleep 100
+  resetProbeFlags
+  let h5uRecover ← IO.ofExcept <| (← (pDoc5uUndo.hover ⟨lU5a, 1⟩ 15000).toBaseIO).mapError toString
+  check (h5uRecover.any (fun h => h.text.contains "hover:u5a" && !h.text.contains "u5b"))
+    s!"hover after timed-out unresponsive restore unwind did not recover: {repr (h5uRecover.map (·.text))}"
+  -- (6) Undo restore racing next edit/directive commit: new edit cancels restore and stale never overwrites.
+  let p6Opts := "{ restoreTimeoutMs? := some 5000 }"
+  let p6r1Text := mkProbeDoc p6Opts [("b1", "r6a")]
+  let p6r3Text := mkProbeDoc p6Opts [("b1", "r6c")]
+  let pDoc6r1 ← stepChange pDoc5uUndo p6r1Text
+  let pDoc6r2 ← stepChange pDoc6r1 (mkProbeDoc p6Opts [("b1", "r6b")])
+  let pDoc6Undo ← stepChange pDoc6r2 p6r1Text
+  let lR61 ← findLine p6r1Text "r6a"
+  IO.FS.writeFile holdDiag "1"
+  let raceTask ← IO.asTask (prio := .dedicated) do
+    (pDoc6Undo.hover ⟨lR61, 1⟩ 15000).toBaseIO
+  check (← TestSupport.waitForPath diagStarted 5000) "raced undo restore never started"
+  rmIfExists holdDiag
+  let pDoc6r3 ← IO.ofExcept <| (← (pDoc6Undo.change p6r3Text).toBaseIO).mapError toString
+  check (← TestSupport.waitForPath diagCancelled 3000)
+    "next edit did not cancel in-flight undo restore"
+  discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics pDoc6r3.toDocument 60000 none).toBaseIO).mapError toString
+  discard <| IO.wait raceTask
+  let lR63 ← findLine p6r3Text "r6c"
+  let h6r3 ← IO.ofExcept <| (← (pDoc6r3.hover ⟨lR63, 1⟩ 15000).toBaseIO).mapError toString
+  check (h6r3.any (fun h => h.text.contains "hover:r6c" && !h.text.contains "r6a"))
+    s!"stale undo restore overwrote or broke subsequent edit hover: {repr (h6r3.map (·.text))}"
+  resetProbeFlags
+  -- (7) Dynamic preamble / `providerCacheKey` drift aborts restore safely with 0 extra diagnostics RPCs.
+  IO.FS.writeFile dynPreambleFile "PRE1"
+  let d1Text := mkDynDoc [("b1", "dyna")]
+  let dDoc1 ← stepChange pDoc6r3 d1Text
+  let dDoc2 ← stepChange dDoc1 (mkDynDoc [("b1", "dynb")])
+  let dDocUndo ← stepChange dDoc2 d1Text
+  let dynDiagBefore ← countProbeEvents dynLog "diag_start"
+  IO.FS.writeFile dynPreambleFile "PRE2"
+  let lDynA ← findLine d1Text "dyna"
+  let hDynDrift ← IO.ofExcept <| (← (dDocUndo.hover ⟨lDynA, 1⟩ 15000).toBaseIO).mapError toString
+  check (!(hDynDrift.any (fun h => h.text.contains "hover:")) &&
+      (← countProbeEvents dynLog "diag_start") == dynDiagBefore)
+    s!"providerKey drift did not abort restore safely: hovers={repr (hDynDrift.map (·.text))}, diags={← countProbeEvents dynLog "diag_start"} vs {dynDiagBefore}"
+
+private def runJ1CachedUndoTest (hoverRoot versoRoot mockLsp : System.FilePath) : IO Unit := do
+  -- (8) `-j1` progress test: lazy cached-undo hover restore succeeds under `lean -j1 --server` without deadlock.
+  let j1Client ← IO.ofExcept <| (← (Rosetta.Client.start {
+    command := "lake", args := #["env", "lean", "-j1", "--server"], root := versoRoot.toString, timeoutMs := 60000 }).toBaseIO).mapError toString
+  try
+    let j1Uri := System.Uri.pathToUri (versoRoot / "examples/LiveLeanManual.lean")
+    let mkJ1Doc (body : String) : String := String.intercalate "\n" [
+      "import VersoManual",
+      "import VersoRosetta",
+      "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      "run_cmd VersoRosetta.registerLiveProfile \"j1-restore\" (fun k => pure {",
+      "    key := k, languageId := \"mock-j1\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"J1.mock\",",
+      "    collectDiagnostics := fun doc cancel? => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+      "      return { coverage := \"j1\", diagnostics := #[] } })",
+      "#docs (Genre.Manual) j1Doc \"J1 Restore\" :=",
+      ":::::::",
+      "```lspCode \"b1\" (context := \"j1-restore\")",
+      body,
+      "```",
+      ":::::::",
+      ""]
+    let j1DocA ← IO.ofExcept <| (← (j1Client.openDocument j1Uri "lean4" (mkJ1Doc "j1alpha")).toBaseIO).mapError toString
+    discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics j1DocA.toDocument 60000 none).toBaseIO).mapError toString
+    let j1DocB ← IO.ofExcept <| (← (j1DocA.change (mkJ1Doc "j1beta")).toBaseIO).mapError toString
+    discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics j1DocB.toDocument 60000 none).toBaseIO).mapError toString
+    let j1DocUndo ← IO.ofExcept <| (← (j1DocB.change (mkJ1Doc "j1alpha")).toBaseIO).mapError toString
+    discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics j1DocUndo.toDocument 60000 none).toBaseIO).mapError toString
+    let j1Hover ← IO.ofExcept <| (← (j1DocUndo.hover ⟨14, 2⟩ 60000).toBaseIO).mapError toString
+    check (j1Hover.any (fun h => h.text.contains "hover:j1alpha" && !h.text.contains "j1beta"))
+      s!"-j1 cached-undo hover restore failed: {repr (j1Hover.map (·.text))}"
+  finally
+    let report ← j1Client.close
+    check report.complete s!"-j1 live hover LSP server close incomplete: {repr report.errors}"
+
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."
   validationChecks
@@ -3820,17 +4120,29 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
         finally
           if ← dropCancelFlag.pathExists then IO.FS.removeFile dropCancelFlag
       -- Undo through prefix cache (`[b1, b2, lspRef]` -> remove `b2` + `lspRef`, so `b1` hits cache
-      -- while warm prover still holds `[b1, b2, lspRef]`): live hover on `b1` must fall back instead of querying mismatched `[b1, b2, lspRef]`.
+      -- while warm prover still holds `[b1, b2, lspRef]`): first hover lazily restores `[b1]` and
+      -- returns `Nat`; subsequent hover hits fast path and returns `succ`.
       discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocUndo.toDocument 60000 none).toBaseIO).mapError toString
       let hoverAfterUndo ← IO.ofExcept <| (← (hDocUndo.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
-      check (!(hoverAfterUndo.any (fun h => h.text.contains "Nat")))
-        s!"undo through prefix cache returned hover from mismatched active overlay: {repr (hoverAfterUndo.map (·.text))}"
-      -- Editing `b1` misses cache and publishes a fresh matching active overlay, restoring live hover.
+      check (hoverAfterUndo.any (fun h => h.text.contains "Nat"))
+        s!"undo through prefix cache did not lazily restore hover: {repr (hoverAfterUndo.map (·.text))}"
+      let hoverAfterUndoSucc ← IO.ofExcept <| (← (hDocUndo.hover ⟨26, 29⟩ 60000).toBaseIO).mapError toString
+      check (hoverAfterUndoSucc.any (fun h => h.text.contains "succ"))
+        s!"second hover after cached-undo restore failed: {repr (hoverAfterUndoSucc.map (·.text))}"
+      -- Editing `b1` (`:= succ (succ n)`) misses cache and updates the active overlay, then undoing
+      -- back to `:= succ n` hits the prefix cache and lazily restores hover again.
       let hDocEdited ← IO.ofExcept <| (← (hDocUndo.change hvEdited).toBaseIO).mapError toString
       discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocEdited.toDocument 60000 none).toBaseIO).mapError toString
       let hoverAfterEdit ← IO.ofExcept <| (← (hDocEdited.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
       check (hoverAfterEdit.any (fun h => h.text.contains "Nat"))
         s!"live hover did not recover after cache-miss edit: {repr (hoverAfterEdit.map (·.text))}"
+      let hDocUndo2 ← IO.ofExcept <| (← (hDocEdited.change hvUndo).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocUndo2.toDocument 60000 none).toBaseIO).mapError toString
+      let hoverAfterUndo2 ← IO.ofExcept <| (← (hDocUndo2.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
+      let hoverAfterUndo2Succ ← IO.ofExcept <| (← (hDocUndo2.hover ⟨26, 29⟩ 60000).toBaseIO).mapError toString
+      check (hoverAfterUndo2.any (fun h => h.text.contains "Nat") &&
+          hoverAfterUndo2Succ.any (fun h => h.text.contains "succ"))
+        s!"edit -> undo back to cached b1 failed lazy restore: nat={repr (hoverAfterUndo2.map (·.text))}, succ={repr (hoverAfterUndo2Succ.map (·.text))}"
       -- Alternating focus-only prefixes (A, B, A, B) on identical `(session, registrationId, providerKey,
       -- languageId, provenance, items)` share one `AnalysisId` so live hover stays valid across all passes.
       let mkFocusDoc (trailingFocusKey : String) : String := String.intercalate "\n" [
@@ -3860,7 +4172,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
         "    { key := VersoRosetta.requestKey \"e2e-focus-ab\" \"B\", context := \"e2e-focus-ab\", kind := .code, text := \"theorem checkStep : step 1 = 2 := rfl\\n\", origins := #[⟨\"authored:///<editor>\", 16, 0⟩, ⟨\"authored:///<editor>\", 17, 0⟩] }",
         "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing",
         ""]
-      let mut hDocFocus := hDocEdited
+      let mut hDocFocus := hDocUndo2
       for focusKey in #["A", "B", "A", "B"] do
         hDocFocus ← IO.ofExcept <| (← (hDocFocus.change (mkFocusDoc focusKey)).toBaseIO).mapError toString
         let fDiag ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocFocus.toDocument 60000 none).toBaseIO).mapError toString
@@ -3921,9 +4233,11 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       let wsHoverUndo ← IO.ofExcept <| (← (wsDocUndo.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
       check (!(wsHoverUndo.any (fun h => h.text.contains "hover-from-wsB")))
         s!"workspace undo returned stale hover from workspace B: {repr (wsHoverUndo.map (·.text))}"
+      runCachedUndoRecoveryTests hoverRoot mockLsp dropCancelFlag wsDocUndo
     finally
       let report ← hClient.close
       check report.complete s!"live hover LSP server close incomplete: {repr report.errors}"
+    runJ1CachedUndoTest hoverRoot versoRoot mockLsp
   let checked ← IO.Process.output {
     cmd := "python3", args := #["tests/check_rendering.py", output.toString] }
   check (checked.exitCode == 0) s!"HTML regression: {checked.stdout}\n{checked.stderr}"

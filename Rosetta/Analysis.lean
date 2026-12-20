@@ -636,6 +636,34 @@ def DocumentSession.analyze (session : DocumentSession) (profile : ContextProfil
   let bundle ← checkedBundle { requests := snapshots, contexts := #[observation] } options
   return (bundle, some { document, projection })
 
+/-- Synchronize the warm overlay and wait for diagnostic readiness without
+collecting semantic tokens, running feature queries, or building a `Bundle`,
+returning a fresh read-only `ActiveAnalysis` for on-demand queries (or `none`
+when `requests` is empty). Checks `cancel?` between phases, forwards it to
+`collectDiagnostics`, and verifies the document version is still admitted
+before returning. -/
+def DocumentSession.restoreOverlay (session : DocumentSession)
+    (profile : ContextProfile) (requests : Array Request)
+    (cancel? : Option Std.CancellationToken := none) :
+    EIO ClientError (Option ActiveAnalysis) := do
+  let options : AnalysisOptions := {
+    maxQueriesPerCodeBlock := 0
+    includeDefinitions := false
+    cancel? }
+  let (some prepared, _) ← prepareSessionContext session.client profile requests options
+    | return none
+  options.checkCancelled
+  let ⟨_, path, projection, _, collectDiag⟩ := prepared
+  let path := if path.isAbsolute then path else session.client.config.root / path
+  let uri := (System.Uri.pathToUri path : String)
+  let document ← session.syncOverlay uri profile.languageId projection.text
+  options.checkCancelled
+  discard <| collectDiag document cancel?
+  options.checkCancelled
+  -- Verify the document version is still admitted (guards against concurrent edits/closes).
+  discard <| document.text
+  return some { document, projection }
+
 private def runAnalysis (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions) (excerpts : Array SourceExcerptRequest) (sharedSession : Bool) :
     EIO ClientError Bundle := do
