@@ -612,6 +612,19 @@ def ActiveAnalysis.hover (active : ActiveAnalysis) (requestKey : String)
   unless supports caps "hoverProvider" do return none
   active.document.hover overlayPos timeoutMs cancel?
 
+private def syncPreparedOverlay (session : DocumentSession) (profile : ContextProfile)
+    (requests : Array Request) (options : AnalysisOptions)
+    (focusKey? : Option String := none) :
+    EIO ClientError (Option (PreparedContext × Document)) := do
+  let (some prepared, _) ← prepareSessionContext session.client profile requests options focusKey?
+    | return none
+  options.checkCancelled
+  let ⟨_, path, projection, _, _⟩ := prepared
+  let path := if path.isAbsolute then path else session.client.config.root / path
+  let uri := (System.Uri.pathToUri path : String)
+  let document ← session.syncOverlay uri profile.languageId projection.text
+  return some (prepared, document)
+
 /-- Analyze one context using this session's persistent warm overlay inside the
 borrowed `Client`. Opens the overlay on first use and updates it in place via
 `OwnedDocument.change` on subsequent edits (falling back to close + reopen if
@@ -625,16 +638,11 @@ def DocumentSession.analyze (session : DocumentSession) (profile : ContextProfil
     (requests : Array Request) (options : AnalysisOptions := {})
     (focusKey? : Option String := none) :
     EIO ClientError (Bundle × Option ActiveAnalysis) := do
-  let (some prepared, _) ← prepareSessionContext session.client profile requests options focusKey?
+  let some (prepared, document) ← syncPreparedOverlay session profile requests options focusKey?
     | return (← checkedBundle { requests := #[], contexts := #[] } options, none)
-  options.checkCancelled
-  let ⟨_, path, projection, _, _⟩ := prepared
-  let path := if path.isAbsolute then path else session.client.config.root / path
-  let uri := (System.Uri.pathToUri path : String)
-  let document ← session.syncOverlay uri profile.languageId projection.text
   let (snapshots, observation) ← analyzePreparedDocument session.client document prepared options focusKey?
   let bundle ← checkedBundle { requests := snapshots, contexts := #[observation] } options
-  return (bundle, some { document, projection })
+  return (bundle, some { document, projection := prepared.projection })
 
 /-- Synchronize the warm overlay and wait for diagnostic readiness without
 collecting semantic tokens, running feature queries, or building a `Bundle`,
@@ -650,19 +658,14 @@ def DocumentSession.restoreOverlay (session : DocumentSession)
     maxQueriesPerCodeBlock := 0
     includeDefinitions := false
     cancel? }
-  let (some prepared, _) ← prepareSessionContext session.client profile requests options
+  let some (prepared, document) ← syncPreparedOverlay session profile requests options
     | return none
   options.checkCancelled
-  let ⟨_, path, projection, _, collectDiag⟩ := prepared
-  let path := if path.isAbsolute then path else session.client.config.root / path
-  let uri := (System.Uri.pathToUri path : String)
-  let document ← session.syncOverlay uri profile.languageId projection.text
-  options.checkCancelled
-  discard <| collectDiag document cancel?
+  discard <| prepared.collectDiagnostics document cancel?
   options.checkCancelled
   -- Verify the document version is still admitted (guards against concurrent edits/closes).
   discard <| document.text
-  return some { document, projection }
+  return some { document, projection := prepared.projection }
 
 private def runAnalysis (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions) (excerpts : Array SourceExcerptRequest) (sharedSession : Bool) :

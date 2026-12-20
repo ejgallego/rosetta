@@ -3179,7 +3179,7 @@ private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : Syste
       s!"      let pre := (← IO.FS.readFile {repr dynPreambleFile.toString}).trimAscii.toString",
       "      return ({",
       "        key := \"restore-dyn\", languageId := \"mock-restore\",",
-      s!"        client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_PROBE_LOG\", some {repr dynLog.toString})], timeoutMs := 15000 },",
+      s!"        client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_PROBE_LOG\", some {repr dynLog.toString}), (\"ROSETTA_HOLD_DIAG\", some {repr holdDiag.toString}), (\"ROSETTA_RELEASE_DIAG\", some {repr releaseDiag.toString}), (\"ROSETTA_DIAG_STARTED\", some {repr diagStarted.toString})], timeoutMs := 15000 },",
       "        overlay := pure { document := \"Dyn.mock\", preamble := pre },",
       "        collectDiagnostics := fun doc cancel? => do",
       "          discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
@@ -3310,32 +3310,42 @@ private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : Syste
   check (← waitProbeEvents probeLog "diag_done" (dDone5a + 1))
     "released mock diagnostic (5a) did not finish cleanly"
   resetProbeFlags
-  -- (5b) Truly unresponsive provider (`collectDiagnostics` passes `none`, ignoring `cancel?` completely).
+  -- Cooperative provider preserved the warm session, so a subsequent hover recovers cleanly.
+  let h5aRecover ← IO.ofExcept <| (← (pDoc5Undo.hover ⟨lT5a, 1⟩ 15000).toBaseIO).mapError toString
+  check (h5aRecover.any (fun h => h.text.contains "hover:t5a" && !h.text.contains "t5b"))
+    s!"cooperative post-timeout hover did not recover on preserved warm session: {repr (h5aRecover.map (·.text))}"
+  -- (5b) Truly unresponsive provider (`collectDiagnostics` passes `none`, ignoring `cancel?` completely):
+  -- waiter exits promptly at `restoreTimeoutMs?`, and an edit submitted immediately BEFORE releasing
+  -- the hung provider detaches/retires the stuck slot and completes promptly on a fresh session.
   let p5uAText := mkProbeDoc p5Opts [("b1", "u5a")] (forwardCancel := false)
+  let p5uCText := mkProbeDoc p5Opts [("b1", "u5c")] (forwardCancel := false)
   let pDoc5uA ← stepChange pDoc5Undo p5uAText
   let pDoc5uB ← stepChange pDoc5uA (mkProbeDoc p5Opts [("b1", "u5b")] (forwardCancel := false))
   let pDoc5uUndo ← stepChange pDoc5uB p5uAText
   let lU5a ← findLine p5uAText "u5a"
-  let dDone5b ← countProbeEvents probeLog "diag_done"
   IO.FS.writeFile holdDiag "1"
   let t5uStart ← IO.monoMsNow
   let h5u ← IO.ofExcept <| (← (pDoc5uUndo.hover ⟨lU5a, 1⟩ 15000).toBaseIO).mapError toString
   let t5uElapsed := (← IO.monoMsNow) - t5uStart
   check (t5uElapsed < 3000 && !(h5u.any (fun h => h.text.contains "hover:u5a" || h.text.contains "hover:u5b")))
     s!"unresponsive-IO restore did not bound hover waiter: elapsed={t5uElapsed}ms, hovers={repr (h5u.map (·.text))}"
-  IO.FS.writeFile releaseDiag "1"
-  check (← waitProbeEvents probeLog "diag_done" (dDone5b + 1))
-    "released mock diagnostic (5b) did not finish cleanly"
-  IO.sleep 100
+  -- Remove `holdDiag` only for newly started sessions while NEVER writing `releaseDiag` for the hung worker.
+  rmIfExists holdDiag
+  let tEditStart ← IO.monoMsNow
+  let pDoc5uC ← stepChange pDoc5uUndo p5uCText
+  let tEditElapsed := (← IO.monoMsNow) - tEditStart
+  check (tEditElapsed < 4000)
+    s!"subsequent edit was blocked by timed-out unresponsive restore: elapsed={tEditElapsed}ms"
+  let lU5c ← findLine p5uCText "u5c"
+  let h5uC ← IO.ofExcept <| (← (pDoc5uC.hover ⟨lU5c, 1⟩ 15000).toBaseIO).mapError toString
+  check (h5uC.any (fun h => h.text.contains "hover:u5c" && !h.text.contains "u5a"))
+    s!"fresh session after retiring unresponsive restore did not serve hover: {repr (h5uC.map (·.text))}"
   resetProbeFlags
-  let h5uRecover ← IO.ofExcept <| (← (pDoc5uUndo.hover ⟨lU5a, 1⟩ 15000).toBaseIO).mapError toString
-  check (h5uRecover.any (fun h => h.text.contains "hover:u5a" && !h.text.contains "u5b"))
-    s!"hover after timed-out unresponsive restore unwind did not recover: {repr (h5uRecover.map (·.text))}"
   -- (6) Undo restore racing next edit/directive commit: new edit cancels restore and stale never overwrites.
   let p6Opts := "{ restoreTimeoutMs? := some 5000 }"
   let p6r1Text := mkProbeDoc p6Opts [("b1", "r6a")]
   let p6r3Text := mkProbeDoc p6Opts [("b1", "r6c")]
-  let pDoc6r1 ← stepChange pDoc5uUndo p6r1Text
+  let pDoc6r1 ← stepChange pDoc5uC p6r1Text
   let pDoc6r2 ← stepChange pDoc6r1 (mkProbeDoc p6Opts [("b1", "r6b")])
   let pDoc6Undo ← stepChange pDoc6r2 p6r1Text
   let lR61 ← findLine p6r1Text "r6a"
@@ -3354,7 +3364,7 @@ private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : Syste
   check (h6r3.any (fun h => h.text.contains "hover:r6c" && !h.text.contains "r6a"))
     s!"stale undo restore overwrote or broke subsequent edit hover: {repr (h6r3.map (·.text))}"
   resetProbeFlags
-  -- (7) Dynamic preamble / `providerCacheKey` drift aborts restore safely with 0 extra diagnostics RPCs.
+  -- (7a) Dynamic preamble / `providerCacheKey` drift BEFORE restoration aborts safely with 0 extra diagnostics RPCs.
   IO.FS.writeFile dynPreambleFile "PRE1"
   let d1Text := mkDynDoc [("b1", "dyna")]
   let dDoc1 ← stepChange pDoc6r3 d1Text
@@ -3366,7 +3376,21 @@ private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : Syste
   let hDynDrift ← IO.ofExcept <| (← (dDocUndo.hover ⟨lDynA, 1⟩ 15000).toBaseIO).mapError toString
   check (!(hDynDrift.any (fun h => h.text.contains "hover:")) &&
       (← countProbeEvents dynLog "diag_start") == dynDiagBefore)
-    s!"providerKey drift did not abort restore safely: hovers={repr (hDynDrift.map (·.text))}, diags={← countProbeEvents dynLog "diag_start"} vs {dynDiagBefore}"
+    s!"providerKey drift before restore did not abort safely: hovers={repr (hDynDrift.map (·.text))}, diags={← countProbeEvents dynLog "diag_start"} vs {dynDiagBefore}"
+  -- (7b) Dynamic preamble / `providerCacheKey` drift DURING restoration must NOT publish stale PRE1 overlay.
+  IO.FS.writeFile dynPreambleFile "PRE1"
+  IO.FS.writeFile holdDiag "1"
+  let dynMidTask ← IO.asTask (prio := .dedicated) do
+    (dDocUndo.hover ⟨lDynA, 1⟩ 15000).toBaseIO
+  check (← TestSupport.waitForPath diagStarted 5000) "mid-restore drift test never reached collectDiagnostics"
+  IO.FS.writeFile dynPreambleFile "PRE2"
+  IO.FS.writeFile releaseDiag "1"
+  let hDynMid ← IO.ofExcept <| (← IO.ofExcept (← IO.wait dynMidTask)).mapError toString
+  resetProbeFlags
+  let hDynPost ← IO.ofExcept <| (← (dDocUndo.hover ⟨lDynA, 1⟩ 15000).toBaseIO).mapError toString
+  check (!(hDynMid.any (fun h => h.text.contains "hover:")) &&
+      !(hDynPost.any (fun h => h.text.contains "hover:")))
+    s!"providerKey drift during restore published stale overlay: mid={repr (hDynMid.map (·.text))}, post={repr (hDynPost.map (·.text))}"
 
 private def runJ1CachedUndoTest (hoverRoot versoRoot mockLsp : System.FilePath) : IO Unit := do
   -- (8) `-j1` progress test: lazy cached-undo hover restore succeeds under `lean -j1 --server` without deadlock.
