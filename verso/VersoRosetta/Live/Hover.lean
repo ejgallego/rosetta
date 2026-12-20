@@ -3,7 +3,9 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import VersoRosetta.Live.Session
+module
+
+import all VersoRosetta.Live.Session
 import VersoRosetta.Editor
 import VersoUtil.InfoTree
 import Lean.DocString.Syntax
@@ -12,14 +14,14 @@ namespace VersoRosetta
 open Lean Lean.Elab Rosetta
 
 private def findLiveHoverTarget (env : Environment) (pos : Lsp.Position) :
-    Option (String × Internal.AnalysisId × Request × Lsp.Position) := Id.run do
-  let prefixes := Internal.livePrefixExt.getState env
+    Option (String × SessionPrivate.AnalysisId × Request × Lsp.Position) := Id.run do
+  let prefixes := SessionPrivate.livePrefixExt.getState env
   if prefixes.isEmpty then return none
   for (context, state) in prefixes do
     let some analysisId := state.activeAnalysisId? | continue
-    for req in state.requests.reverse do
-      if let some reqPos := Internal.authoredToRequestPositionChecked? req pos then
-        return some (context, analysisId, req, reqPos)
+    if let some (req, reqPos) := state.requests.findSomeRev? fun req =>
+        (Internal.authoredToRequestPositionChecked? req pos).map (req, ·) then
+      return some (context, analysisId, req, reqPos)
   return none
 
 private def hasCustomHoverAt (snap : Server.Snapshots.Snapshot) (pos : String.Pos.Raw) : Bool :=
@@ -82,7 +84,7 @@ private def handleLiveHover (p : Lsp.HoverParams)
         | return Server.ServerTask.pure (.ok prevHover?)
       if Internal.hasCRUpTo text.source cursorByte then
         return Server.ServerTask.pure (.ok prevHover?)
-      let some slot ← Internal.getSlot? context
+      let some slot ← SessionPrivate.getSlot? context
         | return Server.ServerTask.pure (.ok prevHover?)
       if ← slot.retired.get then
         return Server.ServerTask.pure (.ok prevHover?)

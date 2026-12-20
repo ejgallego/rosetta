@@ -2186,7 +2186,7 @@ run_cmd do
               (onText? := some fun t => negPlaceTexts.modify (·.push t)), pk?) }
       let (_, stRegPlace) ← (actRegPlace.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let runInSharedReg (reqs : Array Rosetta.Request) :
-          Lean.Elab.Command.CommandElabM VersoRosetta.Internal.AnalysisId := do
+          Lean.Elab.Command.CommandElabM Nat := do
         let act : Lean.Elab.Command.CommandElabM Unit := do
           for r in reqs do
             Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest r Lean.Syntax.missing
@@ -2197,17 +2197,26 @@ run_cmd do
       let mkTwoLine (key text : String) : Rosetta.Request := {
         context := "id-neg-place", key, kind := .code, text
         origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩, ⟨"authored:///<editor>", 2, 0⟩] }
+      let mkOneLineNoLf (key text : String) : Rosetta.Request := {
+        context := "id-neg-place", key, kind := .code, text
+        origins := #[⟨"authored:///<editor>", 0, 0⟩] }
       let idSingleK1 ← runInSharedReg #[mkTwoLine "k1" "alpha\nbeta\n"]
       let idSingleK2 ← runInSharedReg #[mkTwoLine "k2" "alpha\nbeta\n"]
-      let idSplitK1K2 ← runInSharedReg #[mkIdReq "id-neg-place" "k1" "alpha\n", mkIdReq "id-neg-place" "k2" "beta\n"]
+      -- `compose` adds a separator newline between requests, so `"alpha"` + `"beta\n"`
+      -- composes to the exact same overlay text as single-block `"alpha\nbeta\n"`.
+      let idSplitK1K2 ← runInSharedReg #[mkOneLineNoLf "k1" "alpha", mkIdReq "id-neg-place" "k2" "beta\n"]
       let seenPlaceTexts ← negPlaceTexts.get
       unless idSingleK1 != idSingleK2 && idSingleK1 != idSplitK1K2 && idSingleK2 != idSplitK1K2 do
         Lean.throwError m!"equal composed text with different placements reused AnalysisId: k1={repr idSingleK1}, k2={repr idSingleK2}, split={repr idSplitK1K2}"
-      -- Verify the first two overlays really had identical composed text yet still got distinct IDs.
-      unless seenPlaceTexts.size ≥ 2 && seenPlaceTexts[0]! == seenPlaceTexts[1]! do
-        Lean.throwError m!"expected identical composed overlay text for k1 vs k2, got: {repr seenPlaceTexts}"
+      -- Verify ALL THREE final overlays (k1, k2, and split [k1, k2]) had byte-for-byte identical
+      -- composed overlay text yet still received strictly distinct AnalysisIds.
+      let some splitFinalText := seenPlaceTexts.back?
+        | Lean.throwError "missing captured overlay texts for id-neg-place"
+      unless seenPlaceTexts.size == 4 && seenPlaceTexts[0]! == seenPlaceTexts[1]! &&
+          seenPlaceTexts[0]! == splitFinalText do
+        Lean.throwError m!"expected identical composed overlay text across k1, k2, and split [k1, k2], got: {repr seenPlaceTexts}"
       -- (b2) Different `providerCacheKey?` (`some "v1"` vs `some "v2"`) within the same session/registration.
-      let actProvSwitch : Lean.Elab.Command.CommandElabM (VersoRosetta.Internal.AnalysisId × VersoRosetta.Internal.AnalysisId) := do
+      let actProvSwitch : Lean.Elab.Command.CommandElabM (Nat × Nat) := do
         VersoRosetta.registerLiveContext "id-neg-prov" (mkDynCfg "id-neg-prov")
         provKeyRef.set (some "v1")
         Lean.Elab.Command.liftCoreM <|
@@ -2224,7 +2233,7 @@ run_cmd do
       unless idV1 != idV2 do
         Lean.throwError m!"different providerCacheKey? reused AnalysisId: v1={repr idV1}, v2={repr idV2}"
       -- (b3) Uncached dynamic provider (`providerCacheKey? := none`) allocates a fresh ID on identical repeat.
-      let actUncached : Lean.Elab.Command.CommandElabM (VersoRosetta.Internal.AnalysisId × VersoRosetta.Internal.AnalysisId) := do
+      let actUncached : Lean.Elab.Command.CommandElabM (Nat × Nat) := do
         VersoRosetta.registerLiveContext "id-neg-uncached" (mkDynCfg "id-neg-uncached")
         provKeyRef.set none
         Lean.Elab.Command.liftCoreM <|
@@ -2290,6 +2299,20 @@ run_cmd do
             (← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll") == 2 do
           Lean.throwError m!"committed deferred prefix cache/AnalysisId mismatch (id={repr idCommitted}, active={repr actCommitted}, cacheSize={← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll"})"
       discard <| (actRollNoCache.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      -- (d) Module visibility: ordinary `import VersoRosetta` must NOT expose `AnalysisId`,
+      -- `liveSessionSlots`, `SessionSlot`, or `releaseSlot` under `Internal` or `SessionPrivate`.
+      for probe in #[
+          "open VersoRosetta.Internal\nexample : AnalysisId := ⟨0⟩",
+          "open VersoRosetta.Internal\n#check liveSessionSlots",
+          "open VersoRosetta.Internal\n#check SessionSlot",
+          "open VersoRosetta.Internal\n#check releaseSlot",
+          "open VersoRosetta.SessionPrivate\nexample : AnalysisId := ⟨0⟩",
+          "open VersoRosetta.SessionPrivate\n#check liveSessionSlots",
+          "open VersoRosetta.SessionPrivate\n#check SessionSlot",
+          "open VersoRosetta.SessionPrivate\n#check releaseSlot"] do
+        let (probeMsgs, _, _) ← elabOpts baseOpts probe
+        unless probeMsgs.hasErrors do
+          Lean.throwError m!"ordinary downstream consumer unexpectedly accessed private live session API:\n{probe}"
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

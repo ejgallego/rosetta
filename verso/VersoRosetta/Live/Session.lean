@@ -3,11 +3,15 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import Rosetta
-import Lean
+module
+
+public import Rosetta
+public import Lean
 
 namespace VersoRosetta
 open Lean Rosetta
+
+public section
 
 /-- Controls for a live Rosetta editor session (`rosetta.live = true`).
 Field defaults always disable speculative per-token code-block queries (served
@@ -49,7 +53,9 @@ def LiveContextConfig.ofProfile (profile : EIO ClientError ContextProfile)
     (options : LiveAnalysisOptions := {}) : LiveContextConfig :=
   { resolve := do return (← profile, some ""), options }
 
-namespace Internal
+end
+
+namespace SessionPrivate
 
 /-- Process-unique opaque identifier for an analyzed overlay prefix within a live session. -/
 structure AnalysisId where
@@ -84,11 +90,11 @@ def LivePrefixState.activeAnalysisId? (state : LivePrefixState) : Option Analysi
   guard (!state.startupFailed && !state.requests.isEmpty && state.languageId?.isSome)
   state.analysisId?
 
-private initialize nextRegistrationId : Std.Mutex Nat ← Std.Mutex.new 0
+initialize nextRegistrationId : Std.Mutex Nat ← Std.Mutex.new 0
 
-private initialize nextOverlayGeneration : Std.Mutex Nat ← Std.Mutex.new 0
+initialize nextOverlayGeneration : Std.Mutex Nat ← Std.Mutex.new 0
 
-private initialize nextAnalysisId : Std.Mutex Nat ← Std.Mutex.new 0
+initialize nextAnalysisId : Std.Mutex Nat ← Std.Mutex.new 0
 
 def allocRegistrationId : BaseIO Nat :=
   nextRegistrationId.atomically do
@@ -113,9 +119,6 @@ initialize liveContextsExt : EnvExtension (Std.HashMap String RegisteredLiveCont
 
 initialize livePrefixExt : EnvExtension (Std.HashMap String LivePrefixState) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
-
-def livePrefixAnalysisId? (env : Environment) (context : String) : Option AnalysisId :=
-  (livePrefixExt.getState env)[context]? >>= LivePrefixState.activeAnalysisId?
 
 structure PrefixCacheKey where
   providerKey : String
@@ -169,16 +172,6 @@ def getOrCreateSlot (context : String) : BaseIO SessionSlot :=
       activeRef := ← IO.mkRef none }
     set (map.insert context slot)
     return slot
-
-def liveSessionCacheSize (context : String) : BaseIO Nat := do
-  let some slot ← getSlot? context | return 0
-  let some state ← slot.stateRef.get | return 0
-  return state.cache.size
-
-def liveActiveOverlayIds? (context : String) : BaseIO (Option (AnalysisId × Nat)) := do
-  let some slot ← getSlot? context | return none
-  let some active ← slot.activeRef.get | return none
-  return some (active.analysisId, active.generation)
 
 def isAnyCancelled (coreCancels : Array IO.CancelToken)
     (userCancel? : Option Std.CancellationToken) : BaseIO Bool := do
@@ -238,7 +231,7 @@ def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport) := do
   finally
     releaseSlot slot
 
-private def cacheInsert (state : LiveSessionState) (key : PrefixCacheKey) (value : CachedPrefix) :
+def cacheInsert (state : LiveSessionState) (key : PrefixCacheKey) (value : CachedPrefix) :
     LiveSessionState :=
   if state.cache.contains key then
     { state with cache := state.cache.insert key value }
@@ -256,7 +249,7 @@ reuse the existing `AnalysisId` if `state.cache` already covers the exact
 structural prefix `(providerKey, languageId, provenance, items)` (differing only
 in `focusKey`). Preserves live hover across identical focus-only passes
 (`A, B, A, B`) while never reusing an `AnalysisId` on composed text alone. -/
-private def findPrefixAnalysisId? (state : LiveSessionState)
+def findPrefixAnalysisId? (state : LiveSessionState)
     (providerKey languageId provenance : String) (items : Array PrefixItem) :
     Option AnalysisId := Id.run do
   for (key, entry) in state.cache do
@@ -267,14 +260,14 @@ private def findPrefixAnalysisId? (state : LiveSessionState)
       return some entry.analysisId
   return none
 
-private structure PostAdmissionError where
+structure PostAdmissionError where
   err : ClientError
   failedCmd? : Option String := none
 
-private def PostAdmissionError.ofClientError (err : ClientError) : PostAdmissionError :=
+def PostAdmissionError.ofClientError (err : ClientError) : PostAdmissionError :=
   { err }
 
-private def closeSlotState (slot : SessionSlot) (state : LiveSessionState)
+def closeSlotState (slot : SessionSlot) (state : LiveSessionState)
     (cause? : Option ClientError := none) : EIO ClientError Unit := do
   slot.activeRef.set none
   slot.stateRef.set none
@@ -282,7 +275,7 @@ private def closeSlotState (slot : SessionSlot) (state : LiveSessionState)
   unless report.complete do
     throw <| ClientError.cleanup report cause?
 
-private def startFreshState (registrationId : Nat) (profile : ContextProfile)
+def startFreshState (registrationId : Nat) (profile : ContextProfile)
     (cancel? : Option Std.CancellationToken) :
     EIO PostAdmissionError LiveSessionState := do
   match ← (Client.start profile.client cancel?).toBaseIO with
@@ -294,7 +287,7 @@ private def startFreshState (registrationId : Nat) (profile : ContextProfile)
     let failedCmd? := if err matches .cancelled _ then none else some profile.client.command
     throw { err, failedCmd? }
 
-private def isRestartableError : ClientError → Bool
+def isRestartableError : ClientError → Bool
   | .disconnected | .closed | .staleDocument .. => true
   | _ => false
 
@@ -509,7 +502,9 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     | .error err => return .failed err none none
   return .failed (ClientError.protocol "unreachable live session loop") none none
 
-end Internal
+end SessionPrivate
+
+public section
 
 /-- Register a live Rosetta prover profile for `context` in the current
 document environment (non-persistent; never written to `.olean` files).
@@ -519,13 +514,13 @@ automatically. Accumulated prefix requests are preserved if the new profile
 keeps the same `languageId` and reset automatically if `languageId` changes. -/
 def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT BaseIO m]
     (context : String) (config : LiveContextConfig) : m Unit := do
-  let registrationId ← (Internal.allocRegistrationId : BaseIO Nat)
+  let registrationId ← (SessionPrivate.allocRegistrationId : BaseIO Nat)
   modifyEnv fun env =>
-    let env := Internal.liveContextsExt.setState env <|
-      (Internal.liveContextsExt.getState env).insert context { registrationId, config }
-    match (Internal.livePrefixExt.getState env)[context]? with
+    let env := SessionPrivate.liveContextsExt.setState env <|
+      (SessionPrivate.liveContextsExt.getState env).insert context { registrationId, config }
+    match (SessionPrivate.livePrefixExt.getState env)[context]? with
     | some st =>
-      Internal.livePrefixExt.setState env <| (Internal.livePrefixExt.getState env).insert context
+      SessionPrivate.livePrefixExt.setState env <| (SessionPrivate.livePrefixExt.getState env).insert context
         { st with registrationId, analysisId? := none, startupFailed := false }
     | none => env
 
@@ -541,27 +536,50 @@ returning its `CloseReport` so teardown failures remain observable. Detaches the
 current slot from the pool before retiring it, so a concurrent call for `context`
 allocates a fresh slot rather than sharing the retiring session. -/
 def closeLiveSession (context : String) : BaseIO (Option CloseReport) := do
-  let slot? ← Internal.liveSessionSlots.atomically do
+  let slot? ← SessionPrivate.liveSessionSlots.atomically do
     let map ← get
     let slot? := map[context]?
     set (map.erase context)
     return slot?
   match slot? with
-  | some slot => Internal.retireAndCloseSlot slot
+  | some slot => SessionPrivate.retireAndCloseSlot slot
   | none => return none
 
 /-- Close and retire all persistent live Rosetta sessions currently registered in
 this process, returning each closed session's context name and `CloseReport`.
 Detaches existing slots before retiring them. -/
 def closeLiveSessions : BaseIO (Array (String × CloseReport)) := do
-  let entries ← Internal.liveSessionSlots.atomically do
+  let entries ← SessionPrivate.liveSessionSlots.atomically do
     let map ← get
-    set ({} : Std.HashMap String Internal.SessionSlot)
+    set ({} : Std.HashMap String SessionPrivate.SessionSlot)
     return map.toArray
   let mut reports := #[]
   for (context, slot) in entries do
-    if let some report ← Internal.retireAndCloseSlot slot then
+    if let some report ← SessionPrivate.retireAndCloseSlot slot then
       reports := reports.push (context, report)
   return reports
+
+namespace Internal
+
+/-- Read-only test probe returning the active `AnalysisId` tag for `context` in `env`, if any. -/
+def livePrefixAnalysisId? (env : Environment) (context : String) : Option Nat :=
+  ((SessionPrivate.livePrefixExt.getState env)[context]? >>=
+    SessionPrivate.LivePrefixState.activeAnalysisId?).map (·.id)
+
+/-- Read-only test probe returning the current prefix cache entry count for `context`. -/
+def liveSessionCacheSize (context : String) : BaseIO Nat := do
+  let some slot ← SessionPrivate.getSlot? context | return 0
+  let some state ← slot.stateRef.get | return 0
+  return state.cache.size
+
+/-- Read-only test probe returning `(analysisId, generation)` of the published `ActiveOverlay`, if any. -/
+def liveActiveOverlayIds? (context : String) : BaseIO (Option (Nat × Nat)) := do
+  let some slot ← SessionPrivate.getSlot? context | return none
+  let some active ← slot.activeRef.get | return none
+  return some (active.analysisId.id, active.generation)
+
+end Internal
+
+end
 
 end VersoRosetta

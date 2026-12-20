@@ -3,20 +3,15 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import VersoRosetta.Live.Session
+module
+
+public import VersoRosetta.Live.Session
+import all VersoRosetta.Live.Session
 import VersoRosetta.Live.Hover
-import VersoRosetta.Editor
+public import VersoRosetta.Editor
 
 namespace VersoRosetta
 open Lean Lean.Elab Rosetta
-
-/-- Enable live Rosetta analysis of `lspCode` and `lspRef` blocks against
-registered prover sessions while editing inside the Lean LSP server
-(`Elab.inServer = true`). Always inert during batch builds (`lake build`). -/
-register_option rosetta.live : Bool := {
-  defValue := false
-  descr := "Analyze lspCode and lspRef blocks live against registered Rosetta prover sessions while editing in the Lean server."
-}
 
 private def projectGeneratedErrors {m : Type → Type} [Monad m] [MonadLog m] [AddMessageContext m]
     [MonadOptions m] (context : String) (errors : Array Lsp.Diagnostic) (fallbackRef : Syntax) : m Unit := do
@@ -64,15 +59,15 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
     (checkProfile? : Option (ContextProfile → Except String Unit) := none)
     (originCancelTk? : Option IO.CancelToken := none) : m Unit := do
   let env ← getEnv
-  let some registered := (Internal.liveContextsExt.getState env)[request.context]? | return ()
+  let some registered := (SessionPrivate.liveContextsExt.getState env)[request.context]? | return ()
   let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
-  let isCancelledNow : BaseIO Bool := Internal.isAnyCancelled coreCancels registered.config.options.cancel?
+  let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels registered.config.options.cancel?
   if ← isCancelledNow then return ()
-  let prevState : Internal.LivePrefixState :=
-    match (Internal.livePrefixExt.getState env)[request.context]? with
+  let prevState : SessionPrivate.LivePrefixState :=
+    match (SessionPrivate.livePrefixExt.getState env)[request.context]? with
     | some st => if st.registrationId == registered.registrationId then st else { registrationId := registered.registrationId }
     | none => { registrationId := registered.registrationId }
-  match ← (Internal.analyzeLivePrefix request.context registered prevState request coreCancels checkProfile? : BaseIO _) with
+  match ← (SessionPrivate.analyzeLivePrefix request.context registered prevState request coreCancels checkProfile? : BaseIO _) with
   | .cancelled => return ()
   | .failed err failedCmd? prefixMeta? =>
     let cancelled ← isCancelledNow
@@ -80,7 +75,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
     if !cancelled then
       if let some prefixMeta := prefixMeta? then
         if !prefixMeta.isDuplicate || failedStartup || prefixMeta.resetGenErrors then
-          let updated : Internal.LivePrefixState := {
+          let updated : SessionPrivate.LivePrefixState := {
             registrationId := registered.registrationId
             languageId? := some prefixMeta.languageId
             analysisId? := none
@@ -88,7 +83,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
             generatedErrors := if prefixMeta.resetGenErrors then #[] else prevState.generatedErrors
             startupFailed := failedStartup }
           modifyEnv fun env =>
-            Internal.livePrefixExt.setState env ((Internal.livePrefixExt.getState env).insert request.context updated)
+            SessionPrivate.livePrefixExt.setState env ((SessionPrivate.livePrefixExt.getState env).insert request.context updated)
     if !cancelled || err matches .cleanup .. then
       let detail := match failedCmd? with
         | some cmd => s!"could not start '{cmd}': {err}"
@@ -99,7 +94,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
     unless isDuplicate do
       let updated := { prevState with requests }
       modifyEnv fun env =>
-        Internal.livePrefixExt.setState env ((Internal.livePrefixExt.getState env).insert request.context updated)
+        SessionPrivate.livePrefixExt.setState env ((SessionPrivate.livePrefixExt.getState env).insert request.context updated)
   | .conflict key =>
     if ← isCancelledNow then return ()
     Lean.logWarningAt fallbackRef s!"[rosetta:{request.context}] conflicting request identity: {key}"
@@ -111,7 +106,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
     let prevGenErrorJson := if prefixMeta.resetGenErrors then #[] else prevState.generatedErrors
     let newGenErrors := result.generatedErrors.filter fun d => !prevGenErrorJson.contains (toJson d)
     let allGenErrorJson := result.generatedErrors.map toJson
-    let updated : Internal.LivePrefixState := {
+    let updated : SessionPrivate.LivePrefixState := {
       registrationId := registered.registrationId
       languageId? := some prefixMeta.languageId
       analysisId? := some result.analysisId
@@ -119,11 +114,21 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
       generatedErrors := allGenErrorJson
       startupFailed := false }
     modifyEnv fun env =>
-      Internal.livePrefixExt.setState env ((Internal.livePrefixExt.getState env).insert request.context updated)
+      SessionPrivate.livePrefixExt.setState env ((SessionPrivate.livePrefixExt.getState env).insert request.context updated)
     if !newGenErrors.isEmpty then
       projectGeneratedErrors request.context newGenErrors fallbackRef
     if let some snapshot := result.snapshot? then
       projectSnapshotToEditor request snapshot fallbackRef sourceIndex?
+
+public section
+
+/-- Enable live Rosetta analysis of `lspCode` and `lspRef` blocks against
+registered prover sessions while editing inside the Lean LSP server
+(`Elab.inServer = true`). Always inert during batch builds (`lake build`). -/
+register_option rosetta.live : Bool := {
+  defValue := false
+  descr := "Analyze lspCode and lspRef blocks live against registered Rosetta prover sessions while editing in the Lean server."
+}
 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
 registered for `request.context`, analyze the document's request prefix up to
@@ -151,10 +156,10 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
   let env ← getEnv
   match ← (liveDeferredStack (deferredLiveExt.getState env) : BaseIO _) with
   | top :: tail =>
-    let some registered := (Internal.liveContextsExt.getState env)[request.context]? | return ()
+    let some registered := (SessionPrivate.liveContextsExt.getState env)[request.context]? | return ()
     let originCancelTk? := (← readThe Core.Context).cancelTk?
     let coreCancels := collectCoreCancels originCancelTk? none
-    if ← Internal.isAnyCancelled coreCancels registered.config.options.cancel? then return ()
+    if ← SessionPrivate.isAnyCancelled coreCancels registered.config.options.cancel? then return ()
     let item : DeferredLiveProjection := {
       request, fallbackRef, sourceIndex?, checkProfile?
       registrationId := registered.registrationId
@@ -196,7 +201,7 @@ def withDeferredLiveProjections
   unless rosetta.live.get opts && Elab.inServer.get opts do
     return ← action
   let outerStack ← (liveDeferredStack (deferredLiveExt.getState (← getEnv)) : BaseIO _)
-  let scopeId ← (Internal.allocGeneration : BaseIO Nat)
+  let scopeId ← (SessionPrivate.allocGeneration : BaseIO Nat)
   let alive ← (IO.mkRef true : BaseIO (IO.Ref Bool))
   modifyEnv fun env => deferredLiveExt.setState env ({ scopeId, alive, entries := #[] } :: outerStack)
   let (result, queued, endParentStack) ← try
@@ -225,12 +230,14 @@ def withDeferredLiveProjections
     | [] =>
       for item in queued do
         let env ← getEnv
-        if let some registered := (Internal.liveContextsExt.getState env)[item.request.context]? then
+        if let some registered := (SessionPrivate.liveContextsExt.getState env)[item.request.context]? then
           if registered.registrationId == item.registrationId then
             projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
               item.originCancelTk?
     return some value
   | none =>
     return none
+
+end
 
 end VersoRosetta
