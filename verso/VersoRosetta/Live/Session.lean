@@ -272,9 +272,6 @@ def releaseSlot (slot : SessionSlot) : BaseIO Unit :=
     set false
     slot.released.notifyAll
 
-def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit :=
-  slot.inUse.atomicallyOnce slot.released (return !(← get)) (set true)
-
 /-- Acquire `slot.inUse` for live analysis, returning `false` without acquiring
 if `slot` is retired while waiting (e.g. an uncooperative restore worker was
 detached so elaboration can retry immediately on a fresh slot). -/
