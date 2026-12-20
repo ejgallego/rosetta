@@ -116,18 +116,21 @@ and `kill`), with no Linux `/proc` scanning:
     non-persistent `EnvExtension` merged into Lean/Verso's
     `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range`
     LSP handlers via `Verso.Doc.addSemanticTokens`).
-  - `VersoRosetta.Live` adds `rosetta.live` (active only when both
-    `rosetta.live = true` and `Elab.inServer = true`), `LiveAnalysisOptions`
-    (`requestTimeoutMs?` and `cancel?`; `LiveAnalysisOptions.toAnalysisOptions`
-    always disables `maxQueriesPerCodeBlock` and `includeDefinitions`),
-    `LiveContextConfig`, `registerLiveContext`, `registerLiveProfile`,
-    `projectLiveRequest`, `projectLivePendingRequest`,
-    `withDeferredLiveProjections`, `closeLiveSession`,
-    `closeLiveSessions`, and a chained on-demand `textDocument/hover` handler
-    backed by explicitly published `ActiveAnalysis` overlays (with `Std.Condvar`
-    slot locking, 256-entry prefix caching, language-isolated prefix resets,
-    startup-error latching, and safe fallback to the underlying Lean/Verso hover
-    when the active overlay identity mismatches, such as after a cached undo).
+  - `VersoRosetta.Live` (split internally into `VersoRosetta.Live.Session`,
+    `VersoRosetta.Live.Hover`, and the `VersoRosetta.Live` facade) adds
+    `rosetta.live` (active only when both `rosetta.live = true` and
+    `Elab.inServer = true`), `LiveAnalysisOptions` (`requestTimeoutMs?` and
+    `cancel?`; `LiveAnalysisOptions.toAnalysisOptions` always disables
+    `maxQueriesPerCodeBlock` and `includeDefinitions`), `LiveContextConfig`,
+    `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
+    `projectLivePendingRequest`, `withDeferredLiveProjections`,
+    `closeLiveSession`, `closeLiveSessions`, and a chained on-demand
+    `textDocument/hover` handler backed by explicitly published `ActiveAnalysis`
+    overlays keyed by opaque process-unique `AnalysisId` + fresh publication
+    `generation` (with `Std.Condvar` slot locking, single 256-entry prefix
+    caching, language-isolated prefix resets, startup-error latching, and safe
+    fallback to the underlying Lean/Verso hover when the active `AnalysisId`
+    mismatches, such as after a cached undo).
   - `projectLiveRequest` and `projectLivePendingRequest` accept an optional
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,

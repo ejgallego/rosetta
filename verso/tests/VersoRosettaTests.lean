@@ -2103,6 +2103,193 @@ run_cmd do
         return none
       unless txMockWarns.isEmpty do
         Lean.throwError m!"withDeferredLiveProjections mock tests emitted unexpected warnings: {repr txMockWarns}"
+
+    -- 5. Single-cache opaque `AnalysisId` identity:
+    --    (a) Alternating focus-only prefixes (`A, B, A, B`) within the same live session
+    --        share one `AnalysisId` (with fresh publication `generation` on non-cached focus miss)
+    --        so live hover stays valid across all four passes.
+    --    (b) Equal composed overlay text with differing placements/keys, differing `providerKey`,
+    --        uncached dynamic providers (`providerCacheKey? := none`), re-registration, or session
+    --        close/restart ALWAYS allocates distinct `AnalysisId`s and never cross-matches.
+    --    (c) A rolled-back nested deferred prefix creates zero cache entries / zero `AnalysisId`,
+    --        and a subsequent commit with identical keys and different text allocates a fresh ID.
+    IO.FS.withTempDir fun idTmp => do
+      let idDir ← IO.FS.realPath idTmp
+      let idFileMap := Lean.FileMap.ofString "alpha\nbeta\n"
+      let idCmdCtx : Lean.Elab.Command.Context := {
+        fileName := "<analysis-id>", fileMap := idFileMap, snap? := none, cancelTk? := none }
+      let mkIdReq (ctx key text : String) : Rosetta.Request := {
+        context := ctx, key, kind := .code, text
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      -- (a) A, B, A, B focus-only prefix preservation.
+      let abRuns ← IO.mkRef (0 : Nat)
+      let actAB : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "id-ab" <|
+          LiveContextConfig.ofProfile (pure <|
+            TestSupport.mockProfile "id-ab" "mock" "ws_tag" mockLsp idDir
+              (onText? := some fun _ => abRuns.modify (· + 1)))
+        let reqA := mkIdReq "id-ab" "A" "alpha\n"
+        let reqB := mkIdReq "id-ab" "B" "beta\n"
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqA Lean.Syntax.missing
+        let some idOnlyA := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+          | Lean.throwError "missing AnalysisId after [A]"
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqB Lean.Syntax.missing
+        let some idAB_B1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+          | Lean.throwError "missing AnalysisId after [A, B] focus B"
+        let some (actIdB1, genB1) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after [A, B] focus B"
+        unless idAB_B1 != idOnlyA && actIdB1 == idAB_B1 do
+          Lean.throwError m!"[A, B] did not allocate distinct AnalysisId from [A]: onlyA={repr idOnlyA}, ab={repr idAB_B1}, active={repr actIdB1}"
+        -- Focus A on identical prefix [A, B] (cache miss on focusKey -> reuses idAB_B1 with fresh generation).
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqA Lean.Syntax.missing
+        let some idAB_A1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+          | Lean.throwError "missing AnalysisId after [A, B] focus A (1)"
+        let some (actIdA1, genA1) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after [A, B] focus A (1)"
+        unless idAB_A1 == idAB_B1 && actIdA1 == idAB_B1 && genA1 != genB1 do
+          Lean.throwError m!"focus A on [A, B] failed to share AnalysisId or advance generation: b1={repr (idAB_B1, genB1)}, a1={repr (idAB_A1, actIdA1, genA1)}"
+        let runsBeforeHits ← abRuns.get
+        -- Alternating focus B -> A -> B all hit cache and retain identical AnalysisId matching ActiveOverlay.
+        for req in #[reqB, reqA, reqB] do
+          Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing
+          let some idCur := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+            | Lean.throwError "missing AnalysisId during A/B/A/B cache hits"
+          let some (actIdCur, _) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
+            | Lean.throwError "missing ActiveOverlay during A/B/A/B cache hits"
+          unless idCur == idAB_B1 && actIdCur == idAB_B1 do
+            Lean.throwError m!"A/B/A/B cache hit broke AnalysisId match: cur={repr idCur}, active={repr actIdCur}, expected={repr idAB_B1}"
+        unless (← abRuns.get) == runsBeforeHits do
+          Lean.throwError m!"A/B/A/B cache hits unexpectedly re-ran prover (before={runsBeforeHits}, after={← abRuns.get})"
+      let (_, stAB) ← (actAB.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let abErrs ← stAB.messages.toList.filterMapM fun m => do
+        if m.severity == .warning || m.severity == .error then
+          let t ← m.data.toString
+          if t.contains "conflicting" || t.contains "live analysis failed:" then return some t
+        return none
+      unless abErrs.isEmpty do
+        Lean.throwError m!"A/B/A/B AnalysisId test emitted unexpected messages: {repr abErrs}"
+      -- (b) Negative non-reuse on equal composed overlay text across placements/keys, provider keys,
+      -- uncached dynamic providers (`none`), re-registration, and session restart.
+      let provKeyRef ← IO.mkRef (some "v1" : Option String)
+      let mkDynCfg (ctx : String) : LiveContextConfig := {
+        resolve := do
+          let pk? ← provKeyRef.get
+          return (TestSupport.mockProfile ctx "mock" "ws_tag" mockLsp idDir, pk?) }
+      -- (b1) Equal composed overlay text with different placements/keys within the EXACT SAME
+      -- registration and warm live session must still allocate strictly distinct `AnalysisId`s.
+      let negPlaceTexts ← IO.mkRef (#[] : Array String)
+      let actRegPlace : Lean.Elab.Command.CommandElabM Unit :=
+        VersoRosetta.registerLiveContext "id-neg-place" {
+          resolve := do
+            let pk? ← provKeyRef.get
+            return (TestSupport.mockProfile "id-neg-place" "mock" "ws_tag" mockLsp idDir
+              (onText? := some fun t => negPlaceTexts.modify (·.push t)), pk?) }
+      let (_, stRegPlace) ← (actRegPlace.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let runInSharedReg (reqs : Array Rosetta.Request) :
+          Lean.Elab.Command.CommandElabM VersoRosetta.Internal.AnalysisId := do
+        let act : Lean.Elab.Command.CommandElabM Unit := do
+          for r in reqs do
+            Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest r Lean.Syntax.missing
+        let (_, st) ← (act.run idCmdCtx).run (Lean.Elab.Command.mkState stRegPlace.env {} liveServerOpts)
+        let some id := VersoRosetta.Internal.livePrefixAnalysisId? st.env "id-neg-place"
+          | Lean.throwError m!"missing AnalysisId for id-neg-place: {repr (← st.messages.toList.mapM (·.data.toString))}"
+        return id
+      let mkTwoLine (key text : String) : Rosetta.Request := {
+        context := "id-neg-place", key, kind := .code, text
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩, ⟨"authored:///<editor>", 2, 0⟩] }
+      let idSingleK1 ← runInSharedReg #[mkTwoLine "k1" "alpha\nbeta\n"]
+      let idSingleK2 ← runInSharedReg #[mkTwoLine "k2" "alpha\nbeta\n"]
+      let idSplitK1K2 ← runInSharedReg #[mkIdReq "id-neg-place" "k1" "alpha\n", mkIdReq "id-neg-place" "k2" "beta\n"]
+      let seenPlaceTexts ← negPlaceTexts.get
+      unless idSingleK1 != idSingleK2 && idSingleK1 != idSplitK1K2 && idSingleK2 != idSplitK1K2 do
+        Lean.throwError m!"equal composed text with different placements reused AnalysisId: k1={repr idSingleK1}, k2={repr idSingleK2}, split={repr idSplitK1K2}"
+      -- Verify the first two overlays really had identical composed text yet still got distinct IDs.
+      unless seenPlaceTexts.size ≥ 2 && seenPlaceTexts[0]! == seenPlaceTexts[1]! do
+        Lean.throwError m!"expected identical composed overlay text for k1 vs k2, got: {repr seenPlaceTexts}"
+      -- (b2) Different `providerCacheKey?` (`some "v1"` vs `some "v2"`) within the same session/registration.
+      let actProvSwitch : Lean.Elab.Command.CommandElabM (VersoRosetta.Internal.AnalysisId × VersoRosetta.Internal.AnalysisId) := do
+        VersoRosetta.registerLiveContext "id-neg-prov" (mkDynCfg "id-neg-prov")
+        provKeyRef.set (some "v1")
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-prov" "k1" "alpha\n") Lean.Syntax.missing
+        let some idV1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-prov"
+          | Lean.throwError "missing AnalysisId for v1"
+        provKeyRef.set (some "v2")
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-prov" "k1" "alpha\n") Lean.Syntax.missing
+        let some idV2 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-prov"
+          | Lean.throwError "missing AnalysisId for v2"
+        return (idV1, idV2)
+      let ((idV1, idV2), _) ← (actProvSwitch.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      unless idV1 != idV2 do
+        Lean.throwError m!"different providerCacheKey? reused AnalysisId: v1={repr idV1}, v2={repr idV2}"
+      -- (b3) Uncached dynamic provider (`providerCacheKey? := none`) allocates a fresh ID on identical repeat.
+      let actUncached : Lean.Elab.Command.CommandElabM (VersoRosetta.Internal.AnalysisId × VersoRosetta.Internal.AnalysisId) := do
+        VersoRosetta.registerLiveContext "id-neg-uncached" (mkDynCfg "id-neg-uncached")
+        provKeyRef.set none
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-uncached" "k1" "alpha\n") Lean.Syntax.missing
+        let some idU1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-uncached"
+          | Lean.throwError "missing AnalysisId for uncached 1"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-uncached" "k1" "alpha\n") Lean.Syntax.missing
+        let some idU2 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-uncached"
+          | Lean.throwError "missing AnalysisId for uncached 2"
+        return (idU1, idU2)
+      let ((idU1, idU2), _) ← (actUncached.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      unless idU1 != idU2 do
+        Lean.throwError m!"uncached dynamic provider reused AnalysisId: u1={repr idU1}, u2={repr idU2}"
+      -- (b4) Re-registration and session close/restart allocate fresh AnalysisIds.
+      provKeyRef.set (some "v1")
+      let actReregRestart : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "id-neg-rr" (mkDynCfg "id-neg-rr")
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-rr" "k1" "alpha\n") Lean.Syntax.missing
+        let some idBefore := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-rr"
+          | Lean.throwError "missing AnalysisId before re-registration"
+        VersoRosetta.registerLiveContext "id-neg-rr" (mkDynCfg "id-neg-rr")
+        unless (VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-rr").isNone do
+          Lean.throwError "re-registration did not clear active AnalysisId in livePrefixExt"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-rr" "k1" "alpha\n") Lean.Syntax.missing
+        let some idAfterRereg := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-rr"
+          | Lean.throwError "missing AnalysisId after re-registration"
+        unless idAfterRereg != idBefore do
+          Lean.throwError m!"re-registration reused AnalysisId: before={repr idBefore}, after={repr idAfterRereg}"
+        discard <| VersoRosetta.closeLiveSession "id-neg-rr"
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest (mkIdReq "id-neg-rr" "k1" "alpha\n") Lean.Syntax.missing
+        let some idAfterRestart := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-neg-rr"
+          | Lean.throwError "missing AnalysisId after session close/restart"
+        unless idAfterRestart != idAfterRereg && idAfterRestart != idBefore do
+          Lean.throwError m!"session close/restart reused AnalysisId: rereg={repr idAfterRereg}, restart={repr idAfterRestart}"
+      discard <| (actReregRestart.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      -- (c) Rolled-back nested deferred prefix creates zero cache entries / zero AnalysisId;
+      -- subsequent commit with identical keys and different text creates a single fresh entry.
+      let actRollNoCache : Lean.Elab.Command.CommandElabM Unit := do
+        VersoRosetta.registerLiveContext "id-tx-roll" (mkDynCfg "id-tx-roll")
+        let rRoll? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkIdReq "id-tx-roll" "k1" "rolled_a\n") Lean.Syntax.missing
+          discard <| VersoRosetta.withDeferredLiveProjections do
+            VersoRosetta.projectLiveRequest (mkIdReq "id-tx-roll" "k2" "rolled_b\n") Lean.Syntax.missing
+            return some ()
+          return (none : Option Unit)
+        unless rRoll?.isNone &&
+            (VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-tx-roll").isNone &&
+            (← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll") == 0 do
+          Lean.throwError s!"rolled-back nested deferred prefix created cache entry or AnalysisId (cacheSize={← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll"})"
+        let rCommit? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveRequest (mkIdReq "id-tx-roll" "k1" "committed_a\n") Lean.Syntax.missing
+          VersoRosetta.projectLiveRequest (mkIdReq "id-tx-roll" "k2" "committed_b\n") Lean.Syntax.missing
+          return some ()
+        let some idCommitted := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-tx-roll"
+          | Lean.throwError "missing AnalysisId after committed deferred prefix"
+        let some (actCommitted, _) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-tx-roll"
+          | Lean.throwError "missing ActiveOverlay after committed deferred prefix"
+        unless rCommit?.isSome && idCommitted == actCommitted &&
+            (← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll") == 2 do
+          Lean.throwError m!"committed deferred prefix cache/AnalysisId mismatch (id={repr idCommitted}, active={repr actCommitted}, cacheSize={← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll"})"
+      discard <| (actRollNoCache.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do
@@ -3621,8 +3808,46 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       let hoverAfterEdit ← IO.ofExcept <| (← (hDocEdited.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
       check (hoverAfterEdit.any (fun h => h.text.contains "Nat"))
         s!"live hover did not recover after cache-miss edit: {repr (hoverAfterEdit.map (·.text))}"
+      -- Alternating focus-only prefixes (A, B, A, B) on identical `(session, registrationId, providerKey,
+      -- languageId, provenance, items)` share one `AnalysisId` so live hover stays valid across all passes.
+      let mkFocusDoc (trailingFocusKey : String) : String := String.intercalate "\n" [
+        "import VersoManual",
+        "import VersoRosetta",
+        "import RosettaProverProfiles",
+        "open Verso Verso.Doc Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+        "set_option rosetta.live true",
+        s!"run_cmd VersoRosetta.registerLiveProfile \"e2e-focus-ab\" (Rosetta.ProverProfiles.leanProfile · \{",
+        s!"    client := \{ command := \"lean\", args := #[\"--server\"], root := {repr hoverRoot.toString}, timeoutMs := 60000 }",
+        "    document? := some \"_RosettaE2EFocusAB.lean\"",
+        "    preamble := \"open Nat\" })",
+        "#docs (Genre.Manual) e2eFocusDoc \"Focus AB\" :=",
+        ":::::::",
+        "```lspCode \"A\" (context := \"e2e-focus-ab\")",
+        "def step (n : Nat) : Nat := succ n",
+        "```",
+        "",
+        "```lspCode \"B\" (context := \"e2e-focus-ab\")",
+        "theorem checkStep : step 1 = 2 := rfl",
+        "```",
+        ":::::::",
+        "run_cmd do",
+        s!"  let req : Rosetta.Request := if {repr trailingFocusKey} == \"A\" then",
+        "    { key := VersoRosetta.requestKey \"e2e-focus-ab\" \"A\", context := \"e2e-focus-ab\", kind := .code, text := \"def step (n : Nat) : Nat := succ n\\n\", origins := #[⟨\"authored:///<editor>\", 12, 0⟩, ⟨\"authored:///<editor>\", 13, 0⟩] }",
+        "  else",
+        "    { key := VersoRosetta.requestKey \"e2e-focus-ab\" \"B\", context := \"e2e-focus-ab\", kind := .code, text := \"theorem checkStep : step 1 = 2 := rfl\\n\", origins := #[⟨\"authored:///<editor>\", 16, 0⟩, ⟨\"authored:///<editor>\", 17, 0⟩] }",
+        "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing",
+        ""]
+      let mut hDocFocus := hDocEdited
+      for focusKey in #["A", "B", "A", "B"] do
+        hDocFocus ← IO.ofExcept <| (← (hDocFocus.change (mkFocusDoc focusKey)).toBaseIO).mapError toString
+        let fDiag ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocFocus.toDocument 60000 none).toBaseIO).mapError toString
+        check fDiag.diagnostics.isEmpty s!"focus-only A/B/A/B focus={focusKey} emitted diagnostics: [{fmtHDiags fDiag.diagnostics}]"
+        let hNatAB ← IO.ofExcept <| (← (hDocFocus.hover ⟨12, 14⟩ 60000).toBaseIO).mapError toString
+        let hRflAB ← IO.ofExcept <| (← (hDocFocus.hover ⟨16, 35⟩ 60000).toBaseIO).mapError toString
+        check (hNatAB.any (fun h => h.text.contains "Nat") && hRflAB.any (fun h => h.text.contains "rfl"))
+          s!"focus-only A/B/A/B live hover failed on focus={focusKey}: nat={repr (hNatAB.map (·.text))}, rfl={repr (hRflAB.map (·.text))}"
       -- Workspace switch A -> B -> undo back to A with identical prefix content:
-      -- `sessionId` in `ActiveOverlayIdentity` must reject workspace B's hover on workspace A's reused snapshot.
+      -- per-session opaque `AnalysisId` must reject workspace B's hover on workspace A's reused snapshot.
       let wsDirA := hoverRoot / "wsA"
       let wsDirB := hoverRoot / "wsB"
       IO.FS.createDir wsDirA
@@ -3656,7 +3881,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
           "  let req : Rosetta.Request := { key := VersoRosetta.requestKey \"ws-hover\" \"same\", context := \"ws-hover\", kind := .code, text := \"alpha\\n\", origins := #[⟨\"authored:///<editor>\", 17, 0⟩, ⟨\"authored:///<editor>\", 18, 0⟩] }",
           "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing"]
         else []) ++ [""])
-      let wsDoc1 ← IO.ofExcept <| (← (hDocEdited.change (mkWsDoc false)).toBaseIO).mapError toString
+      let wsDoc1 ← IO.ofExcept <| (← (hDocFocus.change (mkWsDoc false)).toBaseIO).mapError toString
       discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics wsDoc1.toDocument 60000 none).toBaseIO).mapError toString
       let wsHoverA ← IO.ofExcept <| (← (wsDoc1.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
       check (wsHoverA.any (fun h => h.text.contains "hover-from-wsA"))

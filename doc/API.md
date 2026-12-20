@@ -210,7 +210,7 @@ fields if host paths must not appear in JSON).
 | `queueFull` / `pendingFull` | Outbound or pending-request capacity exhausted |
 | `unsupported feature` | Required LSP feature unsupported |
 | `disconnected` | Transport EOF or retirement |
-| `protocol detail` | Malformed framing, JSON-RPC, feature data, or non-UTF-16 encoding |
+| `protocol detail` | Malformed framing, JSON-RPC, feature data, non-UTF-16 encoding, or server-reply outbound queue overflow |
 | `io cause` | Original `IO.Error` |
 | `server code message data?` | Valid server error response (does not poison transport) |
 | `documentCleanup uri version cause original?` | Scoped document release failed, retaining primary failure |
@@ -309,8 +309,11 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
     overlay path is stable, focused single-request queries, a 256-entry prefix
     cache, and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
-    overlay identity & generation) invalidated before every overlay mutation and
-    never inferred from a prefix cache hit alone.
+    process-unique `AnalysisId` & fresh publication `generation`) invalidated
+    before every overlay mutation and never inferred from a prefix cache hit
+    alone (reusing the same `AnalysisId` within a live session only across
+    identical focus-only prefixes when `providerCacheKey?` is `some _`, never
+    from composed overlay text alone).
   - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?` and
     `cancel?`, converting via `LiveAnalysisOptions.toAnalysisOptions` with
     `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`), so partial
