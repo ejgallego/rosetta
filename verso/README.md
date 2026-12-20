@@ -33,9 +33,10 @@ Hover `Nat`, `n`, `step`, `rfl`, or `myBox.val` (served on demand via
 `textDocument/hover`, including Lean top-level constants and tokenless provers
 such as `coq-lsp`, while `{lspRef}` remains eagerly queried and
 `LiveAnalysisOptions` keeps code-block elaboration free of speculative hover
-RPCs), or edit a definition to introduce a type error and undo it (note: after
-a cached undo, live hovers safely fall back until the next non-cached edit
-refreshes the active overlay). Live mode requires both
+RPCs), or edit a definition to introduce a type error and undo it (`Ctrl+Z` on
+an edited block re-syncs the warm prover via `didChange` so hovers recover
+immediately; deleting a trailing code block safely falls back on hover until the
+next code edit). Live mode requires both
 `set_option rosetta.live true` and `Elab.inServer = true` (batch `lake build`
 never spawns a prover). Complete each foreign command within a single `lspCode`
 block.

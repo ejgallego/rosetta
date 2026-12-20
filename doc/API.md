@@ -307,8 +307,12 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     uncontended/blocking slot serialization, keeping cancellable slot waits
     responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
-    overlay path is stable, focused single-request queries, a 256-entry prefix
-    cache, and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
+    overlay path is stable, focused single-request queries, a linear active-chain
+    prefix cache (`O(N)` over the current document chain—serving unchanged prose
+    edits with zero RPCs while evicting diverging branches on cache miss so
+    ordinary code edits and `Ctrl+Z` undos flow through normal `didChange` to the
+    warm server, and clearing the chain on uncached `providerCacheKey? := none`
+    analyses), and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
     process-unique `AnalysisId` & fresh publication `generation`) invalidated
     before every overlay mutation and never inferred from a prefix cache hit
     alone (reusing the same `AnalysisId` within a live session only across
@@ -320,12 +324,15 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     overrides such as `{ requestTimeoutMs? := some 2000 }` never re-enable
     speculative per-token code-block hover bursts. Explicit `{lspRef}` queries
     remain eager, while `textDocument/hover` is served on demand through a
-    chained LSP handler (covering Lean top-level constants, tokenless servers
-    such as `coq-lsp`, Rust, C++, and Isabelle; lock-free against elaboration,
-    preserving native/`CustomHover` results, bridging both LSP and edit
-    cancellation, and falling back safely to the underlying Lean/Verso hover on
-    overlay identity/generation mismatch, including cached undo until the next
-    non-cached edit refreshes the active overlay).
+    strictly read-only chained LSP handler (covering Lean top-level constants,
+    tokenless servers such as `coq-lsp`, Rust, C++, and Isabelle; lock-free
+    against elaboration, never mutating the warm overlay, preserving
+    native/`CustomHover` results, bridging both LSP and edit cancellation, and
+    falling back safely to the underlying Lean/Verso hover whenever the active
+    `AnalysisId`/generation does not match—such as after deleting a trailing
+    code block or undoing a cancelled mid-flight edit until the next edit
+    refreshes the overlay). Live providers execute as trusted in-process Lean
+    callbacks and must honor cooperative cancellation and prompt resolution.
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
     resets the accumulated prefix for `context` whenever `profile.languageId`
     changes (via `registerLiveContext` or dynamically in `resolve`) while

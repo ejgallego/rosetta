@@ -2299,8 +2299,58 @@ run_cmd do
             (← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll") == 2 do
           Lean.throwError m!"committed deferred prefix cache/AnalysisId mismatch (id={repr idCommitted}, active={repr actCommitted}, cacheSize={← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll"})"
       discard <| (actRollNoCache.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
-      -- (d) Module visibility: ordinary `import VersoRosetta` must NOT expose `AnalysisId`,
-      -- `liveSessionSlots`, `SessionSlot`, or `releaseSlot` under `Internal` or `SessionPrivate`.
+      -- (d) LiveChain active-chain eviction & uncached clearing:
+      -- prose replay hits with 0 runs, code edit evicts diverging branch so Ctrl+Z re-syncs
+      -- via normal didChange, and uncached (`none`) analysis clears any prior cached chain.
+      let chainRuns ← IO.mkRef 0
+      let chainKeyRef ← IO.mkRef (some "c1")
+      let mkChainCfg (ctx : String) : VersoRosetta.LiveContextConfig := {
+        resolve := do
+          let pk? ← chainKeyRef.get
+          let p := TestSupport.mockProfile ctx "mock" "ws_tag" mockLsp idDir
+            (onText? := some fun _ => chainRuns.modify (· + 1))
+          return (p, pk?) }
+      let runChainPass (baseEnv : Lean.Environment) (reqs : Array Rosetta.Request) :
+          Lean.Elab.Command.CommandElabM (Lean.Environment × Option Nat) := do
+        let act : Lean.Elab.Command.CommandElabM (Option Nat) := do
+          for r in reqs do
+            Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest r Lean.Syntax.missing
+          return VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-chain"
+        let (id?, st) ← (act.run idCmdCtx).run (Lean.Elab.Command.mkState baseEnv {} liveServerOpts)
+        return (st.env, id?)
+      let (_, stChainReg) ← ((VersoRosetta.registerLiveContext "id-chain" (mkChainCfg "id-chain") : Lean.Elab.Command.CommandElabM Unit).run idCmdCtx).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let reqA := mkIdReq "id-chain" "A" "alpha\n"
+      let reqB := mkIdReq "id-chain" "B" "beta\n"
+      let reqB' := mkIdReq "id-chain" "B" "beta2\n"
+      discard <| runChainPass stChainReg.env #[reqA, reqB]
+      unless (← chainRuns.get) == 2 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 2 do
+        Lean.throwError s!"initial LiveChain run/cache mismatch: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      -- Prose replay of identical chain hits with 0 extra runs.
+      discard <| runChainPass stChainReg.env #[reqA, reqB]
+      unless (← chainRuns.get) == 2 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 2 do
+        Lean.throwError s!"LiveChain prose replay re-ran prover: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      -- Edit B -> B': A hits (0 runs), [A, B'] misses and evicts [A, B] so cacheSize stays 2.
+      discard <| runChainPass stChainReg.env #[reqA, reqB']
+      unless (← chainRuns.get) == 3 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 2 do
+        Lean.throwError s!"LiveChain edit did not evict diverging branch: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      -- Ctrl+Z undo (B' -> B): A hits (0 runs), [A, B] misses (evicted!) and refreshes ActiveOverlay.
+      let (_, idUndo?) ← runChainPass stChainReg.env #[reqA, reqB]
+      let actUndo? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-chain"
+      unless (← chainRuns.get) == 4 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 2 &&
+          idUndo?.isSome && actUndo?.map (·.1) == idUndo? do
+        Lean.throwError m!"LiveChain Ctrl+Z undo did not re-sync ActiveOverlay: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}, id={repr idUndo?}, active={repr actUndo?}"
+      -- Uncached (`none`) analysis clears the prior chain so returning to `some "c1"` misses.
+      chainKeyRef.set none
+      discard <| runChainPass stChainReg.env #[reqA]
+      unless (← chainRuns.get) == 5 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 0 do
+        Lean.throwError s!"uncached analysis did not clear LiveChain: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      chainKeyRef.set (some "c1")
+      discard <| runChainPass stChainReg.env #[reqA]
+      unless (← chainRuns.get) == 6 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 1 do
+        Lean.throwError s!"return after uncached analysis hit stale chain: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      -- (e) Module visibility: ordinary `import VersoRosetta` must NOT expose `AnalysisId`,
+      -- `liveSessionSlots`, `SessionSlot`, `releaseSlot`, or `LiveChain` internals.
       for probe in #[
           "open VersoRosetta.Internal\nexample : AnalysisId := ⟨0⟩",
           "open VersoRosetta.Internal\n#check liveSessionSlots",
@@ -2309,7 +2359,10 @@ run_cmd do
           "open VersoRosetta.SessionPrivate\nexample : AnalysisId := ⟨0⟩",
           "open VersoRosetta.SessionPrivate\n#check liveSessionSlots",
           "open VersoRosetta.SessionPrivate\n#check SessionSlot",
-          "open VersoRosetta.SessionPrivate\n#check releaseSlot"] do
+          "open VersoRosetta.SessionPrivate\n#check releaseSlot",
+          "open VersoRosetta.SessionPrivate\n#check LiveChain",
+          "open VersoRosetta.SessionPrivate\n#check ChainEntry",
+          "open VersoRosetta.SessionPrivate\n#check ChainPartition"] do
         let (probeMsgs, _, _) ← elabOpts baseOpts probe
         unless probeMsgs.hasErrors do
           Lean.throwError m!"ordinary downstream consumer unexpectedly accessed private live session API:\n{probe}"
@@ -3106,6 +3159,92 @@ private def sanitizationChecks : IO Unit := do
       serialized.contains "see B.lean:7")
     s!"serialized sanitizeBundle leaked host path or lost sanitized text: {serialized}"
 
+private def runIncrementalDocLiveTests (hoverRoot : System.FilePath)
+    (initDoc : Rosetta.OwnedDocument) : IO Unit := do
+  let findLine (docText needle : String) : IO Nat := do
+    let rec go (i : Nat) : List String → IO Nat
+      | [] => throw (IO.userError s!"needle {repr needle} not found in #doc fixture")
+      | l :: ls => if l.contains needle then pure i else go (i + 1) ls
+    go 0 (docText.splitOn "\n")
+  let mkIncDoc (intro b2? : Option String) (trailing : String) : String :=
+    String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "import RosettaProverProfiles",
+      "open Verso Verso.Doc Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      s!"run_cmd VersoRosetta.registerLiveProfile \"e2e-inc-doc\" (Rosetta.ProverProfiles.leanProfile · \{",
+      s!"    client := \{ command := \"lean\", args := #[\"--server\"], root := {repr hoverRoot.toString}, timeoutMs := 60000 }",
+      "    document? := some \"_RosettaE2EIncDoc.lean\"",
+      "    preamble := \"open Nat\" })",
+      "#doc (Manual) \"Incremental Live Doc\" =>",
+      "",
+      intro.getD "Intro paragraph.",
+      "",
+      "```lspCode \"b1\" (context := \"e2e-inc-doc\")",
+      "def step (n : Nat) : Nat := succ n",
+      "```"] ++
+      (match b2? with
+      | some b2 => [
+        "",
+        "```lspCode \"b2\" (context := \"e2e-inc-doc\")",
+        b2,
+        "```"]
+      | none => []) ++ [
+      "",
+      trailing,
+      ""])
+  let stepDoc (doc : Rosetta.OwnedDocument) (text : String) (label : String) : IO Rosetta.OwnedDocument := do
+    let next ← IO.ofExcept <| (← (doc.change text).toBaseIO).mapError toString
+    let diag ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics next.toDocument 60000 none).toBaseIO).mapError toString
+    check diag.diagnostics.isEmpty
+      s!"#doc live E2E ({label}) emitted diagnostics: {repr (diag.diagnostics.map (·.message))}"
+    return next
+  let b2Orig := "theorem checkStep : step 1 = 2 := rfl"
+  let b2Edit := "theorem checkStep : step 2 = 3 := rfl"
+  -- (1) Initial `#doc`: both blocks serve live hovers.
+  let v1Text := mkIncDoc (some "Intro paragraph.") (some b2Orig) "Trailing paragraph."
+  let d1 ← stepDoc initDoc v1Text "initial"
+  let lB1 ← findLine v1Text "def step"
+  let lB2 ← findLine v1Text "theorem checkStep"
+  let h1Nat ← IO.ofExcept <| (← (d1.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
+  let h1Rfl ← IO.ofExcept <| (← (d1.hover ⟨lB2, 35⟩ 60000).toBaseIO).mapError toString
+  check (h1Nat.any (·.text.contains "Nat") && h1Rfl.any (·.text.contains "rfl"))
+    s!"#doc initial hovers failed: nat={repr (h1Nat.map (·.text))}, rfl={repr (h1Rfl.map (·.text))}"
+  -- (2) Prose edit above `b1`: LiveChain preserves both blocks & hovers cleanly.
+  let v2Text := mkIncDoc (some "Updated intro paragraph.") (some b2Orig) "Trailing paragraph."
+  let d2 ← stepDoc d1 v2Text "prose-above"
+  let h2Nat ← IO.ofExcept <| (← (d2.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
+  let h2Rfl ← IO.ofExcept <| (← (d2.hover ⟨lB2, 35⟩ 60000).toBaseIO).mapError toString
+  check (h2Nat.any (·.text.contains "Nat") && h2Rfl.any (·.text.contains "rfl"))
+    s!"#doc prose-above hovers failed: nat={repr (h2Nat.map (·.text))}, rfl={repr (h2Rfl.map (·.text))}"
+  -- (3) Code edit on `b2` followed by `Ctrl+Z` undo: LiveChain evicted old `[b1, b2]` on edit,
+  -- so undo goes through normal `didChange` and restores hovers immediately.
+  let v3Text := mkIncDoc (some "Updated intro paragraph.") (some b2Edit) "Trailing paragraph."
+  let d3 ← stepDoc d2 v3Text "edit-b2"
+  let h3Rfl ← IO.ofExcept <| (← (d3.hover ⟨lB2, 35⟩ 60000).toBaseIO).mapError toString
+  check (h3Rfl.any (·.text.contains "rfl"))
+    s!"#doc edited b2 hover failed: {repr (h3Rfl.map (·.text))}"
+  let d4 ← stepDoc d3 v2Text "undo-b2"
+  let h4Nat ← IO.ofExcept <| (← (d4.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
+  let h4Rfl ← IO.ofExcept <| (← (d4.hover ⟨lB2, 35⟩ 60000).toBaseIO).mapError toString
+  check (h4Nat.any (·.text.contains "Nat") && h4Rfl.any (·.text.contains "rfl"))
+    s!"#doc Ctrl+Z undo did not keep hovers live: nat={repr (h4Nat.map (·.text))}, rfl={repr (h4Rfl.map (·.text))}"
+  -- (4) Prose edit below `b2`: Lean reuses `b1` & `b2` snapshots directly; hovers remain live.
+  let v5Text := mkIncDoc (some "Updated intro paragraph.") (some b2Orig) "Updated trailing paragraph."
+  let d5 ← stepDoc d4 v5Text "prose-below"
+  let h5Nat ← IO.ofExcept <| (← (d5.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
+  let h5Rfl ← IO.ofExcept <| (← (d5.hover ⟨lB2, 35⟩ 60000).toBaseIO).mapError toString
+  check (h5Nat.any (·.text.contains "Nat") && h5Rfl.any (·.text.contains "rfl"))
+    s!"#doc prose-below hovers failed: nat={repr (h5Nat.map (·.text))}, rfl={repr (h5Rfl.map (·.text))}"
+  -- (5) Deleting trailing block `b2` while keeping trailing prose: Lean reuses `b1`'s snapshot
+  -- without calling Rosetta; read-only hover degrades safely instead of querying mismatched `[b1, b2]`.
+  let v6Text := mkIncDoc (some "Updated intro paragraph.") none "Updated trailing paragraph."
+  let d6 ← stepDoc d5 v6Text "delete-b2"
+  let h6Nat ← IO.ofExcept <| (← (d6.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
+  check (!(h6Nat.any (·.text.contains "Nat")))
+    s!"#doc trailing-block deletion queried mismatched [b1, b2] overlay: {repr (h6Nat.map (·.text))}"
+
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."
   validationChecks
@@ -3825,12 +3964,20 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       let hoverAfterUndo ← IO.ofExcept <| (← (hDocUndo.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
       check (!(hoverAfterUndo.any (fun h => h.text.contains "Nat")))
         s!"undo through prefix cache returned hover from mismatched active overlay: {repr (hoverAfterUndo.map (·.text))}"
-      -- Editing `b1` misses cache and publishes a fresh matching active overlay, restoring live hover.
+      -- Editing `b1` misses cache (evicting the prior branch) and publishes a fresh active overlay;
+      -- pressing `Ctrl+Z` back to `hvUndo` now also misses cache, runs normal `didChange`, and keeps hovers live.
       let hDocEdited ← IO.ofExcept <| (← (hDocUndo.change hvEdited).toBaseIO).mapError toString
       discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocEdited.toDocument 60000 none).toBaseIO).mapError toString
       let hoverAfterEdit ← IO.ofExcept <| (← (hDocEdited.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
       check (hoverAfterEdit.any (fun h => h.text.contains "Nat"))
         s!"live hover did not recover after cache-miss edit: {repr (hoverAfterEdit.map (·.text))}"
+      let hDocCtrlZ ← IO.ofExcept <| (← (hDocEdited.change hvUndo).toBaseIO).mapError toString
+      discard <| IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocCtrlZ.toDocument 60000 none).toBaseIO).mapError toString
+      let hoverAfterCtrlZ ← IO.ofExcept <| (← (hDocCtrlZ.hover ⟨26, 14⟩ 60000).toBaseIO).mapError toString
+      let hoverAfterCtrlZSucc ← IO.ofExcept <| (← (hDocCtrlZ.hover ⟨26, 29⟩ 60000).toBaseIO).mapError toString
+      check (hoverAfterCtrlZ.any (fun h => h.text.contains "Nat") &&
+          hoverAfterCtrlZSucc.any (fun h => h.text.contains "succ"))
+        s!"Ctrl+Z undo of edited block did not re-sync live hover: nat={repr (hoverAfterCtrlZ.map (·.text))}, succ={repr (hoverAfterCtrlZSucc.map (·.text))}"
       -- Alternating focus-only prefixes (A, B, A, B) on identical `(session, registrationId, providerKey,
       -- languageId, provenance, items)` share one `AnalysisId` so live hover stays valid across all passes.
       let mkFocusDoc (trailingFocusKey : String) : String := String.intercalate "\n" [
@@ -3860,7 +4007,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
         "    { key := VersoRosetta.requestKey \"e2e-focus-ab\" \"B\", context := \"e2e-focus-ab\", kind := .code, text := \"theorem checkStep : step 1 = 2 := rfl\\n\", origins := #[⟨\"authored:///<editor>\", 16, 0⟩, ⟨\"authored:///<editor>\", 17, 0⟩] }",
         "  Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing",
         ""]
-      let mut hDocFocus := hDocEdited
+      let mut hDocFocus := hDocCtrlZ
       for focusKey in #["A", "B", "A", "B"] do
         hDocFocus ← IO.ofExcept <| (← (hDocFocus.change (mkFocusDoc focusKey)).toBaseIO).mapError toString
         let fDiag ← IO.ofExcept <| (← (Rosetta.ProverProfiles.leanDiagnostics hDocFocus.toDocument 60000 none).toBaseIO).mapError toString
@@ -3921,6 +4068,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       let wsHoverUndo ← IO.ofExcept <| (← (wsDocUndo.hover ⟨17, 2⟩ 60000).toBaseIO).mapError toString
       check (!(wsHoverUndo.any (fun h => h.text.contains "hover-from-wsB")))
         s!"workspace undo returned stale hover from workspace B: {repr (wsHoverUndo.map (·.text))}"
+      runIncrementalDocLiveTests hoverRoot wsDocUndo
     finally
       let report ← hClient.close
       check report.complete s!"live hover LSP server close incomplete: {repr report.errors}"

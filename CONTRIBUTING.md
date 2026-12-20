@@ -34,6 +34,34 @@ There is no compatibility promise between revisions, including documented APIs
 and serialized data. Update affected tests, examples and migration notes with
 API changes. Preserve copyright and license notices.
 
+## Design principles
+
+- **One owner per mutable resource.** `Client` owns the prover process,
+  `DocumentSession` owns the warm overlay, live elaboration owns overlay writes,
+  and interactive LSP handlers (`hover`, `semanticTokens`) are read-only
+  consumers that degrade safely when current evidence is unavailable. Avoid
+  introducing a second writer for an existing mutable resource.
+- **Let each layer own its native state.** LSP servers own incremental buffer
+  state (`didChange`), Lake owns package graphs, and Lean/Verso own command
+  snapshots (`#doc`). Cache only to avoid redundant work over unchanged inputs
+  (matching the active document chain rather than retaining historical undo
+  branches that hide edits from the LSP server).
+- **Correctness before availability.** A missing hover (safe fallback) is
+  acceptable; evidence from the wrong document, workspace, language, version,
+  or prefix is not.
+- **Strict boundaries for untrusted data, explicit contracts for trusted Lean
+  code.** Harden wire framing/JSON, paths, and HTML/Markdown sanitization
+  adversarially. For in-process Lean callbacks (`resolve`, `overlay`,
+  `collectDiagnostics`), document and test cooperative cancellation and
+  promptness rather than building thread-abandonment pools.
+- **Prefer upstream lifecycle hooks over local inference.** When Rosetta would
+  have to infer Lean or Verso lifecycle transitions indirectly, prefer a small
+  upstream hook over heavy local reconciliation state.
+- **Review complexity against real user workflows.** Before adding a new lock,
+  background thread, or state pool, verify which real user workflow it unlocks,
+  what failure modes it introduces, and whether a narrower contract delivers
+  almost all the value.
+
 ## Pull request descriptions
 
 Use a concise, imperative Lean-style `type: summary` for PR titles and commit
