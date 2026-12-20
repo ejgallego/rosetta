@@ -336,7 +336,26 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
-    `.error msg`).
+    `.error msg`). Transactional directive expanders can wrap body elaboration
+    in `withDeferredLiveProjections (action : m (Option α))` (requiring
+    `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are
+    enabled) so nested `lspCode`, `lspRef`, and custom
+    `projectLivePendingRequest` calls skip unregistered contexts, capture the
+    active registration revision and originating `Core.Context.cancelTk?`,
+    enqueue in authored order, flush only when the outermost scope commits
+    (`some _`)—discarding still-queued entries superseded by an in-scope
+    `registerLiveContext` (even if same-language, while preserving
+    already-analyzed same-language prefixes from before the scope) and honoring
+    both originating and flush-time cancellation tokens—and discard without
+    starting a prover or polluting `livePrefixExt` on rollback (`none`) or any
+    exception during `action` (including `CoreM` resource limits and interrupts;
+    once outer flushing begins, earlier flushed LSP writes cannot roll back).
+    Because the queue is stored in a branch-local `EnvExtension` stack of
+    liveness-tracked frames, take any environment savepoint inside the active
+    transaction if code may restore it and project again before returning;
+    restoring a completed inner scope's savepoint skips dead frames to reach the
+    nearest enclosing live transaction (or runs directly once no live
+    transaction remains).
   - Close warm sessions explicitly via `closeLiveSession context` or
     `closeLiveSessions` (which detach existing pool entries before retiring
     them, so concurrent calls allocate a fresh slot). See
