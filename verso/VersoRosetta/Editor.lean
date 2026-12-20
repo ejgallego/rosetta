@@ -3,11 +3,15 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import Rosetta.Document
-import VersoRosetta.Sanitize
-import Verso.Hover
-import Verso.Doc.SemanticTokens
-import Verso.Doc.Lsp
+module
+
+public import Rosetta.Document
+public import VersoRosetta.Sanitize
+public import Verso.Hover
+public import Verso.Doc.SemanticTokens
+public import Verso.Doc.Lsp
+
+public section
 
 namespace VersoRosetta
 open Lean Lean.Elab Rosetta
