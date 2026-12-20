@@ -2308,6 +2308,7 @@ run_cmd do
           "open VersoRosetta.Internal\n#check releaseSlot",
           "open VersoRosetta.SessionPrivate\nexample : AnalysisId := ⟨0⟩",
           "open VersoRosetta.SessionPrivate\n#check liveSessionSlots",
+          "open VersoRosetta.SessionPrivate\n#check liveSessionPool",
           "open VersoRosetta.SessionPrivate\n#check SessionSlot",
           "open VersoRosetta.SessionPrivate\n#check releaseSlot",
           "open VersoRosetta.SessionPrivate\n#check PendingRestore",
@@ -3341,11 +3342,143 @@ private def runCachedUndoRecoveryTests (hoverRoot mockLsp dropCancelFlag : Syste
   check (h5uC.any (fun h => h.text.contains "hover:u5c" && !h.text.contains "u5a"))
     s!"fresh session after retiring unresponsive restore did not serve hover: {repr (h5uC.map (·.text))}"
   resetProbeFlags
+  -- (5c) Explicit bulk teardown (`closeLiveSessions`) must NOT hang on a restore worker stuck
+  -- in cancellation-insensitive Lean provider code, and must still close other live sessions
+  -- while reporting both sessions' `CloseReport`s.
+  let stallGate := hoverRoot / "stall_gate"
+  let teardownOut := hoverRoot / "teardown_bulk.txt"
+  let mkStallTeardownDoc (body1 body2 : String) (runTeardown : Bool) : String :=
+    String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      "run_cmd VersoRosetta.registerLiveProfile \"stuck-teardown\" (fun k => pure {",
+      "    key := k, languageId := \"mock-stall\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Stall.mock\",",
+      "    collectDiagnostics := fun doc _ => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 none",
+      "      let deadline := (← IO.monoMsNow) + 10000",
+      s!"      while (← System.FilePath.pathExists {repr stallGate.toString}) && (← IO.monoMsNow) < deadline do",
+      "        IO.sleep 20",
+      "      return { coverage := \"stall\", diagnostics := #[] } }) { restoreTimeoutMs? := some 250 }",
+      "run_cmd VersoRosetta.registerLiveProfile \"second-live\" (fun k => pure {",
+      "    key := k, languageId := \"mock-second\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"restore_probe\"], root := {repr hoverRoot.toString}, timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Second.mock\",",
+      "    collectDiagnostics := fun doc cancel? => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 cancel?",
+      "      return { coverage := \"second\", diagnostics := #[] } })",
+      "#docs (Genre.Manual) stallDoc \"Stall Teardown\" :=",
+      ":::::::",
+      "```lspCode \"b1\" (context := \"stuck-teardown\")",
+      body1,
+      "```",
+      "",
+      "```lspCode \"s1\" (context := \"second-live\")",
+      body2,
+      "```",
+      ":::::::"] ++
+      (if runTeardown then [
+        "run_cmd do",
+        "  let t0 ← IO.monoMsNow",
+        "  let reports ← VersoRosetta.closeLiveSessions",
+        "  let dt := (← IO.monoMsNow) - t0",
+        "  let summary := String.intercalate \",\" <| reports.toList.map fun (ctx, r) => s!\"{ctx}:{r.complete}\"",
+        s!"  IO.FS.writeFile {repr teardownOut.toString} s!\"\{dt}|\{summary}\""]
+      else []) ++ [""])
+  let pDoc5cDone ← try
+      rmIfExists stallGate
+      rmIfExists teardownOut
+      let stAText := mkStallTeardownDoc "stalla" "sec1" false
+      let stDocA ← stepChange pDoc5uC stAText
+      let stDocB ← stepChange stDocA (mkStallTeardownDoc "stallb" "sec1" false)
+      let stDocUndo ← stepChange stDocB stAText
+      let lStallA ← findLine stAText "stalla"
+      IO.FS.writeFile stallGate "1"
+      let hStall ← IO.ofExcept <| (← (stDocUndo.hover ⟨lStallA, 1⟩ 15000).toBaseIO).mapError toString
+      check (!(hStall.any (fun h => h.text.contains "hover:stalla")))
+        s!"stalled provider hover did not fall back on deadline: {repr (hStall.map (·.text))}"
+      -- Trigger bulk `closeLiveSessions` IMMEDIATELY while `stallGate` still blocks the abandoned worker!
+      let stDocClose ← stepChange stDocUndo (mkStallTeardownDoc "stalla" "sec1" true)
+      check (← TestSupport.waitForPath teardownOut 4000)
+        "bulk closeLiveSessions did not write teardown result while restore worker was stalled"
+      let raw ← IO.FS.readFile teardownOut
+      let parts := raw.splitOn "|"
+      let dt := (parts[0]?.bind String.toNat?).getD 99999
+      let summary := parts[1]?.getD ""
+      check (dt < 4000 && summary.contains "stuck-teardown:" && summary.contains "second-live:")
+        s!"bulk closeLiveSessions hung or omitted sessions: dt={dt}ms, summary={repr summary}"
+      pure stDocClose
+    finally
+      rmIfExists stallGate
+      rmIfExists teardownOut
+  -- (5d) Watchdog retirement must preserve incomplete `CloseReport` (`hold_stdio` -> `complete := false`)
+  -- so subsequent `closeLiveSession` returns `some report` with `complete == false` instead of `none`.
+  let holdRelease := hoverRoot / "hold_release"
+  let holdDone := hoverRoot / "hold_done"
+  let holdOut := hoverRoot / "hold_teardown.txt"
+  let mkHoldTeardownDoc (body : String) (runClose : Bool) : String :=
+    String.intercalate "\n" ([
+      "import VersoManual",
+      "import VersoRosetta",
+      "open Verso Verso.Doc Verso.Genre.Manual VersoRosetta Rosetta",
+      "set_option rosetta.live true",
+      "run_cmd VersoRosetta.registerLiveProfile \"hold-teardown\" (fun k => pure {",
+      "    key := k, languageId := \"mock-hold\",",
+      s!"    client := \{ command := \"python3\", args := #[{repr mockLsp.toString}, \"hold_stdio\"], root := {repr hoverRoot.toString}, env := #[(\"ROSETTA_HOLD\", some \"1\"), (\"ROSETTA_RELEASE\", some {repr holdRelease.toString}), (\"ROSETTA_DONE\", some {repr holdDone.toString})], timeoutMs := 15000 },",
+      "    overlay := Rosetta.AnalysisOverlay.static \"Hold.mock\",",
+      "    collectDiagnostics := fun doc _ => do",
+      "      discard <| doc.request \"textDocument/diagnostic\" (Lean.Json.mkObj [(\"textDocument\", Lean.Json.mkObj [(\"uri\", Lean.toJson doc.uri)])]) 15000 none",
+      "      let deadline := (← IO.monoMsNow) + 10000",
+      s!"      while (← System.FilePath.pathExists {repr stallGate.toString}) && (← IO.monoMsNow) < deadline do",
+      "        IO.sleep 20",
+      "      return { coverage := \"hold\", diagnostics := #[] } }) { restoreTimeoutMs? := some 250 }",
+      "#docs (Genre.Manual) holdDoc \"Hold Teardown\" :=",
+      ":::::::",
+      "```lspCode \"b1\" (context := \"hold-teardown\")",
+      body,
+      "```",
+      ":::::::"] ++
+      (if runClose then [
+        "run_cmd do",
+        "  let r? ← VersoRosetta.closeLiveSession \"hold-teardown\"",
+        "  let msg := match r? with | some r => s!\"some:{r.complete}\" | none => \"none\"",
+        s!"  IO.FS.writeFile {repr holdOut.toString} msg"]
+      else []) ++ [""])
+  let pDoc5dDone ← try
+      rmIfExists stallGate
+      rmIfExists holdRelease
+      rmIfExists holdDone
+      rmIfExists holdOut
+      let hAText := mkHoldTeardownDoc "holda" false
+      let hDocA ← stepChange pDoc5cDone hAText
+      let hDocB ← stepChange hDocA (mkHoldTeardownDoc "holdb" false)
+      let hDocUndo ← stepChange hDocB hAText
+      let lHoldA ← findLine hAText "holda"
+      IO.FS.writeFile stallGate "1"
+      discard <| IO.ofExcept <| (← (hDocUndo.hover ⟨lHoldA, 1⟩ 15000).toBaseIO).mapError toString
+      -- Wait past the 150ms watchdog grace period so the watchdog detaches the slot BEFORE `closeLiveSession`.
+      IO.sleep 300
+      let hDocClose ← stepChange hDocUndo (mkHoldTeardownDoc "holda" true)
+      check (← TestSupport.waitForPath holdOut 5000)
+        "closeLiveSession after watchdog retirement did not write result"
+      let holdRes ← IO.FS.readFile holdOut
+      check (holdRes == "some:false")
+        s!"watchdog-retired hold_stdio session lost incomplete CloseReport: got {repr holdRes}"
+      IO.FS.writeFile holdRelease "1"
+      check (← TestSupport.waitForPath holdDone 5000) "hold_stdio helper did not exit after release"
+      pure hDocClose
+    finally
+      IO.FS.writeFile holdRelease "1"
+      rmIfExists stallGate
+      rmIfExists holdOut
   -- (6) Undo restore racing next edit/directive commit: new edit cancels restore and stale never overwrites.
   let p6Opts := "{ restoreTimeoutMs? := some 5000 }"
   let p6r1Text := mkProbeDoc p6Opts [("b1", "r6a")]
   let p6r3Text := mkProbeDoc p6Opts [("b1", "r6c")]
-  let pDoc6r1 ← stepChange pDoc5uC p6r1Text
+  let pDoc6r1 ← stepChange pDoc5dDone p6r1Text
   let pDoc6r2 ← stepChange pDoc6r1 (mkProbeDoc p6Opts [("b1", "r6b")])
   let pDoc6Undo ← stepChange pDoc6r2 p6r1Text
   let lR61 ← findLine p6r1Text "r6a"

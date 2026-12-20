@@ -334,10 +334,12 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     acquisition (`tryAcquireSlot`) so elaboration always preempts restores,
     bounds waiter and readiness time with `restoreTimeoutMs?` (defaulting to
     `min 5000 client.timeoutMs`) independently of provider cancellation
-    compliance, retires and detaches the hung slot (closing its transport while
-    preserving single-writer ownership of the old slot) if an uncooperative
-    provider fails to unwind within a brief post-cancellation grace window so
-    subsequent elaboration proceeds on a fresh session without blocking,
+    compliance, retires and detaches the hung slot (closing its transport via a
+    shared teardown task while preserving single-writer ownership of the old
+    slot and retaining its `CloseReport` for `closeLiveSession` /
+    `closeLiveSessions`) if an uncooperative provider fails to unwind within a
+    brief post-cancellation grace window so subsequent elaboration and explicit
+    teardown proceed without blocking,
     cancels immediately on any waiter's `cancelledByEdit` or incoming
     elaboration/teardown (individual `$/cancelRequest` cancels only that waiter
     while keeping the bounded single-flight restore alive for remaining waiters

@@ -173,31 +173,38 @@ structure SessionSlot where
   inUse : Std.Mutex Bool
   released : Std.Condvar
   retired : IO.Ref Bool
+  abandonedClose : IO.Ref (Option (Task CloseReport))
   stateRef : IO.Ref (Option LiveSessionState)
   activeRef : IO.Ref (Option ActiveOverlay)
   restoreLock : Std.Mutex (Option PendingRestore)
 
-initialize liveSessionSlots : Std.Mutex (Std.HashMap String SessionSlot) ←
+structure LiveSlotPool where
+  slots : Std.HashMap String SessionSlot := {}
+  detachedCloses : Array (String × Task CloseReport) := #[]
+deriving Inhabited
+
+initialize liveSessionPool : Std.Mutex LiveSlotPool ←
   Std.Mutex.new {}
 
 def getSlot? (context : String) : BaseIO (Option SessionSlot) :=
-  liveSessionSlots.atomically do
-    return (← get)[context]?
+  liveSessionPool.atomically do
+    return (← get).slots[context]?
 
 def getOrCreateSlot (context : String) : BaseIO SessionSlot :=
-  liveSessionSlots.atomically do
-    let map ← get
-    if let some slot := map[context]? then
+  liveSessionPool.atomically do
+    let pool ← get
+    if let some slot := pool.slots[context]? then
       return slot
     let slot : SessionSlot := {
       slotId := ← allocGeneration
       inUse := ← Std.Mutex.new false
       released := ← Std.Condvar.new
       retired := ← IO.mkRef false
+      abandonedClose := ← IO.mkRef none
       stateRef := ← IO.mkRef none
       activeRef := ← IO.mkRef none
       restoreLock := ← Std.Mutex.new none }
-    set (map.insert context slot)
+    set { pool with slots := pool.slots.insert context slot }
     return slot
 
 def cancelPendingRestore (slot : SessionSlot) : BaseIO Unit := do
@@ -213,16 +220,38 @@ private def retireSlotFlag (slot : SessionSlot) : BaseIO Unit :=
     slot.retired.set true
     slot.released.notifyAll
 
-private def detachSlotIfSame (context : String) (slot : SessionSlot) : BaseIO Unit :=
-  liveSessionSlots.atomically do
-    let map ← get
-    if map[context]?.any (·.slotId == slot.slotId) then
-      set (map.erase context)
-
-private def retireAndDetachSlot (context : String) (slot : SessionSlot) : BaseIO Unit := do
-  retireSlotFlag slot
-  detachSlotIfSame context slot
+private def retireSlotAbandoned (slot : SessionSlot) (closeTask : Task CloseReport) :
+    BaseIO Unit := do
+  slot.inUse.atomically do
+    slot.retired.set true
+    if (← slot.abandonedClose.get).isNone then
+      slot.abandonedClose.set (some closeTask)
+    slot.released.notifyAll
   slot.activeRef.set none
+
+/-- Atomically detach `slot` from `liveSessionPool.slots` and record its shared
+`closeTask` in `detachedCloses` if (and only if) explicit teardown has not already
+detached `slot`. Prevents both losing and duplicating `CloseReport`s. -/
+private def detachAndRecordAbandoned (context : String) (slot : SessionSlot)
+    (closeTask : Task CloseReport) : BaseIO Unit :=
+  liveSessionPool.atomically do
+    let pool ← get
+    if pool.slots[context]?.any (·.slotId == slot.slotId) then
+      set ({
+        slots := pool.slots.erase context
+        detachedCloses := pool.detachedCloses.push (context, closeTask) } : LiveSlotPool)
+
+def mergeCloseReports? (reports : Array CloseReport) : Option CloseReport :=
+  if reports.isEmpty then none
+  else some <| (reports.extract 1 reports.size).foldl (init := reports[0]!) fun acc r =>
+    { reaped := acc.reaped && r.reaped
+      workers := {
+        reader := acc.workers.reader && r.workers.reader
+        writer := acc.workers.writer && r.workers.writer
+        stderr := acc.workers.stderr && r.workers.stderr
+        watchdog := acc.workers.watchdog && r.workers.watchdog }
+      forced := acc.forced || r.forced
+      errors := acc.errors ++ r.errors }
 
 def isAnyCancelled (coreCancels : Array IO.CancelToken)
     (userCancel? : Option Std.CancellationToken) : BaseIO Bool := do
@@ -286,15 +315,29 @@ def withSlotLock (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
 def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport) := do
   retireSlotFlag slot
   cancelPendingRestore slot
-  acquireSlotBlocking slot
-  try
-    slot.activeRef.set none
-    if let some state ← slot.stateRef.get then
-      slot.stateRef.set none
-      return some (← state.session.client.close)
+  -- Wait until either `slot.inUse` is released OR the restore watchdog abandons
+  -- `slot` with a shared `CloseReport` task, so explicit teardown never hangs on
+  -- a restore worker stuck in cancellation-insensitive provider code while still
+  -- preserving single-writer ownership of the old slot.
+  let abandoned? ← slot.inUse.atomicallyOnce slot.released
+      (do return !(← get) || (← slot.abandonedClose.get).isSome) do
+    if let some closeTask ← slot.abandonedClose.get then
+      return some closeTask
+    set true
     return none
-  finally
-    releaseSlot slot
+  match abandoned? with
+  | some closeTask =>
+    slot.activeRef.set none
+    return some (← IO.wait closeTask)
+  | none =>
+    try
+      slot.activeRef.set none
+      if let some state ← slot.stateRef.get then
+        slot.stateRef.set none
+        return some (← state.session.client.close)
+      return none
+    finally
+      releaseSlot slot
 
 def cacheInsert (state : LiveSessionState) (key : PrefixCacheKey) (value : CachedPrefix) :
     LiveSessionState :=
@@ -756,9 +799,10 @@ def restoreCachedOverlay (context : String) (snapEnv : Environment)
             while !(← doneRef.get) && (← IO.monoMsNow) < graceDeadline do
               IO.sleep 5
             if !(← doneRef.get) then
-              retireAndDetachSlot context slot
-              let _ ← BaseIO.asTask (prio := .dedicated) do
-                discard <| lockedState.session.client.close
+              let closeTask ← BaseIO.asTask (prio := .dedicated) do
+                lockedState.session.client.close
+              retireSlotAbandoned slot closeTask
+              detachAndRecordAbandoned context slot closeTask
         try
           let runRestore : EIO ClientError (Option ActiveOverlay) := do
             let checkCancel : EIO ClientError Unit := do
@@ -849,29 +893,39 @@ def registerLiveProfile {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
     (options : LiveAnalysisOptions := {}) : m Unit :=
   registerLiveContext context (LiveContextConfig.ofProfile (mkProfile context) options)
 
-/-- Close and retire the persistent live Rosetta session for `context`, if open,
-returning its `CloseReport` so teardown failures remain observable. Detaches the
-current slot from the pool before retiring it, so a concurrent call for `context`
-allocates a fresh slot rather than sharing the retiring session. -/
+/-- Close and retire the persistent live Rosetta session for `context`, if open
+(including any watchdog-retired hung session whose `CloseReport` has not yet been
+observed), returning its combined `CloseReport` so teardown failures remain
+observable. Detaches the current slot from the pool before retiring it, so a
+concurrent call for `context` allocates a fresh slot rather than sharing the
+retiring session. -/
 def closeLiveSession (context : String) : BaseIO (Option CloseReport) := do
-  let slot? ← SessionPrivate.liveSessionSlots.atomically do
-    let map ← get
-    let slot? := map[context]?
-    set (map.erase context)
-    return slot?
-  match slot? with
-  | some slot => SessionPrivate.retireAndCloseSlot slot
-  | none => return none
+  let (slot?, detached) ← SessionPrivate.liveSessionPool.atomically do
+    let pool ← get
+    let slot? := pool.slots[context]?
+    let (matching, rest) := pool.detachedCloses.partition (·.1 == context)
+    set ({ slots := pool.slots.erase context, detachedCloses := rest } : SessionPrivate.LiveSlotPool)
+    return (slot?, matching.map (·.2))
+  let mut reports : Array CloseReport := #[]
+  for closeTask in detached do
+    reports := reports.push (← IO.wait closeTask)
+  if let some slot := slot? then
+    if let some report ← SessionPrivate.retireAndCloseSlot slot then
+      reports := reports.push report
+  return SessionPrivate.mergeCloseReports? reports
 
 /-- Close and retire all persistent live Rosetta sessions currently registered in
-this process, returning each closed session's context name and `CloseReport`.
-Detaches existing slots before retiring them. -/
+this process (including any watchdog-retired hung sessions whose `CloseReport`s
+have not yet been observed), returning each closed session's context name and
+`CloseReport`. Detaches existing slots before retiring them. -/
 def closeLiveSessions : BaseIO (Array (String × CloseReport)) := do
-  let entries ← SessionPrivate.liveSessionSlots.atomically do
-    let map ← get
-    set ({} : Std.HashMap String SessionPrivate.SessionSlot)
-    return map.toArray
-  let mut reports := #[]
+  let (entries, detached) ← SessionPrivate.liveSessionPool.atomically do
+    let pool ← get
+    set ({} : SessionPrivate.LiveSlotPool)
+    return (pool.slots.toArray, pool.detachedCloses)
+  let mut reports : Array (String × CloseReport) := #[]
+  for (context, closeTask) in detached do
+    reports := reports.push (context, ← IO.wait closeTask)
   for (context, slot) in entries do
     if let some report ← SessionPrivate.retireAndCloseSlot slot then
       reports := reports.push (context, report)
