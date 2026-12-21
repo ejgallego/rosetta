@@ -2349,6 +2349,90 @@ run_cmd do
       discard <| runChainPass stChainReg.env #[reqA]
       unless (← chainRuns.get) == 6 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 1 do
         Lean.throwError s!"return after uncached analysis hit stale chain: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
+      -- (d2) Recoverable diagnostics failure after overlay mutation must trim the diverging
+      -- branch (or clear on uncached) immediately so returning to `alpha` re-analyzes and
+      -- restores a live `ActiveOverlay` (both keyed and uncached intermediate failures).
+      let failNextRef ← IO.mkRef false
+      let failKeyRef ← IO.mkRef (some "f1")
+      let failRuns ← IO.mkRef 0
+      let mkFailCfg : VersoRosetta.LiveContextConfig := {
+        resolve := do
+          let pk? ← failKeyRef.get
+          let p : Rosetta.ContextProfile := {
+            key := "id-fail-trim", languageId := "mock"
+            client := { command := "python3", args := #[mockLsp.toString, "ws_hover"], root := idDir.toString, timeoutMs := 15000 }
+            overlay := Rosetta.AnalysisOverlay.static "id-fail-trim.mock"
+            collectDiagnostics := fun _ _ => do
+              failRuns.modify (· + 1)
+              if ← failNextRef.get then
+                failNextRef.set false
+                throw <| Rosetta.ClientError.deadline "textDocument/diagnostic"
+              return { coverage := "fail-trim", diagnostics := #[] } }
+          return (p, pk?) }
+      let (_, stFailReg) ← ((VersoRosetta.registerLiveContext "id-fail-trim" mkFailCfg : Lean.Elab.Command.CommandElabM Unit).run idCmdCtx).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let runFailPass (reqs : Array Rosetta.Request) : Lean.Elab.Command.CommandElabM (Option Nat) := do
+        let act : Lean.Elab.Command.CommandElabM (Option Nat) := do
+          for r in reqs do
+            Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest r Lean.Syntax.missing
+          return VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-fail-trim"
+        let (id?, _) ← (act.run idCmdCtx).run (Lean.Elab.Command.mkState stFailReg.env {} liveServerOpts)
+        return id?
+      let fAlpha := mkIdReq "id-fail-trim" "k1" "alpha\n"
+      let fBeta := mkIdReq "id-fail-trim" "k1" "beta\n"
+      -- Keyed failure after syncOverlay: [alpha] -> failing [beta] -> undo [alpha].
+      let idFA1? ← runFailPass #[fAlpha]
+      unless (← failRuns.get) == 1 && (← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim") == 1 && idFA1?.isSome do
+        Lean.throwError "initial keyed fail-trim run failed"
+      failNextRef.set true
+      discard <| runFailPass #[fBeta]
+      unless (← failRuns.get) == 2 && (← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim") == 0 do
+        Lean.throwError s!"keyed diagnostics failure retained stale chain: runs={← failRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim"}"
+      let idFA2? ← runFailPass #[fAlpha]
+      let actFA2? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-fail-trim"
+      unless (← failRuns.get) == 3 && idFA2?.isSome && actFA2?.map (·.1) == idFA2? do
+        Lean.throwError m!"undo after keyed failure did not re-sync ActiveOverlay: runs={← failRuns.get}, id={repr idFA2?}, active={repr actFA2?}"
+      -- Uncached failure after syncOverlay: keyed [alpha] -> failing uncached [beta] -> undo keyed [alpha].
+      failKeyRef.set none
+      failNextRef.set true
+      discard <| runFailPass #[fBeta]
+      unless (← failRuns.get) == 4 && (← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim") == 0 do
+        Lean.throwError s!"uncached diagnostics failure retained stale chain: runs={← failRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim"}"
+      failKeyRef.set (some "f1")
+      let idFA3? ← runFailPass #[fAlpha]
+      let actFA3? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-fail-trim"
+      unless (← failRuns.get) == 5 && idFA3?.isSome && actFA3?.map (·.1) == idFA3? do
+        Lean.throwError m!"undo after uncached failure did not re-sync ActiveOverlay: runs={← failRuns.get}, id={repr idFA3?}, active={repr actFA3?}"
+      -- (d3) Long-document (>256 entries) active chain: 260 entries hit with 0 runs on prose replay,
+      -- and editing entry 126 retains 0..125 while evicting the old suffix 126..259.
+      let longRuns ← IO.mkRef 0
+      let mkLongCfg : VersoRosetta.LiveContextConfig :=
+        LiveContextConfig.ofProfile <| pure {
+          key := "id-long-chain", languageId := "mock"
+          client := { command := "python3", args := #[mockLsp.toString, "ws_hover"], root := idDir.toString, timeoutMs := 15000 }
+          overlay := Rosetta.AnalysisOverlay.static "id-long-chain.mock"
+          collectDiagnostics := fun _ _ => do
+            longRuns.modify (· + 1)
+            return { coverage := "long", diagnostics := #[] } }
+      let (_, stLongReg) ← ((VersoRosetta.registerLiveContext "id-long-chain" mkLongCfg : Lean.Elab.Command.CommandElabM Unit).run idCmdCtx).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let longReqs : Array Rosetta.Request := Array.ofFn (n := 260) fun i =>
+        mkIdReq "id-long-chain" s!"b{i.val}" s!"x{i.val}\n"
+      let runLongPass (reqs : Array Rosetta.Request) : Lean.Elab.Command.CommandElabM Unit := do
+        let act : Lean.Elab.Command.CommandElabM Unit := do
+          for r in reqs do
+            Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest r Lean.Syntax.missing
+        discard <| (act.run idCmdCtx).run (Lean.Elab.Command.mkState stLongReg.env {} liveServerOpts)
+      runLongPass longReqs
+      unless (← longRuns.get) == 260 && (← VersoRosetta.Internal.liveSessionCacheSize "id-long-chain") == 260 do
+        Lean.throwError s!"260-entry LiveChain initial build mismatch: runs={← longRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-long-chain"}"
+      runLongPass longReqs
+      unless (← longRuns.get) == 260 do
+        Lean.throwError s!"260-entry LiveChain prose replay missed cache (expected 260 runs, got {← longRuns.get})"
+      let editedPrefix := (longReqs.extract 0 126).push (mkIdReq "id-long-chain" "b126" "x126_edited\n")
+      runLongPass editedPrefix
+      unless (← longRuns.get) == 261 && (← VersoRosetta.Internal.liveSessionCacheSize "id-long-chain") == 127 do
+        Lean.throwError s!"260-entry LiveChain mid-edit did not retain 0..125 and evict suffix: runs={← longRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-long-chain"}"
       -- (e) Module visibility: ordinary `import VersoRosetta` must NOT expose `AnalysisId`,
       -- `liveSessionSlots`, `SessionSlot`, `releaseSlot`, or `LiveChain` internals.
       for probe in #[

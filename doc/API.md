@@ -307,12 +307,14 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     uncontended/blocking slot serialization, keeping cancellable slot waits
     responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
-    overlay path is stable, focused single-request queries, a linear active-chain
-    prefix cache (`O(N)` over the current document chain—serving unchanged prose
-    edits with zero RPCs while evicting diverging branches on cache miss so
-    ordinary code edits and `Ctrl+Z` undos flow through normal `didChange` to the
-    warm server, and clearing the chain on uncached `providerCacheKey? := none`
-    analyses), and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
+    overlay path is stable, focused single-request queries, an active-chain
+    prefix cache (`O(N)` retained prefix items across the current document
+    chain, with per-focus snapshots stored per distinct focus—serving unchanged
+    prose edits with zero RPCs and no 256-entry FIFO cliff while trimming
+    diverging branches before overlay mutation so ordinary code edits,
+    recoverable diagnostic failures, and `Ctrl+Z` undos flow through normal
+    `didChange` to the warm server, and clearing the chain before uncached
+    `providerCacheKey? := none` analyses), and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
     process-unique `AnalysisId` & fresh publication `generation`) invalidated
     before every overlay mutation and never inferred from a prefix cache hit
     alone (reusing the same `AnalysisId` within a live session only across

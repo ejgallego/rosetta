@@ -70,7 +70,7 @@ structure PrefixItem where
   key : String
   kind : RequestKind
   text : String
-deriving BEq, Hashable, Inhabited
+deriving BEq, Inhabited
 
 structure ActiveOverlay where
   analysisId : AnalysisId
@@ -139,11 +139,13 @@ structure ChainEntry where
   focuses : Std.HashMap String CachedPrefix := {}
 deriving Inhabited
 
-/-- Linear `O(N)` active-document prefix chain for one live session.
-Preserves `0`-RPC prose edits over unchanged prefixes and focus-only passes
-(`A, B, A, B`), while evicting diverging historical branches on cache miss so
-ordinary code edits and `Ctrl+Z` undos flow through normal `didChange` to the
-warm LSP server. -/
+/-- Active-document prefix chain for one live session (`O(N)` retained
+`PrefixItem`s, with per-`focusKey` snapshots and generated diagnostics stored
+per distinct focus at each prefix). Preserves `0`-RPC prose edits over unchanged
+prefixes (with no 256-entry FIFO cliff) and focus-only passes (`A, B, A, B`),
+while evicting diverging historical branches before overlay mutation so ordinary
+code edits and `Ctrl+Z` undos flow through normal `didChange` to the warm LSP
+server. -/
 structure LiveChain where
   partition : ChainPartition
   entries : Array ChainEntry := #[]
@@ -275,23 +277,36 @@ def LiveChain.findPrefixAnalysisId? (chain : LiveChain) (partition : ChainPartit
 def LiveChain.cachedSnapshotCount (chain : LiveChain) : Nat :=
   chain.entries.foldl (init := 0) fun acc e => acc + e.focuses.size
 
+/-- Trim `chain?` to its longest common prefix with `items` under `partition?`,
+returning `none` when `partition?` is `none` (uncached analysis), the partition
+changed, or no common prefix remains. Called before mutating the overlay so
+recoverable failures or cancellations after `syncOverlay` never leave stale
+branches cached. -/
+def LiveChain.trimForMutation (chain? : Option LiveChain) (partition? : Option ChainPartition)
+    (items : Array PrefixItem) : Option LiveChain :=
+  match partition?, chain? with
+  | some partition, some chain =>
+    if chain.partition == partition then
+      let limit := min chain.entries.size items.size
+      let commonLen := Id.run do
+        let mut i := 0
+        while i < limit && chain.entries[i]!.item == items[i]! do
+          i := i + 1
+        return i
+      if commonLen == 0 then none
+      else some { chain with entries := chain.entries.extract 0 commonLen }
+    else none
+  | _, _ => none
+
 def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) (focusKey : String) (entry : CachedPrefix) :
     Option LiveChain :=
   if items.isEmpty then none
   else
     let k := items.size
-    let baseEntries : Array ChainEntry := match chain? with
-      | some chain =>
-        if chain.partition == partition then
-          let limit := min chain.entries.size k
-          let commonLen := Id.run do
-            let mut i := 0
-            while i < limit && chain.entries[i]!.item == items[i]! do
-              i := i + 1
-            return i
-          chain.entries.extract 0 commonLen
-        else #[]
+    let baseEntries : Array ChainEntry :=
+      match LiveChain.trimForMutation chain? (some partition) items with
+      | some trimmed => trimmed.entries
       | none => #[]
     let entries := Id.run do
       let mut out := baseEntries
@@ -485,12 +500,18 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
               checkCancelledSlow
               startFreshState registered.registrationId profile cancel?
           slot.stateRef.set (some state)
-          let runOnce (s : LiveSessionState) : EIO ClientError (Bundle × Option ActiveAnalysis) := do
-            -- Invalidate the published active overlay before mutating the overlay session.
+          let runOnce (s : LiveSessionState) : EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+            -- Invalidate the published active overlay and trim any diverging/uncached
+            -- chain suffix before mutating the overlay session, so a recoverable
+            -- failure or cancellation after `syncOverlay` never leaves stale history cached.
             slot.activeRef.set none
-            s.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
+            let trimmed : LiveSessionState := {
+              s with chain? := LiveChain.trimForMutation s.chain? partition? items }
+            slot.stateRef.set (some trimmed)
+            let res ← trimmed.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
+            return (res, trimmed)
           let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
-            | .ok res => pure (res, state)
+            | .ok res => pure res
             | .error err =>
               let alive ← state.session.client.isAlive
               if !alive || isRestartableError err then
@@ -500,7 +521,7 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
                   let restarted ← startFreshState registered.registrationId profile cancel?
                   slot.stateRef.set (some restarted)
                   match ← (runOnce restarted).toBaseIO with
-                  | .ok res => pure (res, restarted)
+                  | .ok res => pure res
                   | .error retryErr =>
                     if !(← restarted.session.client.isAlive) then
                       liftClient <| closeSlotState slot restarted (some retryErr)
