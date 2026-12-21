@@ -124,13 +124,15 @@ and `kill`), with no Linux `/proc` scanning:
     `maxQueriesPerCodeBlock` and `includeDefinitions`), `LiveContextConfig`,
     `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
     `projectLivePendingRequest`, `withDeferredLiveProjections`,
-    `closeLiveSession`, `closeLiveSessions`, and a chained on-demand
-    `textDocument/hover` handler backed by explicitly published `ActiveAnalysis`
-    overlays keyed by opaque process-unique `AnalysisId` + fresh publication
-    `generation` (with `Std.Condvar` slot locking, single 256-entry prefix
-    caching, language-isolated prefix resets, startup-error latching, and safe
-    fallback to the underlying Lean/Verso hover when the active `AnalysisId`
-    mismatches, such as after a cached undo).
+    `closeLiveSession`, `closeLiveSessions`, and a strictly read-only chained
+    on-demand `textDocument/hover` handler backed by explicitly published
+    `ActiveAnalysis` overlays keyed by opaque process-unique `AnalysisId` +
+    fresh publication `generation` (with `Std.Condvar` slot locking, linear
+    active-chain prefix caching that evicts diverging branches on miss so
+    ordinary code edits and `Ctrl+Z` undos flow through normal `didChange`,
+    language-isolated prefix resets, startup-error latching, and safe fallback
+    to the underlying Lean/Verso hover when the active `AnalysisId` mismatches,
+    such as after deleting a trailing code block).
   - `projectLiveRequest` and `projectLivePendingRequest` accept an optional
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,

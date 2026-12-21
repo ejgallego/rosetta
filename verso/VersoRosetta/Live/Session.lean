@@ -70,7 +70,7 @@ structure PrefixItem where
   key : String
   kind : RequestKind
   text : String
-deriving BEq, Hashable
+deriving BEq, Inhabited
 
 structure ActiveOverlay where
   analysisId : AnalysisId
@@ -120,13 +120,11 @@ initialize liveContextsExt : EnvExtension (Std.HashMap String RegisteredLiveCont
 initialize livePrefixExt : EnvExtension (Std.HashMap String LivePrefixState) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
-structure PrefixCacheKey where
+structure ChainPartition where
   providerKey : String
   languageId : String
   provenance : String
-  focusKey : String
-  items : Array PrefixItem
-deriving BEq, Hashable, Inhabited
+deriving BEq, Inhabited
 
 structure CachedPrefix where
   analysisId : AnalysisId
@@ -134,7 +132,24 @@ structure CachedPrefix where
   generatedErrors : Array Lsp.Diagnostic
 deriving Inhabited
 
-def maxPrefixCacheEntries : Nat := 256
+structure ChainEntry where
+  item : PrefixItem
+  analysisId? : Option AnalysisId := none
+  /-- Cached snapshots for the prefix ending at this entry, keyed by `focusKey`. -/
+  focuses : Std.HashMap String CachedPrefix := {}
+deriving Inhabited
+
+/-- Active-document prefix chain for one live session (`O(N)` retained
+`PrefixItem`s, with per-`focusKey` snapshots and generated diagnostics stored
+per distinct focus at each prefix). Preserves `0`-RPC prose edits over unchanged
+prefixes (with no 256-entry FIFO cliff) and focus-only passes (`A, B, A, B`),
+while evicting diverging historical branches before overlay mutation so ordinary
+code edits and `Ctrl+Z` undos flow through normal `didChange` to the warm LSP
+server. -/
+structure LiveChain where
+  partition : ChainPartition
+  entries : Array ChainEntry := #[]
+deriving Inhabited
 
 def defaultLiveHoverTimeoutMs : Nat := 2000
 
@@ -142,8 +157,7 @@ structure LiveSessionState where
   sessionId : Nat
   registrationId : Nat
   session : DocumentSession
-  cache : Std.HashMap PrefixCacheKey CachedPrefix := {}
-  cacheOrder : Array PrefixCacheKey := #[]
+  chain? : Option LiveChain := none
 
 structure SessionSlot where
   inUse : Std.Mutex Bool
@@ -231,34 +245,81 @@ def retireAndCloseSlot (slot : SessionSlot) : BaseIO (Option CloseReport) := do
   finally
     releaseSlot slot
 
-def cacheInsert (state : LiveSessionState) (key : PrefixCacheKey) (value : CachedPrefix) :
-    LiveSessionState :=
-  if state.cache.contains key then
-    { state with cache := state.cache.insert key value }
-  else if state.cacheOrder.size ≥ maxPrefixCacheEntries then
-    let evicted := state.cacheOrder[0]!
-    let order := (state.cacheOrder.extract 1 state.cacheOrder.size).push key
-    let cache := (state.cache.erase evicted).insert key value
-    { state with cache, cacheOrder := order }
-  else
-    { state with cache := state.cache.insert key value, cacheOrder := state.cacheOrder.push key }
+private def LiveChain.prefixMatches (chain : LiveChain) (partition : ChainPartition)
+    (items : Array PrefixItem) : Bool :=
+  if items.isEmpty || chain.partition != partition || items.size > chain.entries.size then
+    false
+  else Id.run do
+    for i in [:items.size] do
+      if chain.entries[i]!.item != items[i]! then
+        return false
+    return true
 
-/-- Within the same live session (`state`, wiped on restart, close, or
-`registrationId` change) and only when `providerCacheKey?` is `some providerKey`,
-reuse the existing `AnalysisId` if `state.cache` already covers the exact
-structural prefix `(providerKey, languageId, provenance, items)` (differing only
-in `focusKey`). Preserves live hover across identical focus-only passes
-(`A, B, A, B`) while never reusing an `AnalysisId` on composed text alone. -/
-def findPrefixAnalysisId? (state : LiveSessionState)
-    (providerKey languageId provenance : String) (items : Array PrefixItem) :
-    Option AnalysisId := Id.run do
-  for (key, entry) in state.cache do
-    if key.providerKey == providerKey &&
-        key.languageId == languageId &&
-        key.provenance == provenance &&
-        key.items == items then
-      return some entry.analysisId
-  return none
+def LiveChain.lookup? (chain : LiveChain) (partition : ChainPartition)
+    (items : Array PrefixItem) (focusKey : String) : Option CachedPrefix :=
+  if chain.prefixMatches partition items then
+    chain.entries[items.size - 1]!.focuses[focusKey]?
+  else none
+
+/-- Within the same live session (`chain`, wiped on restart, close,
+`registrationId` change, or uncached analysis) and only when `providerCacheKey?`
+is `some providerKey`, reuse the existing `AnalysisId` if the active chain
+already covers the exact structural prefix `(providerKey, languageId, provenance,
+items)` (differing only in `focusKey`). Preserves live hover across identical
+focus-only passes (`A, B, A, B`) while never reusing an `AnalysisId` on composed
+text alone. -/
+def LiveChain.findPrefixAnalysisId? (chain : LiveChain) (partition : ChainPartition)
+    (items : Array PrefixItem) : Option AnalysisId :=
+  if chain.prefixMatches partition items then
+    chain.entries[items.size - 1]!.analysisId?
+  else none
+
+def LiveChain.cachedSnapshotCount (chain : LiveChain) : Nat :=
+  chain.entries.foldl (init := 0) fun acc e => acc + e.focuses.size
+
+/-- Trim `chain?` to its longest common prefix with `items` under `partition?`,
+returning `none` when `partition?` is `none` (uncached analysis), the partition
+changed, or no common prefix remains. Called before mutating the overlay so
+recoverable failures or cancellations after `syncOverlay` never leave stale
+branches cached. -/
+def LiveChain.trimForMutation (chain? : Option LiveChain) (partition? : Option ChainPartition)
+    (items : Array PrefixItem) : Option LiveChain :=
+  match partition?, chain? with
+  | some partition, some chain =>
+    if chain.partition == partition then
+      let limit := min chain.entries.size items.size
+      let commonLen := Id.run do
+        let mut i := 0
+        while i < limit && chain.entries[i]!.item == items[i]! do
+          i := i + 1
+        return i
+      if commonLen == 0 then none
+      else some { chain with entries := chain.entries.extract 0 commonLen }
+    else none
+  | _, _ => none
+
+def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
+    (items : Array PrefixItem) (focusKey : String) (entry : CachedPrefix) :
+    Option LiveChain :=
+  if items.isEmpty then none
+  else
+    let k := items.size
+    let baseEntries : Array ChainEntry :=
+      match LiveChain.trimForMutation chain? (some partition) items with
+      | some trimmed => trimmed.entries
+      | none => #[]
+    let entries := Id.run do
+      let mut out := baseEntries
+      for i in [baseEntries.size : k] do
+        out := out.push { item := items[i]! }
+      let lastIdx := k - 1
+      let prev := out[lastIdx]!
+      let updatedLast : ChainEntry := {
+        prev with
+        analysisId? := some entry.analysisId
+        focuses := prev.focuses.insert focusKey entry }
+      return out.set! lastIdx updatedLast
+    some { partition, entries }
 
 structure PostAdmissionError where
   err : ClientError
@@ -387,20 +448,18 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
         let liftClient {α} (act : EIO ClientError α) : EIO PostAdmissionError α :=
           act.adapt PostAdmissionError.ofClientError
         let items := requests.map fun r => ⟨r.key, r.kind, r.text⟩
-        let cacheKey? : Option PrefixCacheKey := providerCacheKey?.map fun providerKey => {
+        let partition? : Option ChainPartition := providerCacheKey?.map fun providerKey => {
           providerKey
           languageId := profile.languageId
-          provenance
-          focusKey := request.key
-          items }
+          provenance }
         let existing? ← slot.stateRef.get
         let reusable? ← match existing? with
           | some existing =>
             if (← existing.session.client.isAlive) && (← liftClient <| existing.session.client.matchesConfig profile.client) then
               if existing.registrationId == registered.registrationId then
                 checkCancelledPost
-                if let some cacheKey := cacheKey? then
-                  if let some hit := existing.cache[cacheKey]? then
+                if let (some partition, some chain) := (partition?, existing.chain?) then
+                  if let some hit := chain.lookup? partition items request.key then
                     -- Never establish active overlay identity from a cache hit alone:
                     -- `slot.activeRef` retains the last actually analyzed overlay.
                     return hit
@@ -408,8 +467,7 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
               else
                 pure (some { existing with
                   registrationId := registered.registrationId
-                  cache := {}
-                  cacheOrder := #[] })
+                  chain? := none })
             else
               pure none
           | none => pure none
@@ -442,12 +500,18 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
               checkCancelledSlow
               startFreshState registered.registrationId profile cancel?
           slot.stateRef.set (some state)
-          let runOnce (s : LiveSessionState) : EIO ClientError (Bundle × Option ActiveAnalysis) := do
-            -- Invalidate the published active overlay before mutating the overlay session.
+          let runOnce (s : LiveSessionState) : EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+            -- Invalidate the published active overlay and trim any diverging/uncached
+            -- chain suffix before mutating the overlay session, so a recoverable
+            -- failure or cancellation after `syncOverlay` never leaves stale history cached.
             slot.activeRef.set none
-            s.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
+            let trimmed : LiveSessionState := {
+              s with chain? := LiveChain.trimForMutation s.chain? partition? items }
+            slot.stateRef.set (some trimmed)
+            let res ← trimmed.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
+            return (res, trimmed)
           let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
-            | .ok res => pure (res, state)
+            | .ok res => pure res
             | .error err =>
               let alive ← state.session.client.isAlive
               if !alive || isRestartableError err then
@@ -457,7 +521,7 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
                   let restarted ← startFreshState registered.registrationId profile cancel?
                   slot.stateRef.set (some restarted)
                   match ← (runOnce restarted).toBaseIO with
-                  | .ok res => pure (res, restarted)
+                  | .ok res => pure res
                   | .error retryErr =>
                     if !(← restarted.session.client.isAlive) then
                       liftClient <| closeSlotState slot restarted (some retryErr)
@@ -467,13 +531,12 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
               else
                 throw <| PostAdmissionError.ofClientError err
           checkCancelledSlow
-          let analysisId ← match cacheKey? with
-            | some cacheKey =>
-              match findPrefixAnalysisId? activeState cacheKey.providerKey cacheKey.languageId
-                  cacheKey.provenance cacheKey.items with
+          let analysisId ← match partition?, activeState.chain? with
+            | some partition, some chain =>
+              match chain.findPrefixAnalysisId? partition items with
               | some existingId => pure existingId
               | none => allocAnalysisId
-            | none => allocAnalysisId
+            | _, _ => allocAnalysisId
           if let some analysis := active? then
             let generation ← allocGeneration
             let hoverTimeoutMs := options.requestTimeoutMs?.getD
@@ -486,9 +549,13 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
             analysisId
             snapshot? := bundle.requests.find? (·.key == request.key)
             generatedErrors }
-          let updated := match cacheKey? with
-            | some cacheKey => cacheInsert activeState cacheKey entry
-            | none => activeState
+          let updated : LiveSessionState := match partition? with
+            | some partition =>
+              { activeState with
+                chain? := LiveChain.record activeState.chain? partition items request.key entry }
+            | none =>
+              -- Uncached analysis mutated the overlay; clear any prior cached chain.
+              { activeState with chain? := none }
           slot.stateRef.set (some updated)
           return entry
       match ← postAdmission.toBaseIO with
@@ -566,11 +633,11 @@ def livePrefixAnalysisId? (env : Environment) (context : String) : Option Nat :=
   ((SessionPrivate.livePrefixExt.getState env)[context]? >>=
     SessionPrivate.LivePrefixState.activeAnalysisId?).map (·.id)
 
-/-- Read-only test probe returning the current prefix cache entry count for `context`. -/
+/-- Read-only test probe returning the current cached snapshot count for `context`. -/
 def liveSessionCacheSize (context : String) : BaseIO Nat := do
   let some slot ← SessionPrivate.getSlot? context | return 0
   let some state ← slot.stateRef.get | return 0
-  return state.cache.size
+  return state.chain?.map SessionPrivate.LiveChain.cachedSnapshotCount |>.getD 0
 
 /-- Read-only test probe returning `(analysisId, generation)` of the published `ActiveOverlay`, if any. -/
 def liveActiveOverlayIds? (context : String) : BaseIO (Option (Nat × Nat)) := do
