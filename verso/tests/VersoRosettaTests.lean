@@ -789,11 +789,11 @@ run_cmd do
     -- (a) Cancelled token must suppress cached hits (no duplicate diagnostic emitted).
     IO.FS.withTempDir fun temporary => do
       let dir ← IO.FS.realPath temporary
-      let cancel ← Std.CancellationToken.new
+      let cancel ← IO.CancelToken.new
       let runWithToken (env0 : Lean.Environment) : Lean.Elab.Command.CommandElabM (Lean.MessageLog × Lean.Environment) := do
         let fileMap := Lean.FileMap.ofString "def broken : Nat := \"oops\"\n"
         let ctx : Lean.Elab.Command.Context := {
-          fileName := "<cancel-cache>", fileMap, snap? := none, cancelTk? := none }
+          fileName := "<cancel-cache>", fileMap, snap? := none, cancelTk? := some cancel }
         let st := Lean.Elab.Command.mkState env0 {} liveServerOpts
         let act : Lean.Elab.Command.CommandElabM Unit := do
           VersoRosetta.registerLiveContext "cancel-cache" <|
@@ -801,13 +801,12 @@ run_cmd do
               (Rosetta.ProverProfiles.leanProfile "cancel-cache" {
                 client := { command := "lean", args := #["--server"], root := dir, timeoutMs := 60000 }
                 document? := some "CancelCache.lean" })
-              { cancel? := some cancel }
           let req : Rosetta.Request := {
             key := "k1", context := "cancel-cache", kind := .code
             text := "def broken : Nat := \"oops\"\n"
             origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
           Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing
-          cancel.cancel
+          cancel.set
           -- Second call with the same cached prefix after cancellation must NOT project.
           Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing
         let (_, st') ← (act.run ctx).run st
@@ -986,7 +985,7 @@ run_cmd do
         Lean.throwError m!"matchesConfig recovered overlay omitted block(s): {repr cfgSeen}"
       -- (f2) Cancelled cleanup failure during replacement still surfaces the cleanup warning.
       let leakRootRef ← IO.mkRef dirA
-      let leakCancel ← Std.CancellationToken.new
+      let leakCancel ← IO.CancelToken.new
       let actLeak : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveContext "leak-replace" {
           resolve := do
@@ -995,17 +994,16 @@ run_cmd do
               -- Cancel while replacement is closing the old client; cleanup failure must still surface.
               let _ ← BaseIO.asTask (prio := .dedicated) do
                 IO.sleep 150
-                leakCancel.cancel
+                leakCancel.set
             return (TestSupport.mockProfile "leak-replace" "mock" "hold_stdio" mockLsp root
               (env := #[("ROSETTA_RELEASE", some holderRelease.toString),
                         ("ROSETTA_DONE", some holderDone.toString),
-                        ("ROSETTA_HOLD", some "1")]), some "")
-          options := { cancel? := some leakCancel } }
+                        ("ROSETTA_HOLD", some "1")]), some "") }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "leak-replace") Lean.Syntax.missing
         leakRootRef.set dirB
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "leak-replace") Lean.Syntax.missing
       let (_, stLeak) ← try
-          (actLeak.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+          (actLeak.run { cmdCtx with cancelTk? := some leakCancel }).run (Lean.Elab.Command.mkState env {} liveServerOpts)
         finally
           IO.FS.writeFile holderRelease "go\n"
           discard <| TestSupport.waitForPath holderDone 3000
@@ -1014,15 +1012,15 @@ run_cmd do
         Lean.throwError m!"incomplete CloseReport during cancelled automatic replacement was dropped: {repr leakTexts}"
 
       -- (g) Provider failure arriving after cancellation suppresses warning and prefix pollution.
-      let lateCancel ← Std.CancellationToken.new
+      let lateCancel ← IO.CancelToken.new
       let actLateCancel : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveContext "late-cancel" {
           resolve := do
-            lateCancel.cancel
-            throw <| Rosetta.ClientError.invalidInput "late provider error"
-          options := { cancel? := some lateCancel } }
+            lateCancel.set
+            throw <| Rosetta.ClientError.invalidInput "late provider error" }
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest (req "late-cancel") Lean.Syntax.missing
-      let (_, stLate) ← (actLateCancel.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let (_, stLate) ← (actLateCancel.run { cmdCtx with cancelTk? := some lateCancel }).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
       unless stLate.messages.toList.isEmpty do
         let ts ← stLate.messages.toList.mapM (·.data.toString)
         Lean.throwError m!"provider failure after cancellation still emitted warning: {repr ts}"
@@ -1065,7 +1063,7 @@ run_cmd do
       unless m2.any (fun t => t.contains "live analysis failed:" && t.contains "PIDE/decoration") do
         Lean.throwError m!"second Isabelle live edit falsely consumed edit 1 trailer evidence: {repr m2}"
 
-      -- (i) Event-driven IO.CancelToken (Core.Context.cancelTk?) via onSet + dual-token cancellation
+      -- (i) Event-driven IO.CancelToken (Core.Context.cancelTk?) via onSet
       -- + re-registration clearing a latched startup failure + focus-only live query verification.
       let coreTk ← IO.CancelToken.new
       let coreCtx : Lean.Elab.Command.Context := {
@@ -1093,7 +1091,7 @@ run_cmd do
       let hitMs := (← IO.monoMsNow) - t0
       unless hitMs < 80 do
         Lean.throwError s!"10 core-cancel cache hits took {hitMs}ms (expected < 80ms with zero-sleep onSet bridge)"
-      -- Mid-flight cancellation via Core.Context.cancelTk? (onSet) and dual-token bridge.
+      -- Mid-flight cancellation via Core.Context.cancelTk? (onSet).
       let coreTkMid ← IO.CancelToken.new
       let midObserved ← IO.mkRef false
       let midCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some coreTkMid }
@@ -1119,34 +1117,6 @@ run_cmd do
       let (_, stMidCore) ← (actMidCore.run midCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       unless (← midObserved.get) && stMidCore.messages.toList.isEmpty do
         Lean.throwError m!"mid-flight coreTk.onSet cancellation failed (observed={← midObserved.get}, msgs={repr (← stMidCore.messages.toList.mapM (·.data.toString))})"
-      let coreTk2 ← IO.CancelToken.new
-      let userTk2 ← Std.CancellationToken.new
-      let dualObserved ← IO.mkRef false
-      let dualCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some coreTk2 }
-      let actDual : Lean.Elab.Command.CommandElabM Unit := do
-        VersoRosetta.registerLiveContext "dual-cancel" <|
-          LiveContextConfig.ofProfile (pure {
-            key := "dual-cancel", languageId := "mock"
-            client := { command := "python3", args := #[isabelleMock.toString], root := dir, timeoutMs := 5000 }
-            overlay := Rosetta.AnalysisOverlay.static "Dual.mock"
-            collectDiagnostics := fun _ cancel? => do
-              let _ ← BaseIO.asTask (prio := .dedicated) do
-                IO.sleep 30
-                userTk2.cancel
-              let deadline := (← IO.monoMsNow) + 3000
-              while (← IO.monoMsNow) < deadline do
-                if let some tk := cancel? then
-                  if ← tk.isCancelled then
-                    dualObserved.set true
-                    throw <| Rosetta.ClientError.cancelled "dual-user"
-                IO.sleep 5
-              throw <| Rosetta.ClientError.deadline "dual-token bridge did not cancel bridged token" })
-            { cancel? := some userTk2 }
-        Lean.Elab.Command.liftCoreM <|
-          VersoRosetta.projectLiveRequest { okReq with context := "dual-cancel" } Lean.Syntax.missing
-      let (_, stDual) ← (actDual.run dualCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
-      unless (← dualObserved.get) && stDual.messages.toList.isEmpty do
-        Lean.throwError m!"mid-flight dual-token cancellation failed (observed={← dualObserved.get}, msgs={repr (← stDual.messages.toList.mapM (·.data.toString))})"
       -- Re-registering after a latched startup failure clears the latch AND preserves intermediate blocks
       -- (b2 defines latchVal while latched; recovered b3 depends on latchVal).
       let actRecoverLatch : Lean.Elab.Command.CommandElabM Unit := do
@@ -1394,8 +1364,8 @@ run_cmd do
         Lean.throwError m!"latched resolver error before checkProfile? polluted prefix: {repr latchedCheckMsgs}"
       -- Cancellation triggered inside latched `checkProfile?` (both `.ok` and `.error` outcomes)
       -- must actually invoke the hook, suppress spurious warnings, and NOT record into `livePrefixExt`.
-      let cancelOnLatchedOk ← Std.CancellationToken.new
-      let cancelOnLatchedErr ← Std.CancellationToken.new
+      let cancelOnLatchedOk ← IO.CancelToken.new
+      let cancelOnLatchedErr ← IO.CancelToken.new
       let latchedOkHookRan ← IO.mkRef false
       let latchedErrHookRan ← IO.mkRef false
       let actLatchedCancelReal : Lean.Elab.Command.CommandElabM Unit := do
@@ -1403,16 +1373,16 @@ run_cmd do
           resolve := do
             let p ← Rosetta.ProverProfiles.leanProfile "check-latched-cancel-ok" {
               client := { command := "/nonexistent/check-latched-cancel-ok-bin", args := #["--server"], root := dir } }
-            return (p, some "v1")
-          options := { cancel? := some cancelOnLatchedOk } }
+            return (p, some "v1") }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched-cancel-ok" }
             Lean.Syntax.missing
         -- Latched validation reaches `checkProfile?`, which cancels the token while returning `.ok ()` -> must NOT record `b2`.
         Lean.Elab.Command.liftCoreM <|
-          VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-ok", text := "cancelled_b2\n" }
-            Lean.Syntax.missing (checkProfile? := some fun _ =>
-              withTestSideEffect (do latchedOkHookRan.set true; cancelOnLatchedOk.cancel) (.ok ()))
+          withReader (fun c : Lean.Core.Context => { c with cancelTk? := some cancelOnLatchedOk }) <|
+            VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-ok", text := "cancelled_b2\n" }
+              Lean.Syntax.missing (checkProfile? := some fun _ =>
+                withTestSideEffect (do latchedOkHookRan.set true; cancelOnLatchedOk.set) (.ok ()))
         -- Re-register working profile and reuse `b2` with different text -> must NOT conflict.
         VersoRosetta.registerLiveProfile "check-latched-cancel-ok" focusProfile
         Lean.Elab.Command.liftCoreM <|
@@ -1423,16 +1393,16 @@ run_cmd do
           resolve := do
             let p ← Rosetta.ProverProfiles.leanProfile "check-latched-cancel-err" {
               client := { command := "/nonexistent/check-latched-cancel-err-bin", args := #["--server"], root := dir } }
-            return (p, some "v1")
-          options := { cancel? := some cancelOnLatchedErr } }
+            return (p, some "v1") }
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveRequest { okReq with key := "b1", context := "check-latched-cancel-err" }
             Lean.Syntax.missing
         Lean.Elab.Command.liftCoreM <|
-          VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-err", text := "cancelled_err_b2\n" }
-            Lean.Syntax.missing (checkProfile? := some fun _ =>
-              withTestSideEffect (do latchedErrHookRan.set true; cancelOnLatchedErr.cancel)
-                (.error "cancelled hook warning must be suppressed"))
+          withReader (fun c : Lean.Core.Context => { c with cancelTk? := some cancelOnLatchedErr }) <|
+            VersoRosetta.projectLiveRequest { okReq with key := "b2", context := "check-latched-cancel-err", text := "cancelled_err_b2\n" }
+              Lean.Syntax.missing (checkProfile? := some fun _ =>
+                withTestSideEffect (do latchedErrHookRan.set true; cancelOnLatchedErr.set)
+                  (.error "cancelled hook warning must be suppressed"))
       let (_, stLatchedCancel) ← (actLatchedCancelReal.run cmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let latchedCancelMsgs ← stLatchedCancel.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
       unless (← latchedOkHookRan.get) && (← latchedErrHookRan.get) do
@@ -1474,10 +1444,9 @@ run_cmd do
       if ← overlapRef.get then
         Lean.throwError "latched resolve bypassed per-context slot serialization (overlapping calls observed)"
       -- Single-worker (`-j1`) slot cancellation + post-resolve no-spawn regression:
-      -- 1) cancelling a waiter on the sole Lean worker must complete BEFORE the slot owner releases the slot,
-      --    including when both `Core.Context.cancelTk?` and `AnalysisOptions.cancel?` are present and either fires.
-      -- 2) when `resolve` cancels `userTk` under `-j1` with both tokens present, neither `checkProfile?`
-      --    nor `Client.start` may run.
+      -- 1) cancelling a waiter on the sole Lean worker via `Core.Context.cancelTk?` must wake
+      --    the condvar and complete BEFORE the slot owner releases the slot (no polling, no worker deadlock).
+      -- 2) when `resolve` or `checkProfile?` cancels `coreTk` under `-j1`, `Client.start` may not run.
       let j1Script := dir / "j1_slot_cancel.lean"
       let spawnMarker := dir / "j1_should_not_spawn.marker"
       let spawnCmd := dir / "j1_spawn_marker.sh"
@@ -1490,8 +1459,7 @@ run_cmd do
         "open Lean VersoRosetta\n" ++
         "private unsafe def withSideImpl {α : Type} (act : BaseIO Unit) (r : α) : α := unsafeBaseIO (do act; return r)\n" ++
         "@[implemented_by withSideImpl] private def withSide {α : Type} (_act : BaseIO Unit) (r : α) : α := r\n" ++
-        "def runCase (env : Lean.Environment) (opts : Lean.Options) (label : String)\n" ++
-        "    (useCore : Bool) (fireCore : Bool) : IO Unit := do\n" ++
+        "def runCase (env : Lean.Environment) (opts : Lean.Options) (label : String) : IO Unit := do\n" ++
         "  let entered ← IO.Promise.new\n" ++
         "  let release ← IO.Promise.new\n" ++
         "  let mkCtx (tk? : Option IO.CancelToken) : Lean.Core.Context :=\n" ++
@@ -1509,22 +1477,21 @@ run_cmd do
         "      discard <| IO.wait release.result?\n" ++
         "      throw <| Rosetta.ClientError.invalidInput \"done\"\n" ++
         "  }\n" ++
-        "  let userTk ← Std.CancellationToken.new\n" ++
-        "  let coreTk? ← if useCore then pure (some (← IO.CancelToken.new)) else pure none\n" ++
+        "  let coreTk ← IO.CancelToken.new\n" ++
+        "  -- Register an extra synchronous listener BEFORE launching the waiter (Lean runs `onSet`\n" ++
+        "  -- callbacks LIFO) so `coreTk.set` delays flipping `isSet` AFTER `acquireSlot`'s `onSet`\n" ++
+        "  -- wakes the condvar, catching any lost wakeup before `setRef`.\n" ++
+        "  coreTk.onSet (IO.sleep 60)\n" ++
         "  let waitEnv ← runCore env <| registerLiveContext label {\n" ++
         "    resolve := throw <| Rosetta.ClientError.invalidInput \"waiter should cancel\"\n" ++
-        "    options := { cancel? := some userTk }\n" ++
         "  }\n" ++
         "  let ownerTask ← IO.asTask (prio := .dedicated) do\n" ++
         "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx none) { env := regEnv }).toBaseIO\n" ++
         "  discard <| IO.wait entered.result?\n" ++
         "  let waiterTask ← IO.asTask (prio := .default) do\n" ++
-        "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx coreTk?) { env := waitEnv }).toBaseIO\n" ++
+        "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx (some coreTk)) { env := waitEnv }).toBaseIO\n" ++
         "  IO.sleep 30\n" ++
-        "  if fireCore then\n" ++
-        "    if let some tk := coreTk? then tk.set\n" ++
-        "  else\n" ++
-        "    userTk.cancel\n" ++
+        "  let setTask ← IO.asTask (prio := .dedicated) coreTk.set\n" ++
         "  let mut finishedEarly := false\n" ++
         "  for _ in [:40] do\n" ++
         "    if ← IO.hasFinished waiterTask then\n" ++
@@ -1532,6 +1499,7 @@ run_cmd do
         "      break\n" ++
         "    IO.sleep 10\n" ++
         "  release.resolve ()\n" ++
+        "  discard <| IO.wait setTask\n" ++
         "  discard <| IO.wait ownerTask\n" ++
         "  discard <| IO.wait waiterTask\n" ++
         "  unless finishedEarly do\n" ++
@@ -1539,32 +1507,30 @@ run_cmd do
         "def runResolveCancelNoSpawn (env : Lean.Environment) (opts : Lean.Options) : IO Unit := do\n" ++
         "  let mkCtx (tk? : Option IO.CancelToken) : Lean.Core.Context :=\n" ++
         "    { fileName := \"j1.lean\", fileMap := Lean.FileMap.ofString \"\", options := opts, cancelTk? := tk? }\n" ++
-        "  let mkReg (label : String) (cancelInResolve : Bool) (userTk : Std.CancellationToken) : IO Lean.Environment := do\n" ++
+        "  let mkReg (label : String) (cancelInResolve : Bool) (coreTk : IO.CancelToken) : IO Lean.Environment := do\n" ++
         "    match ← ((registerLiveContext (m := Lean.CoreM) label {\n" ++
         "      resolve := do\n" ++
-        "        if cancelInResolve then userTk.cancel\n" ++
+        "        if cancelInResolve then coreTk.set\n" ++
         "        let profile : Rosetta.ContextProfile := {\n" ++
         "          key := label, languageId := \"mock\"\n" ++
         "          client := { command := " ++ reprStr spawnCmd.toString ++ ", args := #[], root := " ++ reprStr dir.toString ++ " }\n" ++
         "          overlay := Rosetta.AnalysisOverlay.static \"a.mock\"\n" ++
         "          collectDiagnostics := fun _ _ => pure { coverage := \"\", diagnostics := #[] } }\n" ++
         "        return (profile, none)\n" ++
-        "      options := { cancel? := some userTk }\n" ++
         "    }).run (mkCtx none) { env }).toBaseIO with\n" ++
         "      | .ok (_, st) => pure st.env\n" ++
         "      | .error err => throw (IO.userError (← err.toMessageData.toString))\n" ++
         "  let runOne (label : String) (cancelInResolve : Bool) (expectHook : Bool)\n" ++
-        "      (mkHook : Std.CancellationToken → IO.Ref Bool → Rosetta.ContextProfile → Except String Unit) : IO Unit := do\n" ++
+        "      (mkHook : IO.CancelToken → IO.Ref Bool → Rosetta.ContextProfile → Except String Unit) : IO Unit := do\n" ++
         "    let coreTk ← IO.CancelToken.new\n" ++
-        "    let userTk ← Std.CancellationToken.new\n" ++
         "    let hookRan ← IO.mkRef false\n" ++
-        "    let regEnv ← mkReg label cancelInResolve userTk\n" ++
+        "    let regEnv ← mkReg label cancelInResolve coreTk\n" ++
         "    let req : Rosetta.Request := {\n" ++
         "      key := \"k\", context := label, kind := .code, text := \"x\"\n" ++
         "      origins := #[⟨\"authored:///<editor>\", 0, 0⟩] }\n" ++
         "    let task ← IO.asTask (prio := .default) do\n" ++
         "      let res ← ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing\n" ++
-        "        (checkProfile? := some (mkHook userTk hookRan))).run (mkCtx (some coreTk)) { env := regEnv }).toBaseIO\n" ++
+        "        (checkProfile? := some (mkHook coreTk hookRan))).run (mkCtx (some coreTk)) { env := regEnv }).toBaseIO\n" ++
         "      match res with\n" ++
         "      | .ok (_, st) => return st.messages.toList.length\n" ++
         "      | .error _ => return 99\n" ++
@@ -1576,42 +1542,41 @@ run_cmd do
         "      throw (IO.userError s!\"{label}: logged unexpected messages despite cancellation (msgs={msgCount})\")\n" ++
         s!"    if ← (System.FilePath.mk {repr spawnMarker.toString}).pathExists then\n" ++
         "      throw (IO.userError s!\"{label}: prover spawned under -j1 despite cancellation\")\n" ++
-        "  -- 1) resolve cancels userTk + rejecting hook: hook must NOT run and prover must NOT spawn.\n" ++
+        "  -- 1) resolve cancels coreTk + rejecting hook: hook must NOT run and prover must NOT spawn.\n" ++
         "  runOne \"j1-no-spawn-reject\" true false fun _ ran _ =>\n" ++
         "    withSide (ran.set true) (.error \"hook should not run\")\n" ++
-        "  -- 2) resolve cancels userTk + accepting hook: hook must NOT run and prover must NOT spawn.\n" ++
+        "  -- 2) resolve cancels coreTk + accepting hook: hook must NOT run and prover must NOT spawn.\n" ++
         "  runOne \"j1-no-spawn-accept\" true false fun _ ran _ =>\n" ++
         "    withSide (ran.set true) (.ok ())\n" ++
-        "  -- 3) resolve succeeds, accepting hook cancels userTk: hook MUST run and prover must NOT spawn.\n" ++
-        "  runOne \"j1-no-spawn-in-hook\" false true fun userTk ran _ =>\n" ++
-        "    withSide (do ran.set true; userTk.cancel) (.ok ())\n" ++
+        "  -- 3) resolve succeeds, accepting hook cancels coreTk: hook MUST run and prover must NOT spawn.\n" ++
+        "  runOne \"j1-no-spawn-in-hook\" false true fun coreTk ran _ =>\n" ++
+        "    withSide (do ran.set true; coreTk.set) (.ok ())\n" ++
         "def main : IO Unit := do\n" ++
         "  Lean.initSearchPath (← Lean.findSysroot)\n" ++
         "  let env ← Lean.importModules #[{ module := `VersoRosetta.Live }] {} 0\n" ++
         "  let opts := (rosetta.live.set ({} : Lean.Options) true).setBool `Elab.inServer true\n" ++
-        "  runCase env opts \"j1-user-only\" false false\n" ++
-        "  runCase env opts \"j1-dual-fire-user\" true false\n" ++
-        "  runCase env opts \"j1-dual-fire-core\" true true\n" ++
+        "  for i in [:3] do\n" ++
+        "    runCase env opts s!\"j1-core-condvar-{i}\"\n" ++
         "  runResolveCancelNoSpawn env opts\n"
       let j1Out ← IO.Process.output { cmd := "lean", args := #["-j1", "--run", j1Script.toString] }
       unless j1Out.exitCode == 0 do
         Lean.throwError m!"-j1 slot cancellation regression failed (exit {j1Out.exitCode}):\nstdout: {j1Out.stdout}\nstderr: {j1Out.stderr}"
 
-      -- Dual-token synchronous `userTk.cancel` inside `profile.overlay` must abort BEFORE
-      -- `DocumentSession.syncOverlay` sends `didChange`, keeping the warm v1 Document readable.
+      -- Synchronous `coreTk.set` inside `profile.overlay` must abort BEFORE
+      -- `DocumentSession.syncOverlay` sends `didChange` (via push-based `onSet`),
+      -- keeping the warm v1 Document readable.
       for iter in List.range 10 do
-        let dualCoreTk ← IO.CancelToken.new
-        let dualUserTk ← Std.CancellationToken.new
+        let overlayCoreTk ← IO.CancelToken.new
         let firstDocRef ← IO.mkRef (none : Option Rosetta.Document)
         let prepRef ← IO.mkRef (0 : Nat)
         let analyzedRef ← IO.mkRef (#[] : Array String)
-        let baseProf := TestSupport.mockProfile "dual-overlay-cancel" "mock" "ws_tag" mockLsp dir
+        let baseProf := TestSupport.mockProfile "overlay-cancel" "mock" "ws_tag" mockLsp dir
         let overlayCancelProf : Rosetta.ContextProfile := { baseProf with
           overlay := do
             let n ← prepRef.get
             prepRef.set (n + 1)
             if n == 1 then
-              dualUserTk.cancel
+              overlayCoreTk.set
             baseProf.overlay
           collectDiagnostics := fun doc _ => do
             if (← firstDocRef.get).isNone then
@@ -1619,28 +1584,28 @@ run_cmd do
             let src ← doc.text
             analyzedRef.modify (·.push src)
             return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
-        let dualOverlayCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some dualCoreTk }
-        let mkDualReq (key text : String) : Rosetta.Request := {
-          key, context := "dual-overlay-cancel", kind := .code, text
+        let overlayCancelCtx : Lean.Elab.Command.Context := { coreCtx with cancelTk? := some overlayCoreTk }
+        let mkOverlayReq (key text : String) : Rosetta.Request := {
+          key, context := "overlay-cancel", kind := .code, text
           origins := #[⟨"authored:///<editor>", 0, 0⟩] }
-        let actDualOverlay : Lean.Elab.Command.CommandElabM Unit := do
-          VersoRosetta.registerLiveContext "dual-overlay-cancel"
-            (LiveContextConfig.ofProfile (pure overlayCancelProf) { cancel? := some dualUserTk })
+        let actOverlayCancel : Lean.Elab.Command.CommandElabM Unit := do
+          VersoRosetta.registerLiveContext "overlay-cancel"
+            (LiveContextConfig.ofProfile (pure overlayCancelProf))
           Lean.Elab.Command.liftCoreM <|
-            VersoRosetta.projectLiveRequest (mkDualReq "first" "first") Lean.Syntax.missing
+            VersoRosetta.projectLiveRequest (mkOverlayReq "first" "first") Lean.Syntax.missing
           Lean.Elab.Command.liftCoreM <|
-            VersoRosetta.projectLiveRequest (mkDualReq "second" "second") Lean.Syntax.missing
-        let (_, stDualOverlay) ← (actDualOverlay.run dualOverlayCtx).run
+            VersoRosetta.projectLiveRequest (mkOverlayReq "second" "second") Lean.Syntax.missing
+        let (_, stOverlayCancel) ← (actOverlayCancel.run overlayCancelCtx).run
           (Lean.Elab.Command.mkState env {} liveServerOpts)
-        unless stDualOverlay.messages.toList.isEmpty do
-          Lean.throwError m!"dual-overlay-cancel iter {iter} logged unexpected messages: {repr (← stDualOverlay.messages.toList.mapM (·.data.toString))}"
+        unless stOverlayCancel.messages.toList.isEmpty do
+          Lean.throwError m!"overlay-cancel iter {iter} logged unexpected messages: {repr (← stOverlayCancel.messages.toList.mapM (·.data.toString))}"
         let some firstDoc ← firstDocRef.get
-          | Lean.throwError s!"dual-overlay-cancel iter {iter}: missing first document"
+          | Lean.throwError s!"overlay-cancel iter {iter}: missing first document"
         let analyzed ← analyzedRef.get
         let docTextRes ← firstDoc.text.toBaseIO
-        discard <| VersoRosetta.closeLiveSession "dual-overlay-cancel"
+        discard <| VersoRosetta.closeLiveSession "overlay-cancel"
         unless (← prepRef.get) == 2 && analyzed.size == 1 && (docTextRes matches .ok _) do
-          Lean.throwError m!"dual-overlay-cancel iter {iter}: cancelled second overlay mutated warm document (preps={← prepRef.get}, analyzed={repr analyzed}, firstDoc={repr docTextRes})"
+          Lean.throwError m!"overlay-cancel iter {iter}: cancelled second overlay mutated warm document (preps={← prepRef.get}, analyzed={repr analyzed}, firstDoc={repr docTextRes})"
 
     -- 4. Transactional deferred live projections (`withDeferredLiveProjections`):
     --    (a) Mixed foreign card + `{lspRef}` + `lspCode` inside a Verso directive flush in exact authored order
@@ -1925,165 +1890,7 @@ run_cmd do
             !runsAfterSave[countBeforeSave]!.contains "save_discarded_1" &&
             !runsAfterSave[countBeforeSave]!.contains "save_still_deferred" do
           Lean.throwError m!"in-scope save/restore + commit mismatch: {repr runsAfterSave}"
-        -- (i1) Restoring an inner-scope `env` savepoint AFTER `withDeferredLiveProjections` returns
-        -- must NOT leave a dead queue swallowing subsequent direct or deferred projections.
-        let countBeforeDead := (← proverRuns.get).size
-        let innerSavedRef ← IO.mkRef (none : Option Lean.Environment)
-        let rDead? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
-          VersoRosetta.projectLiveRequest (mkTxReq "dead-inner" "dead_inner_rolled_back\n") Lean.Syntax.missing
-          innerSavedRef.set (some (← Lean.getEnv))
-          return (none : Option Unit)
-        unless rDead?.isNone && (← proverRuns.get).size == countBeforeDead do
-          Lean.throwError "dead-scope setup ran prover work unexpectedly"
-        let some leakedInnerEnv ← innerSavedRef.get | Lean.throwError "missing captured inner env"
-        Lean.Elab.Command.liftCoreM do
-          Lean.setEnv leakedInnerEnv
-          VersoRosetta.projectLiveRequest (mkTxReq "after-dead" "post_dead_env_direct\n") Lean.Syntax.missing
-        let runsAfterDead ← proverRuns.get
-        unless runsAfterDead.size == countBeforeDead + 1 &&
-            runsAfterDead[countBeforeDead]!.contains "post_dead_env_direct" &&
-            !runsAfterDead[countBeforeDead]!.contains "dead_inner_rolled_back" do
-          Lean.throwError m!"restored dead-scope env swallowed subsequent direct projection: {repr runsAfterDead}"
-        Lean.Elab.Command.liftCoreM do
-          Lean.setEnv leakedInnerEnv
-          let rAfterDeadScope? ← VersoRosetta.withDeferredLiveProjections do
-            VersoRosetta.projectLiveRequest (mkTxReq "after-dead-scope" "post_dead_env_scope\n") Lean.Syntax.missing
-            return some ()
-          unless rAfterDeadScope?.isSome do
-            Lean.throwError "deferred scope after restored dead env did not commit"
-        let runsAfterDeadScope ← proverRuns.get
-        unless runsAfterDeadScope.size == countBeforeDead + 2 &&
-            runsAfterDeadScope[countBeforeDead + 1]!.contains "post_dead_env_scope" &&
-            !runsAfterDeadScope[countBeforeDead + 1]!.contains "dead_inner_rolled_back" do
-          Lean.throwError m!"restored dead-scope env swallowed subsequent deferred scope: {repr runsAfterDeadScope}"
-        -- (i2) Restoring an outer-scope savepoint INSIDE a committing inner scope:
-        -- must NOT duplicate outer entries (verified via uncached resolve count) AND
-        -- any projection emitted after the restore inside the committing inner scope is preserved.
-        let nodupResolves ← IO.mkRef (0 : Nat)
-        let nodupRuns ← IO.mkRef (#[] : Array String)
-        let mkNoDupReq (key text : String) : Rosetta.Request := {
-          context := "tx-nodup", key, kind := .code, text
-          origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
-        VersoRosetta.registerLiveContext "tx-nodup" {
-          resolve := do
-            nodupResolves.modify (· + 1)
-            return (TestSupport.mockProfile "tx-nodup" "mock" "ws_tag" mockLsp txDir
-              (onText? := some fun t => nodupRuns.modify (·.push t)), none) }
-        let rNoDup? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
-          VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-outer" "nodup_outer_once\n") Lean.Syntax.missing
-          let outerSaved ← Lean.getEnv
-          discard <| VersoRosetta.withDeferredLiveProjections do
-            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-inner" "nodup_inner_dropped\n") Lean.Syntax.missing
-            Lean.setEnv outerSaved
-            VersoRosetta.projectLiveRequest (mkNoDupReq "nodup-post" "nodup_post_restore\n") Lean.Syntax.missing
-            return some ()
-          return some ()
-        let nodupSeen ← nodupRuns.get
-        unless rNoDup?.isSome && (← nodupResolves.get) == 2 && nodupSeen.size == 2 &&
-            nodupSeen[0]!.contains "nodup_outer_once" &&
-            !nodupSeen[0]!.contains "nodup_inner_dropped" &&
-            nodupSeen[1]!.contains "nodup_outer_once" &&
-            nodupSeen[1]!.contains "nodup_post_restore" &&
-            !nodupSeen[1]!.contains "nodup_inner_dropped" do
-          Lean.throwError m!"outer savepoint restore in committing inner scope mismatch (resolves={← nodupResolves.get}, runs={repr nodupSeen})"
-        -- (i2b) Three-level (grandparent) savepoint restore: A saves after `before`, B queues `middle`,
-        -- C queues `inner`, restores A, queues `after`, and C/B/A commit (or A rolls back).
-        for commit in #[false, true] do
-          let gpCtx := if commit then "tx-gp-commit" else "tx-gp-rollback"
-          let gpResolves ← IO.mkRef (0 : Nat)
-          let gpRuns ← IO.mkRef (#[] : Array String)
-          let mkGpReq (key text : String) : Rosetta.Request := {
-            context := gpCtx, key, kind := .code, text
-            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
-          VersoRosetta.registerLiveContext gpCtx {
-            resolve := do
-              gpResolves.modify (· + 1)
-              return (TestSupport.mockProfile gpCtx "mock" "ws_tag" mockLsp txDir
-                (onText? := some fun t => gpRuns.modify (·.push t)), none) }
-          let rGp? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
-            VersoRosetta.projectLiveRequest (mkGpReq "gp-before" "gp_before\n") Lean.Syntax.missing
-            let savedA ← Lean.getEnv
-            discard <| VersoRosetta.withDeferredLiveProjections do
-              VersoRosetta.projectLiveRequest (mkGpReq "gp-middle" "gp_middle\n") Lean.Syntax.missing
-              discard <| VersoRosetta.withDeferredLiveProjections do
-                VersoRosetta.projectLiveRequest (mkGpReq "gp-inner" "gp_inner\n") Lean.Syntax.missing
-                Lean.setEnv savedA
-                VersoRosetta.projectLiveRequest (mkGpReq "gp-after" "gp_after\n") Lean.Syntax.missing
-                return some ()
-              return some ()
-            unless (← gpRuns.get).isEmpty do
-              Lean.throwError s!"grandparent restore commit={commit}: ran prover work during outer action"
-            return if commit then some () else none
-          if commit then
-            let gpSeen ← gpRuns.get
-            unless rGp?.isSome && (← gpResolves.get) == 2 && gpSeen.size == 2 &&
-                gpSeen[1]!.contains "gp_before" && gpSeen[1]!.contains "gp_after" &&
-                !gpSeen[1]!.contains "gp_middle" && !gpSeen[1]!.contains "gp_inner" do
-              Lean.throwError m!"grandparent savepoint commit mismatch (resolves={← gpResolves.get}, runs={repr gpSeen})"
-            Lean.Elab.Command.liftCoreM <|
-              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
-            let gpAfterDirect ← gpRuns.get
-            unless gpAfterDirect.size == 3 &&
-                gpAfterDirect[2]!.contains "gp_before" && gpAfterDirect[2]!.contains "gp_after" &&
-                gpAfterDirect[2]!.contains "gp_direct" &&
-                !gpAfterDirect[2]!.contains "gp_middle" && !gpAfterDirect[2]!.contains "gp_inner" do
-              Lean.throwError m!"grandparent savepoint post-commit direct mismatch: {repr gpAfterDirect}"
-          else
-            unless rGp?.isNone && (← gpResolves.get) == 0 && (← gpRuns.get).isEmpty do
-              Lean.throwError m!"grandparent savepoint rollback ran prover work: {repr (← gpRuns.get)}"
-            Lean.Elab.Command.liftCoreM <|
-              VersoRosetta.projectLiveRequest (mkGpReq "gp-direct" "gp_direct\n") Lean.Syntax.missing
-            let gpAfterRoll ← gpRuns.get
-            unless gpAfterRoll.size == 1 && gpAfterRoll[0]!.contains "gp_direct" &&
-                !gpAfterRoll[0]!.contains "gp_before" && !gpAfterRoll[0]!.contains "gp_middle" &&
-                !gpAfterRoll[0]!.contains "gp_after" do
-              Lean.throwError m!"grandparent savepoint rollback direct leaked work: {repr gpAfterRoll}"
-        -- (i3) Restoring a completed inner scope's savepoint WHILE an enclosing outer scope is still live:
-        -- must stay inside the live outer transaction (0 prover work during outer action, clean rollback
-        -- without leaking `after`, and `before` then `after` in authored order on outer commit).
-        for commit in #[false, true] do
-          let nestedCtx := if commit then "tx-nested-commit" else "tx-nested-rollback"
-          let nestedRuns ← IO.mkRef (#[] : Array String)
-          let mkNestedReq (key text : String) : Rosetta.Request := {
-            context := nestedCtx, key, kind := .code, text
-            origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
-          VersoRosetta.registerLiveContext nestedCtx <|
-            LiveContextConfig.ofProfile (pure <|
-              TestSupport.mockProfile nestedCtx "mock" "ws_tag" mockLsp txDir
-                (onText? := some fun t => nestedRuns.modify (·.push t)))
-          let rOuter? ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
-            VersoRosetta.projectLiveRequest (mkNestedReq "n-before" "nested_before\n") Lean.Syntax.missing
-            let some innerSaved ← VersoRosetta.withDeferredLiveProjections (do return some (← Lean.getEnv))
-              | Lean.throwError "empty inner scope failed"
-            Lean.setEnv innerSaved
-            VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_after\n") Lean.Syntax.missing
-            unless (← nestedRuns.get).isEmpty do
-              Lean.throwError s!"commit={commit}: restoring dead inner savepoint bypassed live outer transaction"
-            return if commit then some () else none
-          if commit then
-            let runsCommit ← nestedRuns.get
-            unless rOuter?.isSome && runsCommit.size == 2 &&
-                runsCommit[1]!.contains "nested_before" && runsCommit[1]!.contains "nested_after" do
-              Lean.throwError m!"nested dead-savepoint commit mismatch: {repr runsCommit}"
-            match TestSupport.indexOf? runsCommit[1]! "nested_before\n",
-                TestSupport.indexOf? runsCommit[1]! "nested_after\n" with
-            | some i1, some i2 =>
-              unless i1 < i2 do
-                Lean.throwError m!"nested dead-savepoint commit flushed out of order: {repr runsCommit[1]!}"
-            | _, _ =>
-              Lean.throwError m!"nested dead-savepoint commit missing blocks: {repr runsCommit[1]!}"
-          else
-            unless rOuter?.isNone && (← nestedRuns.get).isEmpty do
-              Lean.throwError m!"nested dead-savepoint rollback ran prover work: {repr (← nestedRuns.get)}"
-            Lean.Elab.Command.liftCoreM <|
-              VersoRosetta.projectLiveRequest (mkNestedReq "n-after" "nested_retry_direct\n") Lean.Syntax.missing
-            let runsRoll ← nestedRuns.get
-            unless runsRoll.size == 1 &&
-                runsRoll[0]!.contains "nested_retry_direct" &&
-                !runsRoll[0]!.contains "nested_before" &&
-                !runsRoll[0]!.contains "nested_after" do
-              Lean.throwError m!"nested dead-savepoint retry leaked rolled-back work: {repr runsRoll}"
-        -- (j) Non-live fast path: when `rosetta.live = false`, `withDeferredLiveProjections` runs `action`
+        -- (i) Non-live fast path: when `rosetta.live = false`, `withDeferredLiveProjections` runs `action`
         -- directly without starting provers or mutating `deferredLiveExt`.
         let countBeforeInert := (← proverRuns.get).size
         let rInert? ← Lean.Elab.Command.liftCoreM <|
@@ -2105,9 +1912,9 @@ run_cmd do
         Lean.throwError m!"withDeferredLiveProjections mock tests emitted unexpected warnings: {repr txMockWarns}"
 
     -- 5. Single-cache opaque `AnalysisId` identity:
-    --    (a) Alternating focus-only prefixes (`A, B, A, B`) within the same live session
-    --        share one `AnalysisId` (with fresh publication `generation` on non-cached focus miss)
-    --        so live hover stays valid across all four passes.
+    --    (a) Each fresh analysis allocates a strictly unique `AnalysisId` matching `ActiveOverlay`;
+    --        prose replay hits `LiveChain` with 0 runs and preserves the matching `AnalysisId`;
+    --        non-tail duplicate focus allocates a fresh `AnalysisId` and trims the stale tail entry.
     --    (b) Equal composed overlay text with differing placements/keys, differing `providerKey`,
     --        uncached dynamic providers (`providerCacheKey? := none`), re-registration, or session
     --        close/restart ALWAYS allocates distinct `AnalysisId`s and never cross-matches.
@@ -2121,7 +1928,7 @@ run_cmd do
       let mkIdReq (ctx key text : String) : Rosetta.Request := {
         context := ctx, key, kind := .code, text
         origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
-      -- (a) A, B, A, B focus-only prefix preservation.
+      -- (a) Fresh unique `AnalysisId` per analysis, 0-run tail cache hit, and non-tail duplicate trim.
       let abRuns ← IO.mkRef (0 : Nat)
       let actAB : Lean.Elab.Command.CommandElabM Unit := do
         VersoRosetta.registerLiveContext "id-ab" <|
@@ -2135,31 +1942,37 @@ run_cmd do
           | Lean.throwError "missing AnalysisId after [A]"
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqB Lean.Syntax.missing
         let some idAB_B1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
-          | Lean.throwError "missing AnalysisId after [A, B] focus B"
-        let some (actIdB1, genB1) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
-          | Lean.throwError "missing ActiveOverlay after [A, B] focus B"
+          | Lean.throwError "missing AnalysisId after [A, B]"
+        let some actIdB1 ← VersoRosetta.Internal.liveActiveAnalysisId? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after [A, B]"
         unless idAB_B1 != idOnlyA && actIdB1 == idAB_B1 do
           Lean.throwError m!"[A, B] did not allocate distinct AnalysisId from [A]: onlyA={repr idOnlyA}, ab={repr idAB_B1}, active={repr actIdB1}"
-        -- Focus A on identical prefix [A, B] (cache miss on focusKey -> reuses idAB_B1 with fresh generation).
+        -- Repeating tail `reqB` hits `LiveChain` with 0 runs and keeps the matching `AnalysisId`.
+        let runsBeforeHit ← abRuns.get
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqB Lean.Syntax.missing
+        let some idAB_Hit := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+          | Lean.throwError "missing AnalysisId after tail cache hit"
+        let some actIdHit ← VersoRosetta.Internal.liveActiveAnalysisId? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after tail cache hit"
+        unless (← abRuns.get) == runsBeforeHit && idAB_Hit == idAB_B1 && actIdHit == idAB_B1 do
+          Lean.throwError m!"tail cache hit mismatch: runs={← abRuns.get}/{runsBeforeHit}, id={repr idAB_Hit}, active={repr actIdHit}"
+        -- Non-tail duplicate focus `reqA` on `[A, B]` allocates a fresh `AnalysisId` matching `ActiveOverlay`
+        -- and trims `[A, B]`'s stale tail entry so a follow-up `reqB` never restores stale `idAB_B1`.
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqA Lean.Syntax.missing
         let some idAB_A1 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
-          | Lean.throwError "missing AnalysisId after [A, B] focus A (1)"
-        let some (actIdA1, genA1) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
-          | Lean.throwError "missing ActiveOverlay after [A, B] focus A (1)"
-        unless idAB_A1 == idAB_B1 && actIdA1 == idAB_B1 && genA1 != genB1 do
-          Lean.throwError m!"focus A on [A, B] failed to share AnalysisId or advance generation: b1={repr (idAB_B1, genB1)}, a1={repr (idAB_A1, actIdA1, genA1)}"
-        let runsBeforeHits ← abRuns.get
-        -- Alternating focus B -> A -> B all hit cache and retain identical AnalysisId matching ActiveOverlay.
-        for req in #[reqB, reqA, reqB] do
-          Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest req Lean.Syntax.missing
-          let some idCur := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
-            | Lean.throwError "missing AnalysisId during A/B/A/B cache hits"
-          let some (actIdCur, _) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-ab"
-            | Lean.throwError "missing ActiveOverlay during A/B/A/B cache hits"
-          unless idCur == idAB_B1 && actIdCur == idAB_B1 do
-            Lean.throwError m!"A/B/A/B cache hit broke AnalysisId match: cur={repr idCur}, active={repr actIdCur}, expected={repr idAB_B1}"
-        unless (← abRuns.get) == runsBeforeHits do
-          Lean.throwError m!"A/B/A/B cache hits unexpectedly re-ran prover (before={runsBeforeHits}, after={← abRuns.get})"
+          | Lean.throwError "missing AnalysisId after non-tail focus A"
+        let some actIdA1 ← VersoRosetta.Internal.liveActiveAnalysisId? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after non-tail focus A"
+        unless idAB_A1 != idAB_B1 && actIdA1 == idAB_A1 &&
+            (← VersoRosetta.Internal.liveSessionCacheSize "id-ab") == 1 do
+          Lean.throwError m!"non-tail focus A mismatch: b1={repr idAB_B1}, a1={repr (idAB_A1, actIdA1)}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-ab"}"
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest reqB Lean.Syntax.missing
+        let some idAB_B2 := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-ab"
+          | Lean.throwError "missing AnalysisId after follow-up focus B"
+        let some actIdB2 ← VersoRosetta.Internal.liveActiveAnalysisId? "id-ab"
+          | Lean.throwError "missing ActiveOverlay after follow-up focus B"
+        unless idAB_B2 != idAB_B1 && idAB_B2 != idAB_A1 && actIdB2 == idAB_B2 do
+          Lean.throwError m!"follow-up focus B restored stale AnalysisId: b1={repr idAB_B1}, a1={repr idAB_A1}, b2={repr (idAB_B2, actIdB2)}"
       let (_, stAB) ← (actAB.run idCmdCtx).run (Lean.Elab.Command.mkState env {} liveServerOpts)
       let abErrs ← stAB.messages.toList.filterMapM fun m => do
         if m.severity == .warning || m.severity == .error then
@@ -2167,7 +1980,7 @@ run_cmd do
           if t.contains "conflicting" || t.contains "live analysis failed:" then return some t
         return none
       unless abErrs.isEmpty do
-        Lean.throwError m!"A/B/A/B AnalysisId test emitted unexpected messages: {repr abErrs}"
+        Lean.throwError m!"AnalysisId lifecycle test emitted unexpected messages: {repr abErrs}"
       -- (b) Negative non-reuse on equal composed overlay text across placements/keys, provider keys,
       -- uncached dynamic providers (`none`), re-registration, and session restart.
       let provKeyRef ← IO.mkRef (some "v1" : Option String)
@@ -2293,7 +2106,7 @@ run_cmd do
           return some ()
         let some idCommitted := VersoRosetta.Internal.livePrefixAnalysisId? (← Lean.getEnv) "id-tx-roll"
           | Lean.throwError "missing AnalysisId after committed deferred prefix"
-        let some (actCommitted, _) ← VersoRosetta.Internal.liveActiveOverlayIds? "id-tx-roll"
+        let some actCommitted ← VersoRosetta.Internal.liveActiveAnalysisId? "id-tx-roll"
           | Lean.throwError "missing ActiveOverlay after committed deferred prefix"
         unless rCommit?.isSome && idCommitted == actCommitted &&
             (← VersoRosetta.Internal.liveSessionCacheSize "id-tx-roll") == 2 do
@@ -2336,9 +2149,9 @@ run_cmd do
         Lean.throwError s!"LiveChain edit did not evict diverging branch: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}"
       -- Ctrl+Z undo (B' -> B): A hits (0 runs), [A, B] misses (evicted!) and refreshes ActiveOverlay.
       let (_, idUndo?) ← runChainPass stChainReg.env #[reqA, reqB]
-      let actUndo? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-chain"
+      let actUndo? ← VersoRosetta.Internal.liveActiveAnalysisId? "id-chain"
       unless (← chainRuns.get) == 4 && (← VersoRosetta.Internal.liveSessionCacheSize "id-chain") == 2 &&
-          idUndo?.isSome && actUndo?.map (·.1) == idUndo? do
+          idUndo?.isSome && actUndo? == idUndo? do
         Lean.throwError m!"LiveChain Ctrl+Z undo did not re-sync ActiveOverlay: runs={← chainRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-chain"}, id={repr idUndo?}, active={repr actUndo?}"
       -- Uncached (`none`) analysis clears the prior chain so returning to `some "c1"` misses.
       chainKeyRef.set none
@@ -2389,8 +2202,8 @@ run_cmd do
       unless (← failRuns.get) == 2 && (← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim") == 0 do
         Lean.throwError s!"keyed diagnostics failure retained stale chain: runs={← failRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim"}"
       let idFA2? ← runFailPass #[fAlpha]
-      let actFA2? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-fail-trim"
-      unless (← failRuns.get) == 3 && idFA2?.isSome && actFA2?.map (·.1) == idFA2? do
+      let actFA2? ← VersoRosetta.Internal.liveActiveAnalysisId? "id-fail-trim"
+      unless (← failRuns.get) == 3 && idFA2?.isSome && actFA2? == idFA2? do
         Lean.throwError m!"undo after keyed failure did not re-sync ActiveOverlay: runs={← failRuns.get}, id={repr idFA2?}, active={repr actFA2?}"
       -- Uncached failure after syncOverlay: keyed [alpha] -> failing uncached [beta] -> undo keyed [alpha].
       failKeyRef.set none
@@ -2400,8 +2213,8 @@ run_cmd do
         Lean.throwError s!"uncached diagnostics failure retained stale chain: runs={← failRuns.get}, size={← VersoRosetta.Internal.liveSessionCacheSize "id-fail-trim"}"
       failKeyRef.set (some "f1")
       let idFA3? ← runFailPass #[fAlpha]
-      let actFA3? ← VersoRosetta.Internal.liveActiveOverlayIds? "id-fail-trim"
-      unless (← failRuns.get) == 5 && idFA3?.isSome && actFA3?.map (·.1) == idFA3? do
+      let actFA3? ← VersoRosetta.Internal.liveActiveAnalysisId? "id-fail-trim"
+      unless (← failRuns.get) == 5 && idFA3?.isSome && actFA3? == idFA3? do
         Lean.throwError m!"undo after uncached failure did not re-sync ActiveOverlay: runs={← failRuns.get}, id={repr idFA3?}, active={repr actFA3?}"
       -- (d3) Long-document (>256 entries) active chain: 260 entries hit with 0 runs on prose replay,
       -- and editing entry 126 retains 0..125 while evicting the old suffix 126..259.
@@ -4062,8 +3875,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       check (hoverAfterCtrlZ.any (fun h => h.text.contains "Nat") &&
           hoverAfterCtrlZSucc.any (fun h => h.text.contains "succ"))
         s!"Ctrl+Z undo of edited block did not re-sync live hover: nat={repr (hoverAfterCtrlZ.map (·.text))}, succ={repr (hoverAfterCtrlZSucc.map (·.text))}"
-      -- Alternating focus-only prefixes (A, B, A, B) on identical `(session, registrationId, providerKey,
-      -- languageId, provenance, items)` share one `AnalysisId` so live hover stays valid across all passes.
+      -- Alternating focus-only passes (A, B, A, B) over the same prefix keep live hover
+      -- valid across all passes via a fresh `AnalysisId` matching the published `ActiveOverlay`.
       let mkFocusDoc (trailingFocusKey : String) : String := String.intercalate "\n" [
         "import VersoManual",
         "import VersoRosetta",

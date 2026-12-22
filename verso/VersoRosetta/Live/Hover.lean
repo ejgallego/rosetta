@@ -113,7 +113,7 @@ private def handleLiveHover (p : Lsp.HoverParams)
           return Server.ServerTask.pure (.ok prevHover?)
         let some stillActive ← slot.activeRef.get
           | return Server.ServerTask.pure (.ok prevHover?)
-        unless stillActive.generation == active.generation do
+        unless stillActive.analysisId == active.analysisId do
           return Server.ServerTask.pure (.ok prevHover?)
         let some md := Internal.hoverMarkdown? hover
           | return Server.ServerTask.pure (.ok prevHover?)

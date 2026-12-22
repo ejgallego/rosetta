@@ -18,20 +18,18 @@ Field defaults always disable speculative per-token code-block queries (served
 on demand by `textDocument/hover` instead) and omit batch-only definition
 capture, so partial overrides such as `{ requestTimeoutMs? := some 2000 }`
 never re-enable eager code-block hover bursts. Explicit `{lspRef}` references
-remain eagerly queried. -/
+remain eagerly queried. Cancellation is driven automatically by Lean's
+`Core.Context.cancelTk?`. -/
 structure LiveAnalysisOptions where
   /-- Deadline for each feature request in milliseconds (defaults to
   `ClientConfig.timeoutMs` during elaboration and `min 2000 client.timeoutMs`
   for on-demand live hover). -/
   requestTimeoutMs? : Option Nat := none
-  /-- Checked between live analysis phases and forwarded to session startup,
-  `collectDiagnostics`, and feature RPCs. -/
-  cancel? : Option Std.CancellationToken := none
 
 /-- Convert live options into core `AnalysisOptions` with speculative
 code-block queries and definitions disabled. -/
 def LiveAnalysisOptions.toAnalysisOptions (options : LiveAnalysisOptions)
-    (cancel? : Option Std.CancellationToken := options.cancel?) : AnalysisOptions :=
+    (cancel? : Option Std.CancellationToken := none) : AnalysisOptions :=
   { maxQueriesPerCodeBlock := 0
     includeDefinitions := false
     requestTimeoutMs? := options.requestTimeoutMs?
@@ -74,7 +72,6 @@ deriving BEq, Inhabited
 
 structure ActiveOverlay where
   analysisId : AnalysisId
-  generation : Nat
   analysis : ActiveAnalysis
   hoverTimeoutMs : Nat
 
@@ -90,29 +87,16 @@ def LivePrefixState.activeAnalysisId? (state : LivePrefixState) : Option Analysi
   guard (!state.startupFailed && !state.requests.isEmpty && state.languageId?.isSome)
   state.analysisId?
 
-initialize nextRegistrationId : Std.Mutex Nat ← Std.Mutex.new 0
+initialize nextLiveId : Std.Mutex Nat ← Std.Mutex.new 0
 
-initialize nextOverlayGeneration : Std.Mutex Nat ← Std.Mutex.new 0
-
-initialize nextAnalysisId : Std.Mutex Nat ← Std.Mutex.new 0
-
-def allocRegistrationId : BaseIO Nat :=
-  nextRegistrationId.atomically do
-    let id ← get
-    set (id + 1)
-    return id
-
-def allocGeneration : BaseIO Nat :=
-  nextOverlayGeneration.atomically do
+def allocId : BaseIO Nat :=
+  nextLiveId.atomically do
     let id ← get
     set (id + 1)
     return id
 
 def allocAnalysisId : BaseIO AnalysisId :=
-  nextAnalysisId.atomically do
-    let id ← get
-    set (id + 1)
-    return ⟨id⟩
+  return ⟨← allocId⟩
 
 initialize liveContextsExt : EnvExtension (Std.HashMap String RegisteredLiveContext) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
@@ -134,15 +118,13 @@ deriving Inhabited
 
 structure ChainEntry where
   item : PrefixItem
-  analysisId? : Option AnalysisId := none
-  /-- Cached snapshots for the prefix ending at this entry, keyed by `focusKey`. -/
-  focuses : Std.HashMap String CachedPrefix := {}
+  /-- Cached snapshot for the prefix ending at this entry (when focused on `item.key`). -/
+  cached? : Option CachedPrefix := none
 deriving Inhabited
 
 /-- Active-document prefix chain for one live session (`O(N)` retained
-`PrefixItem`s, with per-`focusKey` snapshots and generated diagnostics stored
-per distinct focus at each prefix). Preserves `0`-RPC prose edits over unchanged
-prefixes (with no 256-entry FIFO cliff) and focus-only passes (`A, B, A, B`),
+`PrefixItem`s, storing at most one snapshot per prefix step). Preserves `0`-RPC
+prose edits over unchanged tail-focused prefixes (with no 256-entry FIFO cliff),
 while evicting diverging historical branches before overlay mutation so ordinary
 code edits and `Ctrl+Z` undos flow through normal `didChange` to the warm LSP
 server. -/
@@ -154,7 +136,6 @@ deriving Inhabited
 def defaultLiveHoverTimeoutMs : Nat := 2000
 
 structure LiveSessionState where
-  sessionId : Nat
   registrationId : Nat
   session : DocumentSession
   chain? : Option LiveChain := none
@@ -187,13 +168,15 @@ def getOrCreateSlot (context : String) : BaseIO SessionSlot :=
     set (map.insert context slot)
     return slot
 
-def isAnyCancelled (coreCancels : Array IO.CancelToken)
-    (userCancel? : Option Std.CancellationToken) : BaseIO Bool := do
+def isAnyCancelled (coreCancels : Array IO.CancelToken) : BaseIO Bool := do
   for tk in coreCancels do
     if ← tk.isSet then return true
-  if let some u := userCancel? then
-    if ← u.isCancelled then return true
   return false
+
+def checkCancelled {ε : Type} (mkCancelled : String → ε)
+    (coreCancels : Array IO.CancelToken) : EIO ε Unit := do
+  if ← isAnyCancelled coreCancels then
+    throw <| mkCancelled "analysis"
 
 def tryAcquireSlot (slot : SessionSlot) : BaseIO Bool :=
   slot.inUse.atomically do
@@ -209,27 +192,42 @@ def releaseSlot (slot : SessionSlot) : BaseIO Unit :=
 def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit :=
   slot.inUse.atomicallyOnce slot.released (return !(← get)) (set true)
 
-def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
-    (userCancel? : Option Std.CancellationToken) : EIO ClientError Unit := do
-  if ← isAnyCancelled coreCancels userCancel? then
-    throw <| ClientError.cancelled "analysis"
+/-- Acquire `slot`, waking immediately via `IO.CancelToken.onSet` (`sync := true`)
+if any token in `coreCancels` fires — zero polling, and a blocked waiter can
+cancel under `-j1`. Sets a waiter-local `cancelled` ref under `slot.inUse`
+before notifying because `IO.CancelToken.set` runs `onSet` callbacks before
+flipping `isSet`. -/
+def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken) :
+    EIO ClientError Unit := do
+  checkCancelled ClientError.cancelled coreCancels
   if ← tryAcquireSlot slot then return ()
-  if coreCancels.isEmpty && userCancel?.isNone then
+  if coreCancels.isEmpty then
     acquireSlotBlocking slot
-  else
-    -- Check original cancellation sources directly (avoiding worker-pool-dispatched
-    -- `Selectable.one` / `CancellationToken.wait`) so `-j1` cancellation always completes
-    -- before slot release regardless of which token fires.
-    repeat
-      IO.sleep 5
-      if ← isAnyCancelled coreCancels userCancel? then
-        throw <| ClientError.cancelled "analysis"
-      if ← tryAcquireSlot slot then return ()
+    return ()
+  let done ← IO.mkRef false
+  let cancelled ← IO.mkRef false
+  for tk in coreCancels do
+    tk.onSet do
+      unless ← done.get do
+        slot.inUse.atomically do
+          cancelled.set true
+          slot.released.notifyAll
+  let acquired ← try
+      slot.inUse.atomicallyOnce slot.released
+        (do return !(← get) || (← cancelled.get) || (← isAnyCancelled coreCancels))
+        (do
+          if (← cancelled.get) || (← isAnyCancelled coreCancels) then
+            return false
+          set true
+          return true)
+    finally
+      done.set true
+  unless acquired do
+    throw <| ClientError.cancelled "analysis"
 
 def withSlotLock (slot : SessionSlot) (coreCancels : Array IO.CancelToken)
-    (userCancel? : Option Std.CancellationToken)
     (action : EIO ClientError α) : EIO ClientError α := do
-  acquireSlot slot coreCancels userCancel?
+  acquireSlot slot coreCancels
   try action
   finally releaseSlot slot
 
@@ -257,37 +255,25 @@ private def LiveChain.prefixMatches (chain : LiveChain) (partition : ChainPartit
 
 def LiveChain.lookup? (chain : LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) (focusKey : String) : Option CachedPrefix :=
-  if chain.prefixMatches partition items then
-    chain.entries[items.size - 1]!.focuses[focusKey]?
-  else none
-
-/-- Within the same live session (`chain`, wiped on restart, close,
-`registrationId` change, or uncached analysis) and only when `providerCacheKey?`
-is `some providerKey`, reuse the existing `AnalysisId` if the active chain
-already covers the exact structural prefix `(providerKey, languageId, provenance,
-items)` (differing only in `focusKey`). Preserves live hover across identical
-focus-only passes (`A, B, A, B`) while never reusing an `AnalysisId` on composed
-text alone. -/
-def LiveChain.findPrefixAnalysisId? (chain : LiveChain) (partition : ChainPartition)
-    (items : Array PrefixItem) : Option AnalysisId :=
-  if chain.prefixMatches partition items then
-    chain.entries[items.size - 1]!.analysisId?
+  if items.back?.any (·.key == focusKey) && chain.prefixMatches partition items then
+    chain.entries[items.size - 1]!.cached?
   else none
 
 def LiveChain.cachedSnapshotCount (chain : LiveChain) : Nat :=
-  chain.entries.foldl (init := 0) fun acc e => acc + e.focuses.size
+  chain.entries.foldl (init := 0) fun acc e => if e.cached?.isSome then acc + 1 else acc
 
-/-- Trim `chain?` to its longest common prefix with `items` under `partition?`,
-returning `none` when `partition?` is `none` (uncached analysis), the partition
-changed, or no common prefix remains. Called before mutating the overlay so
-recoverable failures or cancellations after `syncOverlay` never leave stale
-branches cached. -/
+/-- Trim `chain?` to its longest strict common prefix with `items` (at most
+`items.size - 1` entries) under `partition?`, returning `none` when `partition?`
+is `none` (uncached analysis), the partition changed, or no common prefix
+remains. Called before mutating the overlay so recoverable failures, non-tail
+focus passes, or cancellations after `syncOverlay` never leave stale branches
+cached. -/
 def LiveChain.trimForMutation (chain? : Option LiveChain) (partition? : Option ChainPartition)
     (items : Array PrefixItem) : Option LiveChain :=
   match partition?, chain? with
   | some partition, some chain =>
-    if chain.partition == partition then
-      let limit := min chain.entries.size items.size
+    if chain.partition == partition && !items.isEmpty then
+      let limit := min chain.entries.size (items.size - 1)
       let commonLen := Id.run do
         let mut i := 0
         while i < limit && chain.entries[i]!.item == items[i]! do
@@ -302,6 +288,8 @@ def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) (focusKey : String) (entry : CachedPrefix) :
     Option LiveChain :=
   if items.isEmpty then none
+  else if !items.back?.any (·.key == focusKey) then
+    LiveChain.trimForMutation chain? (some partition) items
   else
     let k := items.size
     let baseEntries : Array ChainEntry :=
@@ -310,15 +298,9 @@ def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
       | none => #[]
     let entries := Id.run do
       let mut out := baseEntries
-      for i in [baseEntries.size : k] do
+      for i in [baseEntries.size : k - 1] do
         out := out.push { item := items[i]! }
-      let lastIdx := k - 1
-      let prev := out[lastIdx]!
-      let updatedLast : ChainEntry := {
-        prev with
-        analysisId? := some entry.analysisId
-        focuses := prev.focuses.insert focusKey entry }
-      return out.set! lastIdx updatedLast
+      return out.push { item := items[k - 1]!, cached? := some entry }
     some { partition, entries }
 
 structure PostAdmissionError where
@@ -341,9 +323,8 @@ def startFreshState (registrationId : Nat) (profile : ContextProfile)
     EIO PostAdmissionError LiveSessionState := do
   match ← (Client.start profile.client cancel?).toBaseIO with
   | .ok client =>
-    let sessionId ← allocGeneration
     let session ← DocumentSession.new client
-    return { sessionId, registrationId, session }
+    return { registrationId, session }
   | .error err =>
     let failedCmd? := if err matches .cancelled _ then none else some profile.client.command
     throw { err, failedCmd? }
@@ -352,34 +333,16 @@ def isRestartableError : ClientError → Bool
   | .disconnected | .closed | .staleDocument .. => true
   | _ => false
 
-def withCancelBridge {ε α : Type} (mkCancelled : String → ε)
-    (coreCancels : Array IO.CancelToken)
-    (userCancel? : Option Std.CancellationToken)
-    (action : Option Std.CancellationToken → EIO ε α) : EIO ε α := do
-  if coreCancels.isEmpty then
-    return ← action userCancel?
-  if ← isAnyCancelled coreCancels userCancel? then
-    throw <| mkCancelled "analysis"
+/-- Bridge `Core.Context` `IO.CancelToken`s into a single `Std.CancellationToken`
+using push-based `IO.CancelToken.onSet` (`sync := true`, zero polling threads). -/
+def bridgeCoreCancels (coreCancels : Array IO.CancelToken) :
+    BaseIO (Option Std.CancellationToken) := do
+  if coreCancels.isEmpty then return none
   let combined ← Std.CancellationToken.new
   for tk in coreCancels do
     tk.onSet combined.cancel
-  match userCancel? with
-  | none => action (some combined)
-  | some u =>
-    let done ← IO.mkRef false
-    -- Use a dedicated thread rather than `Selectable.one` (which dispatches via the
-    -- default worker pool) so user cancellation still propagates mid-flight under `-j1`.
-    let bridgeTask ← IO.asTask (prio := .dedicated) do
-      repeat
-        if ← u.isCancelled then
-          combined.cancel
-          break
-        if ← done.get then break
-        IO.sleep 5
-    try action (some combined)
-    finally
-      done.set true
-      discard <| IO.wait bridgeTask
+    if ← tk.isSet then combined.cancel
+  return some combined
 
 structure ResolvedPrefixMeta where
   requests : Array Request
@@ -400,29 +363,30 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) :
     BaseIO LiveRunOutcome := do
   let options := registered.config.options
-  let checkCancelledNow : EIO ClientError Unit := do
-    if ← isAnyCancelled coreCancels options.cancel? then
-      throw <| ClientError.cancelled "analysis"
+  let checkCancelledClient : EIO ClientError Unit :=
+    checkCancelled ClientError.cancelled coreCancels
+  let checkCancelledPost : EIO PostAdmissionError Unit :=
+    checkCancelled (fun op => PostAdmissionError.ofClientError (ClientError.cancelled op)) coreCancels
   repeat
-    if ← isAnyCancelled coreCancels options.cancel? then
+    if ← isAnyCancelled coreCancels then
       return .cancelled
     let slot ← getOrCreateSlot context
-    let outcome ← (withSlotLock slot coreCancels options.cancel? do
+    let outcome ← (withSlotLock slot coreCancels do
       if ← slot.retired.get then
         return none
-      checkCancelledNow
+      checkCancelledClient
       let (profile, providerCacheKey?) ← registered.config.resolve
-      checkCancelledNow
+      checkCancelledClient
       unless profile.key == context do
         throw <| ClientError.invalidInput
           s!"live profile key '{profile.key}' does not match registered context '{context}'"
       if let some checkProfile := checkProfile? then
         match checkProfile profile with
-        | .ok () => checkCancelledNow
+        | .ok () => checkCancelledClient
         | .error msg =>
-          checkCancelledNow
+          checkCancelledClient
           return some (.profileRejected msg)
-      checkCancelledNow
+      checkCancelledClient
       let languageChanged := prevState.languageId?.any (· != profile.languageId)
       let basePrefix := if languageChanged then #[] else prevState.requests
       let (requests, isDuplicate) ← match basePrefix.find? (·.key == request.key) with
@@ -442,9 +406,6 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
       let prefixMeta : ResolvedPrefixMeta := {
         requests, isDuplicate, languageId := profile.languageId, resetGenErrors := languageChanged }
       let postAdmission : EIO PostAdmissionError CachedPrefix := do
-        let checkCancelledPost : EIO PostAdmissionError Unit := do
-          if ← isAnyCancelled coreCancels options.cancel? then
-            throw <| PostAdmissionError.ofClientError (ClientError.cancelled "analysis")
         let liftClient {α} (act : EIO ClientError α) : EIO PostAdmissionError α :=
           act.adapt PostAdmissionError.ofClientError
         let items := requests.map fun r => ⟨r.key, r.kind, r.text⟩
@@ -471,93 +432,70 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
             else
               pure none
           | none => pure none
-        -- Start the dual-token cancellation bridge only on the slow path (client startup
-        -- or LSP analysis) so warm cache hits never spawn or join a polling thread.
         checkCancelledPost
-        withCancelBridge (fun op => PostAdmissionError.ofClientError (ClientError.cancelled op))
-            coreCancels options.cancel? fun cancel? => do
-          let checkCancelledSlow : EIO PostAdmissionError Unit := do
-            if ← isAnyCancelled coreCancels options.cancel? then
-              if let some tok := cancel? then tok.cancel
-              throw <| PostAdmissionError.ofClientError (ClientError.cancelled "analysis")
-          let runOptions := options.toAnalysisOptions cancel?
-          let checkedProfile : ContextProfile := { profile with
-            overlay := do
-              let prepared ← profile.overlay
-              -- Synchronously check the original cancellation sources before
-              -- `DocumentSession.analyze` calls `syncOverlay`, closing the 5ms
-              -- dual-token poller window if `options.cancel?` fired inside `overlay`.
-              if ← isAnyCancelled coreCancels options.cancel? then
-                if let some tok := cancel? then tok.cancel
-                throw <| ClientError.cancelled "analysis"
-              return prepared }
-          let state ← match reusable? with
-            | some state => pure state
-            | none =>
-              if let some existing := existing? then
-                checkCancelledSlow
-                liftClient <| closeSlotState slot existing
-              checkCancelledSlow
-              startFreshState registered.registrationId profile cancel?
-          slot.stateRef.set (some state)
-          let runOnce (s : LiveSessionState) : EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
-            -- Invalidate the published active overlay and trim any diverging/uncached
-            -- chain suffix before mutating the overlay session, so a recoverable
-            -- failure or cancellation after `syncOverlay` never leaves stale history cached.
-            slot.activeRef.set none
-            let trimmed : LiveSessionState := {
-              s with chain? := LiveChain.trimForMutation s.chain? partition? items }
-            slot.stateRef.set (some trimmed)
-            let res ← trimmed.session.analyze checkedProfile requests runOptions (focusKey? := some request.key)
-            return (res, trimmed)
-          let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
-            | .ok res => pure res
-            | .error err =>
-              let alive ← state.session.client.isAlive
-              if !alive || isRestartableError err then
-                liftClient <| closeSlotState slot state (some err)
-                if isRestartableError err then
-                  checkCancelledSlow
-                  let restarted ← startFreshState registered.registrationId profile cancel?
-                  slot.stateRef.set (some restarted)
-                  match ← (runOnce restarted).toBaseIO with
-                  | .ok res => pure res
-                  | .error retryErr =>
-                    if !(← restarted.session.client.isAlive) then
-                      liftClient <| closeSlotState slot restarted (some retryErr)
-                    throw <| PostAdmissionError.ofClientError retryErr
-                else
-                  throw <| PostAdmissionError.ofClientError err
+        let cancel? ← bridgeCoreCancels coreCancels
+        let runOptions := options.toAnalysisOptions cancel?
+        let state ← match reusable? with
+          | some state => pure state
+          | none =>
+            if let some existing := existing? then
+              checkCancelledPost
+              liftClient <| closeSlotState slot existing
+            checkCancelledPost
+            startFreshState registered.registrationId profile cancel?
+        slot.stateRef.set (some state)
+        let runOnce (s : LiveSessionState) : EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+          -- Invalidate the published active overlay and trim any diverging/uncached
+          -- chain suffix before mutating the overlay session, so a recoverable
+          -- failure or cancellation after `syncOverlay` never leaves stale history cached.
+          slot.activeRef.set none
+          let trimmed : LiveSessionState := {
+            s with chain? := LiveChain.trimForMutation s.chain? partition? items }
+          slot.stateRef.set (some trimmed)
+          let res ← trimmed.session.analyze profile requests runOptions (focusKey? := some request.key)
+          return (res, trimmed)
+        let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
+          | .ok res => pure res
+          | .error err =>
+            let alive ← state.session.client.isAlive
+            if !alive || isRestartableError err then
+              liftClient <| closeSlotState slot state (some err)
+              if isRestartableError err then
+                checkCancelledPost
+                let restarted ← startFreshState registered.registrationId profile cancel?
+                slot.stateRef.set (some restarted)
+                match ← (runOnce restarted).toBaseIO with
+                | .ok res => pure res
+                | .error retryErr =>
+                  if !(← restarted.session.client.isAlive) then
+                    liftClient <| closeSlotState slot restarted (some retryErr)
+                  throw <| PostAdmissionError.ofClientError retryErr
               else
                 throw <| PostAdmissionError.ofClientError err
-          checkCancelledSlow
-          let analysisId ← match partition?, activeState.chain? with
-            | some partition, some chain =>
-              match chain.findPrefixAnalysisId? partition items with
-              | some existingId => pure existingId
-              | none => allocAnalysisId
-            | _, _ => allocAnalysisId
-          if let some analysis := active? then
-            let generation ← allocGeneration
-            let hoverTimeoutMs := options.requestTimeoutMs?.getD
-              (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
-            slot.activeRef.set (some { analysisId, generation, analysis, hoverTimeoutMs })
-          let generatedErrors := match bundle.contexts[0]? with
-            | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
-            | none => #[]
-          let entry : CachedPrefix := {
-            analysisId
-            snapshot? := bundle.requests.find? (·.key == request.key)
-            generatedErrors }
-          let updated : LiveSessionState := match partition? with
-            | some partition =>
-              { activeState with
-                chain? := LiveChain.record activeState.chain? partition items request.key entry }
-            | none =>
-              -- Uncached analysis mutated the overlay; clear any prior cached chain.
-              { activeState with chain? := none }
-          slot.stateRef.set (some updated)
-          return entry
+            else
+              throw <| PostAdmissionError.ofClientError err
+        checkCancelledPost
+        let analysisId ← allocAnalysisId
+        if let some analysis := active? then
+          let hoverTimeoutMs := options.requestTimeoutMs?.getD
+            (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
+          slot.activeRef.set (some { analysisId, analysis, hoverTimeoutMs })
+        let generatedErrors := match bundle.contexts[0]? with
+          | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
+          | none => #[]
+        let entry : CachedPrefix := {
+          analysisId
+          snapshot? := bundle.requests.find? (·.key == request.key)
+          generatedErrors }
+        let updated : LiveSessionState := match partition? with
+          | some partition =>
+            { activeState with
+              chain? := LiveChain.record activeState.chain? partition items request.key entry }
+          | none =>
+            -- Uncached analysis mutated the overlay; clear any prior cached chain.
+            { activeState with chain? := none }
+        slot.stateRef.set (some updated)
+        return entry
       match ← postAdmission.toBaseIO with
       | .ok entry => return some (.ok entry prefixMeta)
       | .error { err := .cancelled _, .. } => return some .cancelled
@@ -581,7 +519,7 @@ automatically. Accumulated prefix requests are preserved if the new profile
 keeps the same `languageId` and reset automatically if `languageId` changes. -/
 def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT BaseIO m]
     (context : String) (config : LiveContextConfig) : m Unit := do
-  let registrationId ← (SessionPrivate.allocRegistrationId : BaseIO Nat)
+  let registrationId ← (SessionPrivate.allocId : BaseIO Nat)
   modifyEnv fun env =>
     let env := SessionPrivate.liveContextsExt.setState env <|
       (SessionPrivate.liveContextsExt.getState env).insert context { registrationId, config }
@@ -639,11 +577,11 @@ def liveSessionCacheSize (context : String) : BaseIO Nat := do
   let some state ← slot.stateRef.get | return 0
   return state.chain?.map SessionPrivate.LiveChain.cachedSnapshotCount |>.getD 0
 
-/-- Read-only test probe returning `(analysisId, generation)` of the published `ActiveOverlay`, if any. -/
-def liveActiveOverlayIds? (context : String) : BaseIO (Option (Nat × Nat)) := do
+/-- Read-only test probe returning the `AnalysisId` of the published `ActiveOverlay`, if any. -/
+def liveActiveAnalysisId? (context : String) : BaseIO (Option Nat) := do
   let some slot ← SessionPrivate.getSlot? context | return none
   let some active ← slot.activeRef.get | return none
-  return some (active.analysisId.id, active.generation)
+  return some active.analysisId.id
 
 end Internal
 

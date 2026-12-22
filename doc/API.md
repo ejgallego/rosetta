@@ -305,36 +305,36 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   stale hovers. Live analysis runs only when both `rosetta.live = true` and
   `Elab.inServer = true` (never during batch `lake build`):
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
-    uncontended/blocking slot serialization, keeping cancellable slot waits
-    responsive even with `-j1`), `OwnedDocument` reuse via `didChange` when the
-    overlay path is stable, focused single-request queries, an active-chain
-    prefix cache (`O(N)` retained prefix items across the current document
-    chain, with per-focus snapshots stored per distinct focus—serving unchanged
-    prose edits with zero RPCs and no 256-entry FIFO cliff while trimming
-    diverging branches before overlay mutation so ordinary code edits,
-    recoverable diagnostic failures, and `Ctrl+Z` undos flow through normal
-    `didChange` to the warm server, and clearing the chain before uncached
-    `providerCacheKey? := none` analyses), and an explicitly published `ActiveOverlay` (`ActiveAnalysis` +
-    process-unique `AnalysisId` & fresh publication `generation`) invalidated
-    before every overlay mutation and never inferred from a prefix cache hit
-    alone (reusing the same `AnalysisId` within a live session only across
-    identical focus-only prefixes when `providerCacheKey?` is `some _`, never
-    from composed overlay text alone).
-  - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?` and
-    `cancel?`, converting via `LiveAnalysisOptions.toAnalysisOptions` with
-    `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`), so partial
-    overrides such as `{ requestTimeoutMs? := some 2000 }` never re-enable
-    speculative per-token code-block hover bursts. Explicit `{lspRef}` queries
-    remain eager, while `textDocument/hover` is served on demand through a
-    strictly read-only chained LSP handler (covering Lean top-level constants,
-    tokenless servers such as `coq-lsp`, Rust, C++, and Isabelle; lock-free
-    against elaboration, never mutating the warm overlay, preserving
-    native/`CustomHover` results, bridging both LSP and edit cancellation, and
-    falling back safely to the underlying Lean/Verso hover whenever the active
-    `AnalysisId`/generation does not match—such as after deleting a trailing
-    code block or undoing a cancelled mid-flight edit until the next edit
-    refreshes the overlay). Live providers execute as trusted in-process Lean
-    callbacks and must honor cooperative cancellation and prompt resolution.
+    slot serialization woken immediately via push-based `IO.CancelToken.onSet`,
+    allowing a blocked waiter to cancel under `-j1` with zero polling
+    threads), `OwnedDocument` reuse via `didChange` when the overlay path is
+    stable, focused single-request queries, an active-chain prefix cache
+    (`O(N)` retained prefix items with at most one cached snapshot per prefix
+    step—serving unchanged tail-focused prose edits with zero RPCs and no
+    256-entry FIFO cliff while trimming diverging branches before overlay mutation so ordinary
+    code edits, recoverable diagnostic failures, and `Ctrl+Z` undos flow
+    through normal `didChange` to the warm server, and clearing the chain
+    before uncached `providerCacheKey? := none` analyses), and an explicitly
+    published `ActiveOverlay` (`ActiveAnalysis` + strictly fresh process-unique
+    `AnalysisId`) invalidated before every overlay mutation and never inferred
+    from a prefix cache hit alone.
+  - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?`,
+    converting via `LiveAnalysisOptions.toAnalysisOptions` with
+    `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`; live
+    cancellation is driven automatically by Lean's `Core.Context.cancelTk?`),
+    so partial overrides such as `{ requestTimeoutMs? := some 2000 }` never
+    re-enable speculative per-token code-block hover bursts. Explicit
+    `{lspRef}` queries remain eager, while `textDocument/hover` is served on
+    demand through a strictly read-only chained LSP handler (covering Lean
+    top-level constants, tokenless servers such as `coq-lsp`, Rust, C++, and
+    Isabelle; lock-free against elaboration, never mutating the warm overlay,
+    preserving native/`CustomHover` results, bridging both LSP and edit
+    cancellation, and falling back safely to the underlying Lean/Verso hover
+    whenever the active `AnalysisId` does not match—such as after deleting a
+    trailing code block or undoing a cancelled mid-flight edit until the next
+    foreign-code edit refreshes the overlay). Live providers execute as trusted in-process
+    Lean callbacks and must honor cooperative cancellation and prompt
+    resolution.
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
     resets the accumulated prefix for `context` whenever `profile.languageId`
     changes (via `registerLiveContext` or dynamically in `resolve`) while
@@ -362,12 +362,10 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     starting a prover or polluting `livePrefixExt` on rollback (`none`) or any
     exception during `action` (including `CoreM` resource limits and interrupts;
     once outer flushing begins, earlier flushed LSP writes cannot roll back).
-    Because the queue is stored in a branch-local `EnvExtension` stack of
-    liveness-tracked frames, take any environment savepoint inside the active
-    transaction if code may restore it and project again before returning;
-    restoring a completed inner scope's savepoint skips dead frames to reach the
-    nearest enclosing live transaction (or runs directly once no live
-    transaction remains).
+    Callers restoring an `Environment` savepoint inside `action` must capture
+    it within the active scope and must not restore an inner savepoint after
+    `withDeferredLiveProjections` returns (violating this contract fails
+    silently by leaving subsequent projections queued and unflushed).
   - Close warm sessions explicitly via `closeLiveSession context` or
     `closeLiveSessions` (which detach existing pool entries before retiring
     them, so concurrent calls allocate a fresh slot). See
