@@ -7,7 +7,7 @@ module
 
 public import VersoRosetta.Live.Session
 import all VersoRosetta.Live.Session
-import VersoRosetta.Live.Hover
+public import VersoRosetta.Live.Hover
 public import VersoRosetta.Editor
 
 namespace VersoRosetta
@@ -130,6 +130,7 @@ Switching languages (either via `registerLiveContext` or dynamically in
 different languages are never mixed. Never fails document elaboration:
 cancellations return silently and other server errors emit a warning at
 `fallbackRef`. -/
+@[nospecialize]
 def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
@@ -175,6 +176,7 @@ begins, earlier flushed LSP writes cannot roll back). Callers restoring an
 and must not restore an inner savepoint after `withDeferredLiveProjections`
 returns (violating this contract fails silently by leaving subsequent
 projections queued and unflushed). -/
+@[nospecialize]
 def withDeferredLiveProjections
     {m : Type → Type} {α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
     [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]

@@ -2259,7 +2259,9 @@ run_cmd do
           "open VersoRosetta.SessionPrivate\n#check releaseSlot",
           "open VersoRosetta.SessionPrivate\n#check LiveChain",
           "open VersoRosetta.SessionPrivate\n#check ChainEntry",
-          "open VersoRosetta.SessionPrivate\n#check ChainPartition"] do
+          "open VersoRosetta.SessionPrivate\n#check ChainPartition",
+          "open VersoRosetta.ManualPrivate\n#check hashHex",
+          "open VersoRosetta.ManualPrivate\n#check parseLineStarts"] do
         let (probeMsgs, _, _) ← elabOpts baseOpts probe
         unless probeMsgs.hasErrors do
           Lean.throwError m!"ordinary downstream consumer unexpectedly accessed private live session API:\n{probe}"
@@ -3141,6 +3143,62 @@ private def runIncrementalDocLiveTests (hoverRoot : System.FilePath)
   let h6Nat ← IO.ofExcept <| (← (d6.hover ⟨lB1, 14⟩ 60000).toBaseIO).mapError toString
   check (!(h6Nat.any (·.text.contains "Nat")))
     s!"#doc trailing-block deletion queried mismatched [b1, b2] overlay: {repr (h6Nat.map (·.text))}"
+  -- (6) Full `module` `#doc` with `set_option rosetta.live true`, `meta import RosettaProverProfiles`,
+  -- custom `public meta` `@[code_block]` + `@[directive]` using `pendingCodeRequest`,
+  -- `projectLivePendingRequest`, and `withDeferredLiveProjections`, plus live hover & semantic tokens.
+  let modDocText := String.intercalate "\n" [
+    "module",
+    "public import VersoManual",
+    "public import VersoRosetta",
+    "meta import RosettaProverProfiles",
+    "public section",
+    "open Verso Verso.Doc Verso.Doc.Elab Verso.Genre Verso.Genre.Manual VersoRosetta Rosetta",
+    "set_option rosetta.live true",
+    s!"run_cmd VersoRosetta.registerLiveProfile \"e2e-mod-doc\" (Rosetta.ProverProfiles.leanProfile · \{",
+    s!"    client := \{ command := \"lean\", args := #[\"--server\"], root := {repr hoverRoot.toString}, timeoutMs := 60000 }",
+    "    document? := some \"_RosettaE2EModDoc.lean\"",
+    "    preamble := \"open Nat\" })",
+    "@[code_block]",
+    "public meta def modCustomBlock : CodeBlockExpanderOf CodeConfig",
+    "  | config, contents => do",
+    "    let req ← pendingCodeRequest config contents",
+    "    projectLivePendingRequest req (← Lean.getRef)",
+    "    ``(Block.other (Block.lspCode $(Lean.quote req)) #[])",
+    "@[directive]",
+    "public meta def modTxWrap : DirectiveExpanderOf Unit",
+    "  | (), blocks => do",
+    "    let some elaborated ← VersoRosetta.withDeferredLiveProjections do",
+    "      return some (← blocks.mapM elabBlock)",
+    "      | ``(Block.concat #[])",
+    "    ``(Block.concat #[$elaborated,*])",
+    "#doc (Manual) \"Module Live Doc\" =>",
+    "",
+    ":::modTxWrap",
+    "```modCustomBlock \"m1\" (context := \"e2e-mod-doc\")",
+    "def modStep (n : Nat) : Nat := succ n",
+    "```",
+    "",
+    "```lspCode \"m2\" (context := \"e2e-mod-doc\")",
+    "theorem checkModStep : modStep 1 = 2 := rfl",
+    "```",
+    ":::",
+    "",
+    "Ref: {lspRef \"mr1\" (context := \"e2e-mod-doc\")}[`modStep`].",
+    ""]
+  let dMod ← stepDoc d6 modDocText "module-doc"
+  let lM1 ← findLine modDocText "def modStep"
+  let lM2 ← findLine modDocText "theorem checkModStep"
+  let hModNat ← IO.ofExcept <| (← (dMod.hover ⟨lM1, 17⟩ 60000).toBaseIO).mapError toString
+  let hModRfl ← IO.ofExcept <| (← (dMod.hover ⟨lM2, 41⟩ 60000).toBaseIO).mapError toString
+  check (hModNat.any (·.text.contains "Nat") && hModRfl.any (·.text.contains "rfl"))
+    s!"module #doc live hovers failed: nat={repr (hModNat.map (·.text))}, rfl={repr (hModRfl.map (·.text))}"
+  let modSemToks ← IO.ofExcept <| (← (dMod.semanticTokens (timeoutMs := 60000)).toBaseIO).mapError toString
+  let hasModDefKw := modSemToks.any fun span =>
+    span.tokenType == "keyword" && span.range == ⟨⟨lM1, 0⟩, ⟨lM1, 3⟩⟩
+  let hasModThmKw := modSemToks.any fun span =>
+    span.tokenType == "keyword" && span.range == ⟨⟨lM2, 0⟩, ⟨lM2, 7⟩⟩
+  check (hasModDefKw && hasModThmKw)
+    s!"module #doc missing live keyword semantic tokens on lines {lM1} (0..3) and {lM2} (0..7): {repr ((modSemToks.filter fun s => s.range.start.line == lM1 || s.range.start.line == lM2).map fun s => (s.tokenType, s.range.start.line, s.range.start.character, s.range.end.character))}"
 
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."

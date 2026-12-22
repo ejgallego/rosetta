@@ -222,6 +222,25 @@ Rendered error text is diagnostic prose, not a machine interface.
 
 ## Bundles, coordinates, and Verso bridge (`import VersoRosetta`)
 
+All `Rosetta`, `RosettaProverProfiles`, and `VersoRosetta` library modules use
+Lean 4's `module` system:
+- `VersoRosetta.Manual.Intent` (`CodeConfig`, `AuthoredSource`, `PendingRequest`,
+  `PendingRequest.toRequest`, `SourceResolver`, `sourceContentHash`,
+  `requestKey`, `pendingSourceExcerpt`), `VersoRosetta.Live`, and
+  `VersoRosetta.Editor` are exported in both object and `meta` phases.
+- Elaboration expanders and helpers (`lspCode`, `lspRef`, `pendingCodeRequest`,
+  `pendingReferenceRequest`, `projectLivePendingRequest`, and `Quote`/`FromArgs`
+  instances) are `public meta`.
+- Runtime AST, collection/enrichment, and HTML rendering helpers (`Block.lspCode`,
+  `Inline.lspReference`, `Block.lspSource`, `Payload`, `SourceExcerptPayload`,
+  `collect`, `collectExcerpts`, `enrich`, `resolveModuleSources*`, `sourceHtml`,
+  `codeHtml`, `referenceHtml`, `snapshotHtml`, `css`, `hoverJs`) are object-phase
+  (add `meta import VersoRosetta` only if calling them from `meta` code).
+- Downstream `module` documents can use `import VersoRosetta` (plus
+  `meta import RosettaProverProfiles` when calling prover profile constructors
+  inside `run_cmd`); downstream `module` libraries defining `public meta`
+  expanders should use `public import VersoRosetta`.
+
 - **Portable bundles**: Bundle revision 3 stores `RequestSnapshot` records
   (`key`, `context`, `kind`, `text`, `languageId`, `tokens`, `diagnostics`,
   `queries`) with no authored `origins`, projecting diagnostics (including

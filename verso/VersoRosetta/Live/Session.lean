@@ -517,6 +517,7 @@ Re-registering bumps the context revision, clears any latched startup failure
 and active hover identity for `context`, and invalidates cached snapshots
 automatically. Accumulated prefix requests are preserved if the new profile
 keeps the same `languageId` and reset automatically if `languageId` changes. -/
+@[nospecialize]
 def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT BaseIO m]
     (context : String) (config : LiveContextConfig) : m Unit := do
   let registrationId ← (SessionPrivate.allocId : BaseIO Nat)
@@ -531,6 +532,7 @@ def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
 
 /-- Convenience wrapper over `registerLiveContext` for static prover profiles:
 passes `context` to `mkProfile` lazily so the context key is written only once. -/
+@[nospecialize]
 def registerLiveProfile {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT BaseIO m]
     (context : String) (mkProfile : String → EIO ClientError ContextProfile)
     (options : LiveAnalysisOptions := {}) : m Unit :=

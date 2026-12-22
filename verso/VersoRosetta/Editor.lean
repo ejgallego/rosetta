@@ -326,6 +326,7 @@ spans affected by a bare CR surviving in `FileMap.source` (where Lean's LF-only
 non-persistent, branch-local `EnvExtension` (`asyncMode := .local`). Pass a
 reusable `EditorSourceIndex` when projecting multiple snapshots in the same
 buffer to avoid rescanning the file. -/
+@[nospecialize]
 def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
     (request : Request) (snapshot : RequestSnapshot) (fallbackRef : Syntax)

@@ -3,11 +3,14 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import Rosetta.Document
-import VersoRosetta.Sanitize
+module
+
+public import Rosetta.Document
+public import VersoRosetta.Sanitize
 import MD4Lean
-import Verso.Doc.Html
-import Verso.Doc.TeX
+public import Verso.Doc.Html
+
+public section
 
 namespace VersoRosetta
 open Lean Verso Rosetta
@@ -193,6 +196,7 @@ private def rangedSourceHtml {g : Doc.Genre} (text : String) (tokens? : Option (
   return out
 
 /-- Render source from ranged overlays, escaping hover text in Verso's shared table. -/
+@[nospecialize]
 def sourceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (localLink : String → Option String := fun _ => none)
     (externalLink : DefinitionTarget → Option String := fun _ => none)
@@ -229,6 +233,7 @@ private def panelHtml {g : Doc.Genre} (source : Code.HighlightHtmlM g Html)
     Html.element "pre" #[] <| Html.element "code" #[("class", "hl lsp")] (← source),
     diagnostics]
 
+@[nospecialize]
 def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)
     (externalLink : DefinitionTarget → Option String := fun _ => none)
@@ -236,6 +241,7 @@ def codeHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot
   panelHtml (sourceHtml text snapshot? localLink externalLink) (snapshot?.map (·.tokens))
     (snapshot?.map (diagnosticsHtml · origins) |>.getD .empty) attrs
 
+@[nospecialize]
 def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSnapshot)
     (attrs : Array (String × String) := #[]) (localLink : String → Option String := fun _ => none)
     (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html := do
@@ -243,6 +249,7 @@ def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSna
     (← sourceHtml text snapshot? localLink externalLink (isReference := true))
 
 /-- Render a standalone workspace slice with diagnostics numbered in the original file. -/
+@[nospecialize]
 def snapshotHtml {g : Doc.Genre} (snapshot : SourceSnapshot) (attrs : Array (String × String) := #[])
     (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
   let tokens? := some snapshot.tokens

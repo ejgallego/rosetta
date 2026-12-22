@@ -3,6 +3,8 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
+module
+
 import RosettaProverProfiles
 open Lean Rosetta Rosetta.ProverProfiles
 
@@ -292,7 +294,7 @@ private def runClangd (command root output : String) : EIO ClientError Unit := d
         "clangd analysis altered the file or leaked its document scope"
       IO.println s!"clangd {language}: real file, indexed symbol, overlay references, tokens and diagnostics passed"
 
-def main (args : List String) : IO Unit :=
+public def main (args : List String) : IO Unit :=
   match args with
   | ["clangd", command, root, output] => (runClangd command root output).toIO (IO.userError ∘ toString)
   | [language, command, root, wrapper, trace] => (run language command root wrapper trace).toIO (IO.userError ∘ toString)

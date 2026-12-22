@@ -3,200 +3,64 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import VersoRosetta.Render
-import VersoRosetta.Sanitize
-import VersoRosetta.Live
+module
+
+public import VersoRosetta.Manual.Intent
+public meta import VersoRosetta.Manual.Intent
+import all VersoRosetta.Manual.Intent
+meta import all VersoRosetta.Manual.Intent
+public import VersoRosetta.Render
+public import VersoRosetta.Sanitize
+public import VersoRosetta.Live
+public meta import VersoRosetta.Live
+public meta import VersoRosetta.Editor
 import Rosetta.FileUri
-import VersoManual
+public meta import Rosetta.FileUri
+public import VersoManual
+public meta import Verso.Doc.ArgParse
+public meta import Verso.Doc.Elab.Monad
+public meta import Verso.Doc.Elab.Block
+public meta import Verso.Doc.Elab.Inline
+
+public section
 
 namespace VersoRosetta
 open Lean Lean.Elab Verso Verso.Doc Verso.Doc.Elab Verso.Genre.Manual Rosetta
 open Verso.Genre (Manual)
+open ManualPrivate
 
-private def hashHex (value : UInt64) : String := value.toBitVec.toHex
-
-/-- Compact 64-bit content hash for raw disk files used to detect stale or modified
-authored sources. Normalizes CRLF to LF once to match Lean's `FileMap.source`. -/
-def sourceContentHash (text : String) : String :=
-  hashHex (hash text.crlfToLf)
-
-private def isLowerHexDigit (c : Char) : Bool :=
-  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
-
-private def validateContentHash (digest : String) : Except String Unit := do
-  unless digest.length == 16 && digest.all isLowerHexDigit do
-    throw s!"invalid authored source hash: {repr digest}"
-
-private def sourceModuleComponents? (mod : Name) : Option (Array String) := do
-  guard (!mod.isAnonymous)
-  mod.components.toArray.mapM fun
-    | .str _ part => some part
-    | _ => none
-
-private def validateSourceModule (mod : Name) : Except String Unit := do
-  let invalid := s!"invalid authored source module: {mod}"
-  let some parts := sourceModuleComponents? mod | throw invalid
-  unless parts.all (fun part => !part.isEmpty && part != "." && part != ".." &&
-      !part.any (fun c => #['/', '\\', '\x00', ':'].contains c)) do
-    throw invalid
-
-private def validatePackageId (mod : Name) (packageId? : Option String) : Except String Unit := do
-  if let some pkgId := packageId? then
-    if pkgId.trimAscii.isEmpty || pkgId.contains '\x00' then
-      throw s!"invalid authored package id for {mod}: {repr pkgId}"
-
-/-- Authored Lean module, content digest, and optional Lake package identity
-recorded when compiling a Manual. Contains no filesystem paths so Lake artifacts
-remain relocatable across checkouts and `srcDir` moves. -/
-structure AuthoredSource where
-  module : Name
-  contentHash : String
-  /-- Owning compiler package identity (`Environment.getModulePackage?`), when built inside a Lake package. -/
-  packageId? : Option String := none
-deriving BEq
-
-private def validateAuthoredSource (src : AuthoredSource) : Except String Unit := do
-  validateSourceModule src.module
-  validateContentHash src.contentHash
-  validatePackageId src.module src.packageId?
-
-private def quoteOptionWith (f : α → TSyntax `term) : Option α → TSyntax `term
-  | none => mkCIdent ``Option.none
-  | some value => Syntax.mkCApp ``Option.some #[f value]
-
-instance : Quote AuthoredSource where
+meta instance : Quote AuthoredSource where
   quote source :=
     ⟨Syntax.mkCApp ``AuthoredSource.mk #[
-      quoteNameMk source.module, quote source.contentHash,
-      quoteOptionWith quote source.packageId?]⟩
+      quoteNameMk source.module, quote source.contentHash, quote source.packageId?]⟩
 
-instance : ToJson AuthoredSource where
-  toJson source :=
-    -- ToJson is total. Use a present, invalid component list for names with
-    -- numeric components or no components, so they cannot decode as synthetic.
-    let parts := (sourceModuleComponents? source.module).getD #[]
-    let fields := [("module", toJson parts), ("contentHash", toJson source.contentHash)]
-    let fields := match source.packageId? with
-      | some pkgId => fields ++ [("packageId", toJson pkgId)]
-      | none => fields
-    Json.mkObj fields
+meta instance : Quote RequestKind where
+  quote
+    | .code => mkCIdent ``RequestKind.code
+    | .reference => mkCIdent ``RequestKind.reference
 
-private def optionalStringField (json : Json) (field : String) : Except String (Option String) := do
-  match json.getObjVal? field with
-  | .error _ | .ok .null => return none
-  | .ok value => return some (← fromJson? value)
-
-instance : FromJson AuthoredSource where
-  fromJson? json := do
-    let parts ← json.getObjValAs? (Array String) "module"
-    let mod := parts.foldl Name.str Name.anonymous
-    let contentHash ← json.getObjValAs? String "contentHash"
-    let packageId? ← optionalStringField json "packageId"
-    let src : AuthoredSource := { module := mod, contentHash, packageId? }
-    validateAuthoredSource src
-    return src
-
-/-- Compiled intent stores an authored source (module and content hash) and a compact line map. -/
-structure PendingRequest where
-  key : String
-  context : String
-  kind : RequestKind
-  text : String
-  source? : Option AuthoredSource
-  lineStarts : String
-deriving instance Quote for RequestKind
-
-instance : Quote PendingRequest where
+meta instance : Quote PendingRequest where
   quote request :=
     ⟨Syntax.mkCApp ``PendingRequest.mk #[
       quote request.key, quote request.context, quote request.kind, quote request.text,
-      quoteOptionWith quote request.source?, quote request.lineStarts]⟩
+      quote request.source?, quote request.lineStarts]⟩
 
-instance : ToJson PendingRequest where
-  toJson request :=
-    Json.mkObj [
-      ("key", toJson request.key), ("context", toJson request.context),
-      ("kind", toJson request.kind), ("text", toJson request.text),
-      ("source", toJson request.source?), ("lineStarts", toJson request.lineStarts)]
-
-instance : FromJson PendingRequest where
-  fromJson? json := do
-    return {
-      key := ← json.getObjValAs? String "key", context := ← json.getObjValAs? String "context"
-      kind := ← json.getObjValAs? RequestKind "kind", text := ← json.getObjValAs? String "text"
-      source? := ← json.getObjValAs? (Option AuthoredSource) "source"
-      lineStarts := ← json.getObjValAs? String "lineStarts" }
-
-/-- Resolve an authored Lean module to the URI for this analysis or replay. -/
-abbrev SourceResolver := Name → Except String String
-
-private def validateSourceDir (dir : System.FilePath) : Except String Unit := do
-  let path := dir.toString
-  if path.contains '\x00' then throw "authored source directory contains NUL"
-  if let drive :: ':' :: rest := path.toList then
-    if drive.isAlpha && !(rest.head?.any (fun c => c == '/' || c == '\\')) then
-      throw s!"authored source directory must not be drive-relative: {dir}"
-  unless dir.isAbsolute do throw s!"authored source directory must be absolute: {dir}"
-
-private def parseLineNumber (text : String) : Option Nat := do
-  guard (!text.isEmpty && text.all Char.isDigit)
-  text.toNat?
-
-private def parseLineStarts (key text lineStarts : String) : Except String (Array Lsp.Position) := do
-  let entries := lineStarts.splitOn ";"
-  unless entries.length == (SourceIndex.ofString text).lineCount do
-    throw s!"invalid authored line count: {key}"
-  let mut positions := Array.mkEmpty entries.length
-  for entry in entries do
-    let invalid := s!"invalid authored line start: {repr entry}"
-    let [line, character] := entry.splitOn ":" | throw invalid
-    let some line := parseLineNumber line | throw invalid
-    let some character := parseLineNumber character | throw invalid
-    if positions.back?.any (fun (previous : Lsp.Position) => previous.line ≥ line) then
-      throw s!"authored line starts must be strictly increasing: {key}"
-    positions := positions.push ⟨line, character⟩
-  return positions
-
-/-- Convert a compiled `PendingRequest` into a concrete `Request` using the
-given `SourceResolver`. Validates authored source metadata, URI well-formedness,
-and line-start monotonicity. -/
-def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceResolver) :
-    Except String Request := do
-  let uri ← match pending.source? with
-    | none => pure "authored:///<input>"
-    | some src => do
-      validateAuthoredSource src
-      let uri ← resolveSource src.module
-      let invalid := s!"invalid authored source URI for {src.module}"
-      if uri.isEmpty || uri.contains '\x00' then throw invalid
-      if uri.toLower.startsWith "file:" then
-        if uri.any (fun (c : Char) => c.isWhitespace || c.toNat ≤ 0x20 || c.toNat == 0x7f) then
-          throw invalid
-        let some path := localFileUriPath? uri | throw invalid
-        (validateSourceDir path).mapError fun _ => invalid
-      pure uri
-  let positions ← parseLineStarts pending.key pending.text pending.lineStarts
-  let origins := positions.map fun pos => { uri, line := pos.line, character := pos.character : LineOrigin }
-  return {
-    key := pending.key, context := pending.context, kind := pending.kind
-    text := pending.text, origins }
-
-private def quotePosition (pos : Lsp.Position) : TSyntax `term :=
-  ⟨Syntax.mkCApp ``Lsp.Position.mk #[quote pos.line, quote pos.character]⟩
-
-private def quoteRange (range : Lsp.Range) : TSyntax `term :=
-  ⟨Syntax.mkCApp ``Lsp.Range.mk #[quotePosition range.start, quotePosition range.end]⟩
-
-instance : Quote SourceTarget where
+meta instance : Quote SourceTarget where
   quote
     | .symbol name container? =>
-      ⟨Syntax.mkCApp ``SourceTarget.symbol #[quote name, quoteOptionWith quote container?]⟩
+      ⟨Syntax.mkCApp ``SourceTarget.symbol #[quote name, quote container?]⟩
     | .file path range? =>
-      ⟨Syntax.mkCApp ``SourceTarget.file #[quote path, quoteOptionWith quoteRange range?]⟩
+      let opt := match range? with
+        | none => mkCIdent ``Option.none
+        | some range =>
+          let s : TSyntax `term := ⟨Syntax.mkCApp ``Lsp.Position.mk #[quote range.start.line, quote range.start.character]⟩
+          let e : TSyntax `term := ⟨Syntax.mkCApp ``Lsp.Position.mk #[quote range.end.line, quote range.end.character]⟩
+          Syntax.mkCApp ``Option.some #[⟨Syntax.mkCApp ``Lsp.Range.mk #[s, e]⟩]
+      ⟨Syntax.mkCApp ``SourceTarget.file #[quote path, opt]⟩
     | .definition reference extraLines =>
       ⟨Syntax.mkCApp ``SourceTarget.definition #[quote reference, quote extraLines]⟩
 
-instance : Quote SourceExcerptRequest where
+meta instance : Quote SourceExcerptRequest where
   quote req :=
     ⟨Syntax.mkCApp ``SourceExcerptRequest.mk #[quote req.key, quote req.context, quote req.target]⟩
 
@@ -245,9 +109,6 @@ def Payload.snapshot? : Payload → Option RequestSnapshot
 private def Payload.externalLink : Payload → DefinitionTarget → Option String
   | .pending _ => fun _ => none
   | .analyzed _ _ links => findExternalLink links
-
-/-- Logical identity is independent of delimiters and rendered occurrences. -/
-def requestKey (context key : String) : String := (toJson (context, key)).compress
 
 private def requestDomain : Name := ``Rosetta.Request
 
@@ -371,24 +232,20 @@ block_extension Block.lspSource (request : SourceExcerptRequest) via withHighlig
             s!"{sanitizeDiagnosticText diagnostic.message} (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"])
       return code ++ diagnostics
 
-structure CodeConfig where
-  key? : Option String
-  context : String
-
 section
 variable [Monad m] [MonadInfoTree m] [MonadResolveName m] [MonadEnv m] [MonadError m]
 
-instance : Verso.ArgParse.FromArgs CodeConfig m where
+meta instance : Verso.ArgParse.FromArgs CodeConfig m where
   fromArgs := CodeConfig.mk <$> optional (.positional `key .string) <*> .named' `context false
 end
 
-private initialize authoredSourceCache : EnvExtension (Option (EditorSourceIndex × String)) ←
+private meta initialize authoredSourceCache : EnvExtension (Option (EditorSourceIndex × String)) ←
   registerEnvExtension (pure none) (asyncMode := .local)
 
-private initialize requestOccurrences : EnvExtension (Std.HashMap String Nat) ←
+private meta initialize requestOccurrences : EnvExtension (Std.HashMap String Nat) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
-private def authoredKey (config : CodeConfig) (sourceModule? : Option Name) (kind : RequestKind)
+private meta def authoredKey (config : CodeConfig) (sourceModule? : Option Name) (kind : RequestKind)
     (text : String) : DocElabM String := do
   if let some key := config.key? then return requestKey config.context key
   let scope ← match sourceModule?.bind sourceModuleComponents? with
@@ -406,7 +263,7 @@ private def authoredKey (config : CodeConfig) (sourceModule? : Option Name) (kin
   setEnv (requestOccurrences.setState env (counts.insert identity (index + 1)))
   return (Json.arr #[toJson config.context, toJson "auto", toJson s!"{hashHex (hash identity)}-{index}"]).compress
 
-private def getAuthoredSourceCache (source : String) : DocElabM (EditorSourceIndex × String) := do
+private meta def getAuthoredSourceCache (source : String) : DocElabM (EditorSourceIndex × String) := do
   if let some cached := authoredSourceCache.getState (← getEnv) then
     if cached.1.index.text == source then return cached
   -- Lean's parser already applied `crlfToLf` once when building `FileMap.source`;
@@ -415,7 +272,7 @@ private def getAuthoredSourceCache (source : String) : DocElabM (EditorSourceInd
   modifyEnv fun env => authoredSourceCache.setState env (some cached)
   return cached
 
-private def isVirtualBuffer (fileName : String) : Bool :=
+private meta def isVirtualBuffer (fileName : String) : Bool :=
   (fileName.startsWith '<' && fileName.endsWith '>') ||
   fileName.toLower.startsWith "untitled:" ||
   match fileName.splitOn ":/" with
@@ -424,7 +281,7 @@ private def isVirtualBuffer (fileName : String) : Bool :=
       scheme.toLower != "file"
   | _ => false
 
-private def authoredSource : DocElabM (Option AuthoredSource) := do
+private meta def authoredSource : DocElabM (Option AuthoredSource) := do
   let fileName ← getFileName
   if isVirtualBuffer fileName then return none
   let path ← if fileName.toLower.startsWith "file:/" then
@@ -448,10 +305,10 @@ private def authoredSource : DocElabM (Option AuthoredSource) := do
   if let .error message := validatePackageId mod packageId? then throwError message
   return some { module := mod, contentHash, packageId? }
 
-private def encodeLineStart (position : Lsp.Position) : String :=
+private meta def encodeLineStart (position : Lsp.Position) : String :=
   s!"{position.line}:{position.character}"
 
-private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String × String) := do
+private meta def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String × String) := do
   let some rawRange := contents.raw.getRange? | throwError "LSP code requires source positions"
   let fileMap ← getFileMap
   let raw := rawRange.start.extract fileMap.source rawRange.stop
@@ -478,19 +335,19 @@ private def codeSource (contents : Lean.Doc.VersoCodeBlock) : DocElabM (String �
     lineStarts := lineStarts.push (encodeLineStart position)
   return (text, String.intercalate ";" lineStarts.toList)
 
-private def pendingRequest (config : CodeConfig) (kind : RequestKind) (text lineStarts : String) :
+private meta def pendingRequest (config : CodeConfig) (kind : RequestKind) (text lineStarts : String) :
     DocElabM PendingRequest := do
   let source? ← authoredSource
   let key ← authoredKey config (source?.map (·.module)) kind text
   return { key, context := config.context, kind, text, source?, lineStarts }
 
 /-- Build a compiled `PendingRequest` from an authored Verso code block without starting a prover. -/
-def pendingCodeRequest (config : CodeConfig) (contents : Lean.Doc.VersoCodeBlock) :
+meta def pendingCodeRequest (config : CodeConfig) (contents : Lean.Doc.VersoCodeBlock) :
     DocElabM PendingRequest := do
   let (text, lineStarts) ← codeSource contents
   pendingRequest config .code text lineStarts
 
-private def buildPendingReference (config : CodeConfig) (text : String) (stx : Syntax)
+private meta def buildPendingReference (config : CodeConfig) (text : String) (stx : Syntax)
     (allowQuoted : Bool := true) (label : String := "reference request")
     (errRef : Syntax := stx) : DocElabM PendingRequest := do
   if text.trimAscii.isEmpty || text.any (fun c => c == '\n' || c == '\r') then
@@ -514,22 +371,9 @@ private def buildPendingReference (config : CodeConfig) (text : String) (stx : S
 and its authored syntax node without starting a prover. Requires `stx`'s raw source to
 match either `text` directly or the unescaped quoted string literal `"<text>"` (in which
 case the recorded authored origin points at the first character inside the quotes). -/
-def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax) :
+meta def pendingReferenceRequest (config : CodeConfig) (text : String) (stx : Syntax) :
     DocElabM PendingRequest :=
   buildPendingReference config text stx
-
-/-- Build a relocatable `SourceExcerptRequest` targeting an existing workspace or
-external library symbol, file slice, or definition without starting a prover. -/
-def pendingSourceExcerpt [Monad m] [MonadError m] (context : String) (target : SourceTarget)
-    (key? : Option String := none) : m SourceExcerptRequest := do
-  if let .error msg := target.validate then
-    throwError msg
-  let key := match key? with
-    | some explicit => requestKey context explicit
-    | none =>
-      let identity := (Json.arr #[toJson context, toJson "excerpt", toJson target]).compress
-      (Json.arr #[toJson context, toJson "excerpt", toJson (hashHex (hash identity))]).compress
-  return { key, context, target }
 
 /-- Project live Rosetta diagnostics, hovers, and semantic tokens for `pending`
 when `rosetta.live` and `Elab.inServer` are enabled and a live provider is
@@ -537,7 +381,7 @@ registered for `pending.context`. Optional `checkProfile?` validates the resolve
 `ContextProfile` before client startup, cache lookup, or prefix recording.
 Custom Verso extensions built on `pendingCodeRequest` can call this alongside
 `lspCode`. -/
-def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax)
+meta def projectLivePendingRequest (pending : PendingRequest) (fallbackRef : Syntax)
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) : DocElabM Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
@@ -552,13 +396,13 @@ during batch builds. When `rosetta.live` is enabled in the Lean editor server
 and a live provider is registered for `config.context`, projects live
 diagnostics, hovers, and semantic tokens onto the editor buffer. -/
 @[code_block]
-def lspCode : CodeBlockExpanderOf CodeConfig
+meta def lspCode : CodeBlockExpanderOf CodeConfig
   | config, contents => do
     let request ← pendingCodeRequest config contents
     projectLivePendingRequest request (← getRef)
     ``(Block.other (Block.lspCode $(quote request)) #[])
 
-private def referenceSource (contents : Array Lean.Doc.VersoInline) :
+private meta def referenceSource (contents : Array Lean.Doc.VersoInline) :
     DocElabM (String × Syntax × Syntax) := do
   let fileMap ← getFileMap
   -- The parser can treat whitespace at the brackets as trivia.
@@ -577,7 +421,7 @@ private def referenceSource (contents : Array Lean.Doc.VersoInline) :
 
 /-- References record one authored inline in an explicitly named analysis context. -/
 @[role]
-def lspRef : RoleExpanderOf CodeConfig
+meta def lspRef : RoleExpanderOf CodeConfig
   | config, contents => do
     let (text, sourceSyntax, inline) ← referenceSource contents
     let request ← buildPendingReference config text sourceSyntax
