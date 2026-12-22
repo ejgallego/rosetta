@@ -415,6 +415,28 @@ private def validateExcerptsForProfile (profile : ContextProfile)
         profile.validateSource reference
         discard <| checkedReferenceOffset profile reference).mapError ClientError.invalidInput
 
+private def effectiveLineCount (index : SourceIndex) : Nat :=
+  if index.text.isEmpty then 0
+  else if index.text.endsWith "\n" || index.text.endsWith "\r" then index.lineCount - 1
+  else index.lineCount
+
+private def resolveWorkspaceExcerptUri (client : Client) (relPath : String) :
+    EIO ClientError String := do
+  let candidate := client.config.root / relPath
+  let canonical ← match ← (IO.FS.realPath candidate).toBaseIO with
+    | .ok p => pure p
+    | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) =>
+      throw <| ClientError.invalidInput s!"source excerpt file not found: {relPath}"
+    | .error err => throw <| ClientError.io err
+  unless isWithinDirectory client.config.root canonical do
+    throw <| ClientError.invalidInput s!"source excerpt path escapes workspace root: {relPath}"
+  match ← canonical.metadata.toBaseIO with
+  | .ok m =>
+    unless m.type == .file do
+      throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
+  | .error err => throw <| ClientError.io err
+  return (System.Uri.pathToUri canonical : String)
+
 private def captureExcerpt (client : Client) (profile : ContextProfile)
     (excerpt : SourceExcerptRequest) (options : AnalysisOptions) :
     EIO ClientError SourceExcerptSnapshot := do
@@ -426,26 +448,29 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
       let (_, snap) ← snapshotSymbol client profile.languageId name container? options (some collect)
       pure snap
     | .file relPath range? =>
-      let candidate := client.config.root / relPath
-      let canonical ← match ← (IO.FS.realPath candidate).toBaseIO with
-        | .ok p => pure p
-        | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) =>
-          throw <| ClientError.invalidInput s!"source excerpt file not found: {relPath}"
-        | .error err => throw <| ClientError.io err
-      unless isWithinDirectory client.config.root canonical do
-        throw <| ClientError.invalidInput s!"source excerpt path escapes workspace root: {relPath}"
-      match ← canonical.metadata.toBaseIO with
-      | .ok m =>
-        unless m.type == .file do
-          throw <| ClientError.invalidInput s!"source excerpt path is not a regular file: {relPath}"
-      | .error err => throw <| ClientError.io err
-      let uri := (System.Uri.pathToUri canonical : String)
+      let uri ← resolveWorkspaceExcerptUri client relPath
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled
         let evidence ← collect doc options.cancel?
         match range? with
         | some r => snapshotRange doc r options (some evidence)
         | none => snapshotDocument doc options (some evidence)
+    | .fileLines relPath startLine endLine =>
+      let uri ← resolveWorkspaceExcerptUri client relPath
+      client.withSourceDocument uri profile.languageId fun doc => do
+        options.checkCancelled
+        let docIndex := SourceIndex.ofString (← doc.text)
+        let totalLines := effectiveLineCount docIndex
+        if endLine > totalLines then
+          throw <| ClientError.invalidInput
+            s!"source excerpt line range {startLine}..{endLine} exceeds file length ({totalLines} lines): {relPath}"
+        let endIdx := endLine - 1
+        let some endCol := docIndex.lineLength? endIdx
+          | throw <| ClientError.invalidInput
+              s!"source excerpt line range {startLine}..{endLine} is out of bounds: {relPath}"
+        let range : Lsp.Range := ⟨⟨startLine - 1, 0⟩, ⟨endIdx, endCol⟩⟩
+        let evidence ← collect doc options.cancel?
+        snapshotSource doc (some range) options (some evidence) (docIndex? := some docIndex)
     | .definition reference extraLines =>
       let probeReq : Request := {
         key := "__rosetta_def_probe__", context := profile.key, kind := .reference

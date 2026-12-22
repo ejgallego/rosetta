@@ -80,9 +80,11 @@ def customSource : DirectiveExpanderOf CodeConfig
   | config, _ => do
     let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 2) config.key?
     let fileEx ← pendingSourceExcerpt config.context (.file "src/Lib.lean" (some ⟨⟨0, 0⟩, ⟨0, 4⟩⟩))
+    let linesEx ← pendingSourceExcerpt config.context (.fileLines "src/Lib.lean" 1 3)
     ``(Block.concat #[
       Block.other (Block.lspSource $(Lean.quote ex)) #[],
-      Block.blockquote #[Block.other (genre := Verso.Genre.Manual) (Block.lspSource $(Lean.quote fileEx)) #[]]])
+      Block.blockquote #[Block.other (genre := Verso.Genre.Manual) (Block.lspSource $(Lean.quote fileEx)) #[]],
+      Block.other (Block.lspSource $(Lean.quote linesEx)) #[]])
 
 #docs (Genre.Manual) extDoc "Custom ref and source excerpt" :=
 :::::::
@@ -97,11 +99,13 @@ See {customStrRef "r1" (context := "demo")}[`Nat.add`].
     requests[0]!.text == "Nat.add" && requests[0]!.origins.size == 1
 
 #guard (collectExcerpts extDoc.toPart).toOption.any fun excerpts =>
-  excerpts.size == 2 &&
+  excerpts.size == 3 &&
     excerpts[0]!.key == requestKey "demo" "ex-add" &&
     excerpts[0]!.target == .definition "Nat.add" 2 &&
     excerpts[1]!.context == "demo" &&
-    excerpts[1]!.target == .file "src/Lib.lean" (some ⟨⟨0, 0⟩, ⟨0, 4⟩⟩)
+    excerpts[1]!.target == .file "src/Lib.lean" (some ⟨⟨0, 0⟩, ⟨0, 4⟩⟩) &&
+    excerpts[2]!.context == "demo" &&
+    excerpts[2]!.target == .fileLines "src/Lib.lean" 1 3
 "#
   let (_, messages) ← Lean.Elab.process source ((← Lean.getEnv).setMainModule `CustomRefExt) (← Lean.getOptions)
   for message in messages.toList do
@@ -3644,6 +3648,43 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
   let exStripHtml ← IO.FS.readFile (exStripOut / "html-single/index.html")
   check (!exStripHtml.contains "https://docs.example/HOL/Nat#add_0")
     "re-enriching Block.lspSource without externalLink kept stale external URL"
+  -- TeX rendering for Block.lspCode and Block.lspSource escapes literal `\end{verbatim}` and
+  -- `\end{LeanVerbatim}` via `LeanVerbatim` + `Verso.Doc.TeX.escapeForVerbatim`.
+  let evilText := "// \\end{verbatim} and \\end{LeanVerbatim} {braces}\nfn ok() {}"
+  let evilCodeReq : PendingRequest := {
+    key := requestKey "tex-ctx" "evil-code", context := "tex-ctx", kind := .code
+    text := evilText ++ "\n", source? := none, lineStarts := "0:0;1:0;2:0" }
+  let evilExReq : SourceExcerptRequest := {
+    key := requestKey "tex-ctx" "evil-ex", context := "tex-ctx", target := .fileLines "src/lib.rs" 1 2 }
+  let evilExSnap : SourceSnapshot := {
+    uri := "file:///ws/src/lib.rs", range := ⟨⟨0, 0⟩, ⟨1, 10⟩⟩, text := evilText, languageId := "rust"
+    tokens := .ok #[], diagnostics := #[], queries := #[] }
+  let evilBundle : Bundle := {
+    contexts := #[{
+      key := "tex-ctx", languageId := "rust", diagnosticCoverage := "tex"
+      completion := .null, generatedDiagnostics := #[] }]
+    requests := #[{
+      key := evilCodeReq.key, context := "tex-ctx", kind := .code, text := evilCodeReq.text
+      languageId := "rust", tokens := .ok #[], diagnostics := #[], queries := #[] }]
+    excerpts := #[{ key := evilExReq.key, context := "tex-ctx", target := evilExReq.target, snapshot := evilExSnap }] }
+  let evilPart : Part Verso.Genre.Manual := {
+    title := #[], titleString := "TeX escaping", metadata := none
+    content := #[.other (Block.lspCode evilCodeReq) #[], .other (Block.lspSource evilExReq) #[]]
+    subParts := #[] }
+  let enrichedEvil ← IO.ofExcept <| enrich noResolver evilBundle evilPart
+  let evilTexOut := output / "tex-escape"
+  let evilTexCode ← manualMain enrichedEvil (options := []) (config := {
+    destination := evilTexOut, emitTeX := true, emitHtmlSingle := .no, emitHtmlMulti := .no, features := {} })
+  check (evilTexCode == 0) "TeX escaping Manual generation failed"
+  let evilTex ← IO.FS.readFile (evilTexOut / "tex/main.tex")
+  let escapedNeedle := "\\symbol{92}end\\symbol{123}verbatim\\symbol{125}"
+  let escapedLeanNeedle := "\\symbol{92}end\\symbol{123}LeanVerbatim\\symbol{125}"
+  check (!evilTex.contains "\\end{verbatim}" &&
+      (evilTex.splitOn "\\begin{LeanVerbatim}").length == 3 &&
+      (evilTex.splitOn "\\end{LeanVerbatim}").length == 3 &&
+      (evilTex.splitOn escapedNeedle).length == 3 &&
+      (evilTex.splitOn escapedLeanNeedle).length == 3)
+    s!"Block.lspCode / Block.lspSource TeX output failed to escape verbatim delimiters:\n{evilTex}"
   -- End-to-end live Lean LSP semanticTokens/full, semanticTokens/range (including Rosetta before
   -- native ```lean with mid-line ends, oversized UTF-16 columns, surrogate-interior bounds,
   -- later-command projection onto an earlier line, native-only ranges), and didChange shift check.

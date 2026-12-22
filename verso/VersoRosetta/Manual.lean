@@ -57,12 +57,22 @@ meta instance : Quote SourceTarget where
           let e : TSyntax `term := ⟨Syntax.mkCApp ``Lsp.Position.mk #[quote range.end.line, quote range.end.character]⟩
           Syntax.mkCApp ``Option.some #[⟨Syntax.mkCApp ``Lsp.Range.mk #[s, e]⟩]
       ⟨Syntax.mkCApp ``SourceTarget.file #[quote path, opt]⟩
+    | .fileLines path startLine endLine =>
+      ⟨Syntax.mkCApp ``SourceTarget.fileLines #[quote path, quote startLine, quote endLine]⟩
     | .definition reference extraLines =>
       ⟨Syntax.mkCApp ``SourceTarget.definition #[quote reference, quote extraLines]⟩
 
 meta instance : Quote SourceExcerptRequest where
   quote req :=
     ⟨Syntax.mkCApp ``SourceExcerptRequest.mk #[quote req.key, quote req.context, quote req.target]⟩
+
+private def verbatimTeXBlock (text : String) : Verso.Output.TeX :=
+  let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n"
+  let body := if normalized.endsWith "\n" then (normalized.dropEnd 1).copy else normalized
+  .seq #[
+    .raw "\\begin{LeanVerbatim}\n",
+    .raw (Verso.Doc.TeX.escapeForVerbatim body),
+    .raw "\n\\end{LeanVerbatim}\n"]
 
 private def findExternalLink (links : Array (DefinitionTarget × String))
     (target : DefinitionTarget) : Option String :=
@@ -172,11 +182,12 @@ block_extension Block.lspCode (request : PendingRequest) via withHighlighting wh
     match fromJson? (α := Payload) data with
     | .error message => Verso.reportError message *> pure .empty
     | .ok payload =>
-      let code ← go (.code payload.intent.text)
+      let code := verbatimTeXBlock payload.intent.text
       let diagnostics ← match payload.snapshot? with
         | none => pure Verso.Output.TeX.empty
         | some snapshot =>
-          go (.para #[.text <| String.intercalate "\n" <|
+          if snapshot.diagnostics.isEmpty then pure Verso.Output.TeX.empty
+          else go (.para #[.text <| String.intercalate "\n" <|
             snapshot.diagnostics.toList.map (fun diagnostic => sanitizeDiagnosticText diagnostic.message)])
       return code ++ diagnostics
 
@@ -225,7 +236,7 @@ block_extension Block.lspSource (request : SourceExcerptRequest) via withHighlig
     | .error message => Verso.reportError message *> pure .empty
     | .ok (.pending _) => pure Verso.Output.TeX.empty
     | .ok (.analyzed _ snapshot _) =>
-      let code ← go (.code snapshot.text)
+      let code := verbatimTeXBlock snapshot.text
       let diagnostics ← if snapshot.diagnostics.isEmpty then pure Verso.Output.TeX.empty
         else go (.para #[.text <| String.intercalate "\n" <|
           snapshot.diagnostics.toList.map fun diagnostic =>

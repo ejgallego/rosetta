@@ -268,7 +268,7 @@ def main():
              "#check Rosetta.Document.hover\n#check Rosetta.Client.lookupSymbols\n"
              "#check Rosetta.Bundle.parseJson\n#check Rosetta.Bundle.toJsonString\n"
              "#check Rosetta.Bundle.findExcerpt\n"
-             "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.validate\n"
+             "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.fileLines\n#check Rosetta.SourceTarget.validate\n"
              "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
              "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"

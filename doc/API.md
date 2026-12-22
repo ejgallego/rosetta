@@ -180,6 +180,11 @@ Describe workspace or external library excerpts with a relocatable `SourceTarget
 - `SourceTarget.file path range?` — resolves a workspace-relative POSIX path
   (rejecting absolute paths, backslashes, `.`/`..`, directories, and symlink
   escapes outside `client.config.root`).
+- `SourceTarget.fileLines path startLine endLine` — resolves a
+  workspace-relative POSIX path and inclusive 1-based line range
+  `[startLine, endLine]` (`startLine ≥ 1`, `endLine ≥ startLine`), handling EOF
+  both with and without a trailing newline and validating exact start/end lines
+  on replay.
 - `SourceTarget.definition reference extraLines` — probes a standalone reference
   using the profile's overlay preamble, `referenceEnvelope`, and
   `textDocument/definition`, rejects self-hits on the analysis overlay
