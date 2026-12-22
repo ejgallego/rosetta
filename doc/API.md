@@ -306,7 +306,7 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   `Elab.inServer = true` (never during batch `lake build`):
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     slot serialization woken immediately via push-based `IO.CancelToken.onSet`,
-    keeping cancellable slot waits responsive under `-j1` with zero polling
+    allowing a blocked waiter to cancel under `-j1` with zero polling
     threads), `OwnedDocument` reuse via `didChange` when the overlay path is
     stable, focused single-request queries, an active-chain prefix cache
     (`O(N)` retained prefix items with at most one cached snapshot per prefix
@@ -332,7 +332,7 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     cancellation, and falling back safely to the underlying Lean/Verso hover
     whenever the active `AnalysisId` does not match—such as after deleting a
     trailing code block or undoing a cancelled mid-flight edit until the next
-    edit refreshes the overlay). Live providers execute as trusted in-process
+    foreign-code edit refreshes the overlay). Live providers execute as trusted in-process
     Lean callbacks and must honor cooperative cancellation and prompt
     resolution.
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
@@ -364,7 +364,8 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     once outer flushing begins, earlier flushed LSP writes cannot roll back).
     Callers restoring an `Environment` savepoint inside `action` must capture
     it within the active scope and must not restore an inner savepoint after
-    `withDeferredLiveProjections` returns.
+    `withDeferredLiveProjections` returns (violating this contract fails
+    silently by leaving subsequent projections queued and unflushed).
   - Close warm sessions explicitly via `closeLiveSession context` or
     `closeLiveSessions` (which detach existing pool entries before retiring
     them, so concurrent calls allocate a fresh slot). See

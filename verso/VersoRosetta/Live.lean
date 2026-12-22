@@ -173,7 +173,8 @@ discards the scope's queued entries with zero prover work (once outer flushing
 begins, earlier flushed LSP writes cannot roll back). Callers restoring an
 `Environment` savepoint inside `action` must capture it within the active scope
 and must not restore an inner savepoint after `withDeferredLiveProjections`
-returns. -/
+returns (violating this contract fails silently by leaving subsequent
+projections queued and unflushed). -/
 def withDeferredLiveProjections
     {m : Type → Type} {α : Type} [Monad m] [MonadEnv m] [MonadFileMap m] [MonadInfoTree m]
     [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadReaderOf Core.Context m]

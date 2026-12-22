@@ -193,9 +193,10 @@ def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit :=
   slot.inUse.atomicallyOnce slot.released (return !(← get)) (set true)
 
 /-- Acquire `slot`, waking immediately via `IO.CancelToken.onSet` (`sync := true`)
-if any token in `coreCancels` fires — zero polling and responsive under `-j1`.
-Sets a waiter-local `cancelled` ref under `slot.inUse` before notifying because
-`IO.CancelToken.set` runs `onSet` callbacks before flipping `isSet`. -/
+if any token in `coreCancels` fires — zero polling, and a blocked waiter can
+cancel under `-j1`. Sets a waiter-local `cancelled` ref under `slot.inUse`
+before notifying because `IO.CancelToken.set` runs `onSet` callbacks before
+flipping `isSet`. -/
 def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken) :
     EIO ClientError Unit := do
   checkCancelled ClientError.cancelled coreCancels
