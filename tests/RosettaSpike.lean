@@ -833,6 +833,13 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
     "active write was not exercised or its interrupted transport was reused"
   check (activeElapsed < 1500) "active write deadline was unbounded"
   check (← active.close).complete "interrupted active writer was not stopped"
+  -- Verify a parked idle write watchdog wakes immediately on clean close.
+  let idle ← Client.start { command := "python3", args := #[server], root := "." }
+  IO.sleep 60
+  let idleCloseStart ← IO.monoMsNow
+  let idleReport ← idle.close
+  check (idleReport.complete && idleReport.workers.watchdog && (← IO.monoMsNow) - idleCloseStart < 500)
+    s!"idle client watchdog did not wake cleanly on close: {repr idleReport}"
   let small ← Client.start { command := "python3", args := #[server], root := ".", maxQueuedBytes := 4096 }
   check (← failsWith (small.request "test/large" (toJson large)) (fun error => error matches .queueFull)) "outbound bytes were unbounded"
   check ((← small.request "test/barrier" .null) == toJson true) "rejected frame corrupted the transport"

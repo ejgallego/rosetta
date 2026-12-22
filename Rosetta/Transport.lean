@@ -72,6 +72,7 @@ private structure State where
   active? : Option Outbound := none
   stopWriter : Bool := false
   writeWakeup : Std.Condvar
+  watchWakeup : Std.Condvar
   latestNotifications : Std.HashMap String Json := {}
   notifications : Array Json := #[]
   droppedNotifications : Nat := 0
@@ -96,6 +97,7 @@ private def failState (s : State) (error : ClientError) : BaseIO State := do
   let s := fail s error
   wakePending s
   s.writeWakeup.notifyOne
+  s.watchWakeup.notifyOne
   return s
 
 private def admit (s : State) (internal : Bool := false) : EIO ClientError Unit := do
@@ -182,6 +184,7 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State)
           set { s with
             cancelQueue := s.cancelQueue.extract 1 s.cancelQueue.size
             active? := some frame }
+          s.watchWakeup.notifyOne
           return (some frame, false)
         let some frame := s.queue[0]? | return (none, false)
         set { s with
@@ -190,6 +193,7 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State)
         -- Cancelled requests that have not started writing never reach the peer.
         if frame.requestId?.any (fun id => !s.pending.contains id) then return (none, false)
         modify fun s => { s with active? := some frame }
+        s.watchWakeup.notifyOne
         return (some frame, false)
       if stopped then break
       if let some frame := frame? then
@@ -200,25 +204,33 @@ private partial def writeLoop (input : IO.FS.Stream) (state : Std.Mutex State)
     set { s with active? := none }
 
 /-- A partially written frame cannot be cancelled and followed by another frame.
-The watchdog retires the transport and may claim forced termination under the
+The watchdog parks on `watchWakeup` while no write is in flight (zero idle
+polling), polls every 2 ms only while an outbound write is active, retires the
+transport on write timeout/failure, and may claim forced termination under the
 state mutex. Close claims termination if the watchdog has not already done so. -/
 private def watchWrites {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
-    (state : Std.Mutex State) : BaseIO (Bool × Array String) := do
+    (state : Std.Mutex State) (watchWakeup : Std.Condvar) : BaseIO (Bool × Array String) := do
   repeat
-    let now ← IO.monoMsNow
-    let (claimKill, stopped) ← state.atomically do
+    let (claimKill, stopped, waitMs?) ← state.atomicallyOnce watchWakeup
+      (do
+        let s ← get
+        return s.closing || s.terminationClaimed || s.active?.isSome || s.stopWriter) do
       let s ← get
-      if s.closing || s.terminationClaimed then return (false, true)
-      if s.active?.any (fun frame => s.failure?.isSome || now ≥ frame.deadline) then
-        let s ← failState s (.deadline "write")
-        set { s with terminationClaimed := true }
-        return (true, false)
-      return (false, s.stopWriter && s.active?.isNone)
+      if s.closing || s.terminationClaimed then return (false, true, none)
+      if let some frame := s.active? then
+        let now ← IO.monoMsNow
+        if s.failure?.isSome || now ≥ frame.deadline then
+          let s ← failState s (.deadline "write")
+          set { s with terminationClaimed := true }
+          return (true, false, none)
+        return (false, false, some (min 2 (frame.deadline - now)))
+      return (false, s.stopWriter, none)
     if claimKill then
       return ← forceTerminate child (do pure (← child.tryWait).isNone)
         (state.atomically do modify fun s => { s with terminationSignaled := true })
     if stopped then return (false, #[])
-    IO.sleep 2
+    if let some ms := waitMs? then
+      IO.sleep ms.toUInt32
   return (false, #[])
 
 private def configurationResult (config : ClientConfig) (params : Json) : Json :=

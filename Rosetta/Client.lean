@@ -553,6 +553,7 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
     let s ← get
     set { s with stopWriter := true }
     s.writeWakeup.notifyOne
+    s.watchWakeup.notifyOne
   let watchdogJoined ← waitFor watchdogJoinTimeoutMs (IO.hasFinished client.watchdog)
   let (watchdogForced, watchdogErrors) ← if watchdogJoined then IO.wait client.watchdog
     else pure (false, #["termination watchdog exceeded its join deadline"])
@@ -560,6 +561,7 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
     let s ← get
     if s.terminationClaimed then return false
     set { s with terminationClaimed := true }
+    s.watchWakeup.notifyOne
     return true
   let (forced, errors) ← if !claimClose then
       pure (watchdogForced, watchdogErrors)
@@ -591,6 +593,7 @@ def Client.close (client : Client) : BaseIO CloseReport := do
     if s.closing then return false
     set { s with closing := true }
     wakePending s
+    s.watchWakeup.notifyOne
     return true
   if !owner then return (← IO.wait client.cleanup.result?).getD {}
   let report ← client.closeCore.catchExceptions fun error => pure { errors := #[error.toString] }
@@ -612,13 +615,14 @@ def Client.start (config : ClientConfig) (cancel? : Option Std.CancellationToken
     cwd := some config.root, env := config.env, setsid := true }).takeStdin
   let input := IO.FS.Stream.ofHandle inputHandle
   let writeWakeup ← Std.Condvar.new
-  let state ← Std.Mutex.new ({ writeWakeup } : State)
+  let watchWakeup ← Std.Condvar.new
+  let state ← Std.Mutex.new ({ writeWakeup, watchWakeup } : State)
   let stderrBytes ← IO.mkRef ByteArray.empty
   let stderrReader ← IO.asTask (drainStderr child.stderr stderrBytes) .dedicated
   let reader ← EIO.asTask
     (receiveLoop config (IO.FS.Stream.ofHandle child.stdout) state) .dedicated
   let writer ← EIO.asTask (writeLoop input state writeWakeup) .dedicated
-  let watchdog ← BaseIO.asTask (watchWrites child state) .dedicated
+  let watchdog ← BaseIO.asTask (watchWrites child state watchWakeup) .dedicated
   let cleanup ← IO.Promise.new
   let initializeResult ← IO.mkRef Json.null
   let sessionId ← nextClientId.atomically do
