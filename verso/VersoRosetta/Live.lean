@@ -125,9 +125,9 @@ authored order without running prover work until the outermost transactional
 scope commits. When `checkProfile?` is supplied, it runs after resolving the
 profile and before client startup, prefix-cache lookup, or prefix recording;
 returning `.error msg` logs a warning at `fallbackRef` and returns early.
-Switching languages (either via `registerLiveContext` or dynamically in
-`resolve`) resets the accumulated prefix for `request.context` so requests from
-different languages are never mixed. Never fails document elaboration:
+Switching languages (e.g., via `registerLiveContext` / `registerLiveProfile`)
+resets the accumulated prefix for `request.context` so requests from different
+languages are never mixed. Never fails document elaboration:
 cancellations return silently and other server errors emit a warning at
 `fallbackRef`. -/
 @[nospecialize]

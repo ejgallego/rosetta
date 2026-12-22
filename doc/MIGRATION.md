@@ -143,19 +143,22 @@ and `kill`), with no Linux `/proc` scanning:
     `LiveAnalysisOptions.toAnalysisOptions` always disables
     `maxQueriesPerCodeBlock` and `includeDefinitions`, while live cancellation
     is driven by Lean's `Core.Context.cancelTk?` via push-based
-    `IO.CancelToken.onSet`), `LiveContextConfig`,
+    `IO.CancelToken.onSet`), `LiveContextConfig` (`{ profile, options }`, with
+    registration as the explicit cache-invalidation boundary; dynamic
+    `providerCacheKey?` / `LiveContextConfig.ofProfile` removed),
     `registerLiveContext`, `registerLiveProfile`, `projectLiveRequest`,
     `projectLivePendingRequest`, `withDeferredLiveProjections`,
     `closeLiveSession`, `closeLiveSessions`, and a strictly read-only chained
     on-demand `textDocument/hover` handler backed by explicitly published
     `ActiveAnalysis` overlays keyed by a strictly fresh process-unique
     `AnalysisId` (with `Std.Condvar` slot locking woken by `IO.CancelToken.onSet`,
-    linear active-chain prefix caching with at most one snapshot per prefix step
-    that evicts diverging branches before overlay mutation so ordinary code edits
-    and `Ctrl+Z` undos flow through normal `didChange`, language-isolated prefix
-    resets, startup-error latching, and safe fallback to the underlying
-    Lean/Verso hover when the active `AnalysisId` mismatches, such as after
-    deleting a trailing code block).
+    local `.staleDocument` recovery on healthy clients without cold-restarting
+    the LSP server, linear active-chain prefix caching with at most one snapshot
+    per prefix step that evicts diverging branches before overlay mutation so
+    ordinary code edits and `Ctrl+Z` undos flow through normal `didChange`,
+    language-isolated prefix resets, startup-error latching, and safe fallback
+    to the underlying Lean/Verso hover when the active `AnalysisId` mismatches,
+    such as after deleting a trailing code block).
   - `projectLiveRequest` and `projectLivePendingRequest` accept an optional
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,

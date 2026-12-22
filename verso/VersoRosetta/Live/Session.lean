@@ -36,20 +36,14 @@ def LiveAnalysisOptions.toAnalysisOptions (options : LiveAnalysisOptions)
     cancel? }
 
 /-- Live analysis provider for one Rosetta context key while editing in the
-Lean server (`rosetta.live = true` and `Elab.inServer = true`). `resolve`
-returns the `ContextProfile` together with its optional cache partition key
-from a single read of any dynamic provider inputs (`some key` partitions the
-prefix cache by `key`; `none` disables memoization). -/
+Lean server (`rosetta.live = true` and `Elab.inServer = true`).
+Registration is the explicit cache-invalidation boundary: re-registering a
+context via `registerLiveContext` or `registerLiveProfile` invalidates cached
+snapshots and clears any latched startup failure while reusing a healthy
+matching `Client`. -/
 structure LiveContextConfig where
-  resolve : EIO ClientError (ContextProfile × Option String)
+  profile : EIO ClientError ContextProfile
   options : LiveAnalysisOptions := {}
-
-/-- Construct a `LiveContextConfig` for a profile with a fixed cache partition
-key (memoized by registration, canonical `ClientConfig`, language, provenance,
-and ordered prefix). -/
-def LiveContextConfig.ofProfile (profile : EIO ClientError ContextProfile)
-    (options : LiveAnalysisOptions := {}) : LiveContextConfig :=
-  { resolve := do return (← profile, some ""), options }
 
 end
 
@@ -105,7 +99,6 @@ initialize livePrefixExt : EnvExtension (Std.HashMap String LivePrefixState) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
 structure ChainPartition where
-  providerKey : String
   languageId : String
   provenance : String
 deriving BEq, Inhabited
@@ -263,15 +256,14 @@ def LiveChain.cachedSnapshotCount (chain : LiveChain) : Nat :=
   chain.entries.foldl (init := 0) fun acc e => if e.cached?.isSome then acc + 1 else acc
 
 /-- Trim `chain?` to its longest strict common prefix with `items` (at most
-`items.size - 1` entries) under `partition?`, returning `none` when `partition?`
-is `none` (uncached analysis), the partition changed, or no common prefix
-remains. Called before mutating the overlay so recoverable failures, non-tail
-focus passes, or cancellations after `syncOverlay` never leave stale branches
-cached. -/
-def LiveChain.trimForMutation (chain? : Option LiveChain) (partition? : Option ChainPartition)
+`items.size - 1` entries) under `partition`, returning `none` when the
+partition changed or no common prefix remains. Called before mutating the
+overlay so recoverable failures, non-tail focus passes, or cancellations after
+`syncOverlay` never leave stale branches cached. -/
+def LiveChain.trimForMutation (chain? : Option LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) : Option LiveChain :=
-  match partition?, chain? with
-  | some partition, some chain =>
+  match chain? with
+  | some chain =>
     if chain.partition == partition && !items.isEmpty then
       let limit := min chain.entries.size (items.size - 1)
       let commonLen := Id.run do
@@ -282,18 +274,18 @@ def LiveChain.trimForMutation (chain? : Option LiveChain) (partition? : Option C
       if commonLen == 0 then none
       else some { chain with entries := chain.entries.extract 0 commonLen }
     else none
-  | _, _ => none
+  | none => none
 
 def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) (focusKey : String) (entry : CachedPrefix) :
     Option LiveChain :=
   if items.isEmpty then none
   else if !items.back?.any (·.key == focusKey) then
-    LiveChain.trimForMutation chain? (some partition) items
+    LiveChain.trimForMutation chain? partition items
   else
     let k := items.size
     let baseEntries : Array ChainEntry :=
-      match LiveChain.trimForMutation chain? (some partition) items with
+      match LiveChain.trimForMutation chain? partition items with
       | some trimmed => trimmed.entries
       | none => #[]
     let entries := Id.run do
@@ -309,6 +301,13 @@ structure PostAdmissionError where
 
 def PostAdmissionError.ofClientError (err : ClientError) : PostAdmissionError :=
   { err }
+
+private def liftClient (act : EIO ClientError α) : EIO PostAdmissionError α :=
+  act.adapt PostAdmissionError.ofClientError
+
+private def checkCancelledPost (coreCancels : Array IO.CancelToken) :
+    EIO PostAdmissionError Unit :=
+  checkCancelled (fun op => PostAdmissionError.ofClientError (ClientError.cancelled op)) coreCancels
 
 def closeSlotState (slot : SessionSlot) (state : LiveSessionState)
     (cause? : Option ClientError := none) : EIO ClientError Unit := do
@@ -329,8 +328,8 @@ def startFreshState (registrationId : Nat) (profile : ContextProfile)
     let failedCmd? := if err matches .cancelled _ then none else some profile.client.command
     throw { err, failedCmd? }
 
-def isRestartableError : ClientError → Bool
-  | .disconnected | .closed | .staleDocument .. => true
+def isTransportRestartError : ClientError → Bool
+  | .disconnected | .closed => true
   | _ => false
 
 /-- Bridge `Core.Context` `IO.CancelToken`s into a single `Std.CancellationToken`
@@ -358,15 +357,194 @@ inductive LiveRunOutcome where
   | cancelled
   | failed (err : ClientError) (failedCmd? : Option String) (prefixMeta? : Option ResolvedPrefixMeta)
 
+structure AdmittedPrefix where
+  profile : ContextProfile
+  prefixMeta : ResolvedPrefixMeta
+  items : Array PrefixItem
+  partition : ChainPartition
+
+inductive AdmissionResult where
+  | early (outcome : LiveRunOutcome)
+  | admitted (info : AdmittedPrefix)
+
+/-- Resolve `registered.config.profile` once, validate context key and optional
+`checkProfile?`, compute language-isolated prefix admission, and apply startup
+failure latching. -/
+def admitPrefix (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
+    (checkProfile? : Option (ContextProfile → Except String Unit)) :
+    EIO ClientError AdmissionResult := do
+  checkCancelled ClientError.cancelled coreCancels
+  let profile ← registered.config.profile
+  checkCancelled ClientError.cancelled coreCancels
+  unless profile.key == context do
+    throw <| ClientError.invalidInput
+      s!"live profile key '{profile.key}' does not match registered context '{context}'"
+  if let some checkProfile := checkProfile? then
+    match checkProfile profile with
+    | .ok () => checkCancelled ClientError.cancelled coreCancels
+    | .error msg =>
+      checkCancelled ClientError.cancelled coreCancels
+      return .early (.profileRejected msg)
+  checkCancelled ClientError.cancelled coreCancels
+  let languageChanged := prevState.languageId?.any (· != profile.languageId)
+  let basePrefix := if languageChanged then #[] else prevState.requests
+  let (requests, isDuplicate) ← match basePrefix.find? (·.key == request.key) with
+    | some prev =>
+      if prev == request then
+        pure (basePrefix, true)
+      else
+        return .early (.conflict request.key)
+    | none =>
+      pure (basePrefix.push request, false)
+  -- Keep startup failures latched while the resolved language is unchanged
+  -- (avoiding repeated spawns of a missing binary), but unlatch and reuse
+  -- this exact resolved profile whenever `profile.languageId` changes.
+  if prevState.startupFailed && !languageChanged then
+    return .early (.latched requests isDuplicate)
+  let prefixMeta : ResolvedPrefixMeta := {
+    requests, isDuplicate, languageId := profile.languageId, resetGenErrors := languageChanged }
+  let items := requests.map fun r => ⟨r.key, r.kind, r.text⟩
+  let partition : ChainPartition := {
+    languageId := profile.languageId
+    provenance := profile.provenance.compress }
+  return .admitted { profile, prefixMeta, items, partition }
+
+inductive SessionSelection where
+  | cacheHit (entry : CachedPrefix)
+  | ready (state : LiveSessionState) (cancel? : Option Std.CancellationToken)
+
+/-- Reuse a healthy, config-matching session (serving `LiveChain` hits without
+modifying `activeRef`), or retire any incompatible session and start fresh. -/
+def selectOrStartSession (slot : SessionSlot) (registrationId : Nat)
+    (admitted : AdmittedPrefix) (requestKey : String)
+    (coreCancels : Array IO.CancelToken) : EIO PostAdmissionError SessionSelection := do
+  let existing? ← slot.stateRef.get
+  let reusable? ← match existing? with
+    | some existing =>
+      if (← existing.session.client.isAlive) &&
+          (← liftClient <| existing.session.client.matchesConfig admitted.profile.client) then
+        if existing.registrationId == registrationId then
+          checkCancelledPost coreCancels
+          if let some chain := existing.chain? then
+            if let some hit := chain.lookup? admitted.partition admitted.items requestKey then
+              -- Never establish active overlay identity from a cache hit alone:
+              -- `slot.activeRef` retains the last actually analyzed overlay.
+              return .cacheHit hit
+          pure (some existing)
+        else
+          pure (some { existing with registrationId, chain? := none })
+      else
+        pure none
+    | none => pure none
+  checkCancelledPost coreCancels
+  let cancel? ← bridgeCoreCancels coreCancels
+  let state ← match reusable? with
+    | some state => pure state
+    | none =>
+      if let some existing := existing? then
+        checkCancelledPost coreCancels
+        liftClient <| closeSlotState slot existing
+      checkCancelledPost coreCancels
+      startFreshState registrationId admitted.profile cancel?
+  slot.stateRef.set (some state)
+  return .ready state cancel?
+
+def runOnceOnState (slot : SessionSlot) (state : LiveSessionState) (admitted : AdmittedPrefix)
+    (requestKey : String) (runOptions : AnalysisOptions) :
+    EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+  -- Invalidate the published active overlay and trim any diverging chain suffix
+  -- before mutating the overlay session, so a recoverable failure or cancellation
+  -- after `syncOverlay` never leaves stale history cached.
+  slot.activeRef.set none
+  let trimmed : LiveSessionState := {
+    state with chain? := LiveChain.trimForMutation state.chain? admitted.partition admitted.items }
+  slot.stateRef.set (some trimmed)
+  let res ← trimmed.session.analyze admitted.profile admitted.prefixMeta.requests runOptions
+    (focusKey? := some requestKey)
+  return (res, trimmed)
+
+def recoverTransportFailure (slot : SessionSlot) (registrationId : Nat)
+    (state : LiveSessionState) (admitted : AdmittedPrefix) (requestKey : String)
+    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
+    (cancel? : Option Std.CancellationToken) (err : ClientError) :
+    EIO PostAdmissionError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+  liftClient <| closeSlotState slot state (some err)
+  unless isTransportRestartError err do
+    throw <| PostAdmissionError.ofClientError err
+  checkCancelledPost coreCancels
+  let restarted ← startFreshState registrationId admitted.profile cancel?
+  slot.stateRef.set (some restarted)
+  match ← (runOnceOnState slot restarted admitted requestKey runOptions).toBaseIO with
+  | .ok res => return res
+  | .error retryErr =>
+    if !(← restarted.session.client.isAlive) then
+      liftClient <| closeSlotState slot restarted (some retryErr)
+    throw <| PostAdmissionError.ofClientError retryErr
+
+/-- Run analysis on `state`, recovering `.staleDocument` locally on a healthy
+client (resetting the document session without cold-restarting the LSP server)
+and reserving full server restarts for terminal transport failures. -/
+def runAnalysisWithRecovery (slot : SessionSlot) (registrationId : Nat)
+    (state : LiveSessionState) (admitted : AdmittedPrefix) (requestKey : String)
+    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
+    (cancel? : Option Std.CancellationToken) :
+    EIO PostAdmissionError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
+  match ← (runOnceOnState slot state admitted requestKey runOptions).toBaseIO with
+  | .ok res => return res
+  | .error err =>
+    let alive ← state.session.client.isAlive
+    if alive && (err matches .staleDocument ..) then
+      let clearedState : LiveSessionState := { state with chain? := none }
+      slot.activeRef.set none
+      slot.stateRef.set (some clearedState)
+      match ← clearedState.session.release.toBaseIO with
+      | .ok () | .error (.staleDocument ..) => pure ()
+      | .error relErr =>
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
+          return ← recoverTransportFailure slot registrationId clearedState admitted requestKey
+            runOptions coreCancels cancel? relErr
+        throw <| PostAdmissionError.ofClientError relErr
+      checkCancelledPost coreCancels
+      match ← (runOnceOnState slot clearedState admitted requestKey runOptions).toBaseIO with
+      | .ok res => return res
+      | .error retryErr =>
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr then
+          return ← recoverTransportFailure slot registrationId clearedState admitted requestKey
+            runOptions coreCancels cancel? retryErr
+        throw <| PostAdmissionError.ofClientError retryErr
+    else if !alive || isTransportRestartError err then
+      recoverTransportFailure slot registrationId state admitted requestKey
+        runOptions coreCancels cancel? err
+    else
+      throw <| PostAdmissionError.ofClientError err
+
+def publishAnalysisResult (slot : SessionSlot) (activeState : LiveSessionState)
+    (admitted : AdmittedPrefix) (requestKey : String) (options : LiveAnalysisOptions)
+    (bundle : Bundle) (active? : Option ActiveAnalysis) : BaseIO CachedPrefix := do
+  let analysisId ← allocAnalysisId
+  if let some analysis := active? then
+    let hoverTimeoutMs := options.requestTimeoutMs?.getD
+      (min defaultLiveHoverTimeoutMs admitted.profile.client.timeoutMs)
+    slot.activeRef.set (some { analysisId, analysis, hoverTimeoutMs })
+  let generatedErrors := match bundle.contexts[0]? with
+    | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
+    | none => #[]
+  let entry : CachedPrefix := {
+    analysisId
+    snapshot? := bundle.requests.find? (·.key == requestKey)
+    generatedErrors }
+  let updated : LiveSessionState := {
+    activeState with
+    chain? := LiveChain.record activeState.chain? admitted.partition admitted.items requestKey entry }
+  slot.stateRef.set (some updated)
+  return entry
+
 def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) :
     BaseIO LiveRunOutcome := do
   let options := registered.config.options
-  let checkCancelledClient : EIO ClientError Unit :=
-    checkCancelled ClientError.cancelled coreCancels
-  let checkCancelledPost : EIO PostAdmissionError Unit :=
-    checkCancelled (fun op => PostAdmissionError.ofClientError (ClientError.cancelled op)) coreCancels
   repeat
     if ← isAnyCancelled coreCancels then
       return .cancelled
@@ -374,132 +552,23 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     let outcome ← (withSlotLock slot coreCancels do
       if ← slot.retired.get then
         return none
-      checkCancelledClient
-      let (profile, providerCacheKey?) ← registered.config.resolve
-      checkCancelledClient
-      unless profile.key == context do
-        throw <| ClientError.invalidInput
-          s!"live profile key '{profile.key}' does not match registered context '{context}'"
-      if let some checkProfile := checkProfile? then
-        match checkProfile profile with
-        | .ok () => checkCancelledClient
-        | .error msg =>
-          checkCancelledClient
-          return some (.profileRejected msg)
-      checkCancelledClient
-      let languageChanged := prevState.languageId?.any (· != profile.languageId)
-      let basePrefix := if languageChanged then #[] else prevState.requests
-      let (requests, isDuplicate) ← match basePrefix.find? (·.key == request.key) with
-        | some prev =>
-          if prev == request then
-            pure (basePrefix, true)
-          else
-            return some (.conflict request.key)
-        | none =>
-          pure (basePrefix.push request, false)
-      -- Keep startup failures latched while the resolved language is unchanged
-      -- (avoiding repeated spawns of a missing binary), but unlatch and reuse
-      -- this exact resolved profile whenever `profile.languageId` changes.
-      if prevState.startupFailed && !languageChanged then
-        return some (.latched requests isDuplicate)
-      let provenance := profile.provenance.compress
-      let prefixMeta : ResolvedPrefixMeta := {
-        requests, isDuplicate, languageId := profile.languageId, resetGenErrors := languageChanged }
-      let postAdmission : EIO PostAdmissionError CachedPrefix := do
-        let liftClient {α} (act : EIO ClientError α) : EIO PostAdmissionError α :=
-          act.adapt PostAdmissionError.ofClientError
-        let items := requests.map fun r => ⟨r.key, r.kind, r.text⟩
-        let partition? : Option ChainPartition := providerCacheKey?.map fun providerKey => {
-          providerKey
-          languageId := profile.languageId
-          provenance }
-        let existing? ← slot.stateRef.get
-        let reusable? ← match existing? with
-          | some existing =>
-            if (← existing.session.client.isAlive) && (← liftClient <| existing.session.client.matchesConfig profile.client) then
-              if existing.registrationId == registered.registrationId then
-                checkCancelledPost
-                if let (some partition, some chain) := (partition?, existing.chain?) then
-                  if let some hit := chain.lookup? partition items request.key then
-                    -- Never establish active overlay identity from a cache hit alone:
-                    -- `slot.activeRef` retains the last actually analyzed overlay.
-                    return hit
-                pure (some existing)
-              else
-                pure (some { existing with
-                  registrationId := registered.registrationId
-                  chain? := none })
-            else
-              pure none
-          | none => pure none
-        checkCancelledPost
-        let cancel? ← bridgeCoreCancels coreCancels
-        let runOptions := options.toAnalysisOptions cancel?
-        let state ← match reusable? with
-          | some state => pure state
-          | none =>
-            if let some existing := existing? then
-              checkCancelledPost
-              liftClient <| closeSlotState slot existing
-            checkCancelledPost
-            startFreshState registered.registrationId profile cancel?
-        slot.stateRef.set (some state)
-        let runOnce (s : LiveSessionState) : EIO ClientError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
-          -- Invalidate the published active overlay and trim any diverging/uncached
-          -- chain suffix before mutating the overlay session, so a recoverable
-          -- failure or cancellation after `syncOverlay` never leaves stale history cached.
-          slot.activeRef.set none
-          let trimmed : LiveSessionState := {
-            s with chain? := LiveChain.trimForMutation s.chain? partition? items }
-          slot.stateRef.set (some trimmed)
-          let res ← trimmed.session.analyze profile requests runOptions (focusKey? := some request.key)
-          return (res, trimmed)
-        let ((bundle, active?), activeState) ← match ← (runOnce state).toBaseIO with
-          | .ok res => pure res
-          | .error err =>
-            let alive ← state.session.client.isAlive
-            if !alive || isRestartableError err then
-              liftClient <| closeSlotState slot state (some err)
-              if isRestartableError err then
-                checkCancelledPost
-                let restarted ← startFreshState registered.registrationId profile cancel?
-                slot.stateRef.set (some restarted)
-                match ← (runOnce restarted).toBaseIO with
-                | .ok res => pure res
-                | .error retryErr =>
-                  if !(← restarted.session.client.isAlive) then
-                    liftClient <| closeSlotState slot restarted (some retryErr)
-                  throw <| PostAdmissionError.ofClientError retryErr
-              else
-                throw <| PostAdmissionError.ofClientError err
-            else
-              throw <| PostAdmissionError.ofClientError err
-        checkCancelledPost
-        let analysisId ← allocAnalysisId
-        if let some analysis := active? then
-          let hoverTimeoutMs := options.requestTimeoutMs?.getD
-            (min defaultLiveHoverTimeoutMs profile.client.timeoutMs)
-          slot.activeRef.set (some { analysisId, analysis, hoverTimeoutMs })
-        let generatedErrors := match bundle.contexts[0]? with
-          | some ctxObs => ctxObs.generatedDiagnostics.filter (·.severity? == some .error)
-          | none => #[]
-        let entry : CachedPrefix := {
-          analysisId
-          snapshot? := bundle.requests.find? (·.key == request.key)
-          generatedErrors }
-        let updated : LiveSessionState := match partition? with
-          | some partition =>
-            { activeState with
-              chain? := LiveChain.record activeState.chain? partition items request.key entry }
-          | none =>
-            -- Uncached analysis mutated the overlay; clear any prior cached chain.
-            { activeState with chain? := none }
-        slot.stateRef.set (some updated)
-        return entry
-      match ← postAdmission.toBaseIO with
-      | .ok entry => return some (.ok entry prefixMeta)
-      | .error { err := .cancelled _, .. } => return some .cancelled
-      | .error { err, failedCmd? } => return some (.failed err failedCmd? (some prefixMeta))).toBaseIO
+      match ← admitPrefix context registered prevState request coreCancels checkProfile? with
+      | .early res => return some res
+      | .admitted admitted =>
+        let postAdmission : EIO PostAdmissionError CachedPrefix := do
+          match ← selectOrStartSession slot registered.registrationId admitted request.key coreCancels with
+          | .cacheHit entry => return entry
+          | .ready state cancel? =>
+            let runOptions := options.toAnalysisOptions cancel?
+            let ((bundle, active?), activeState) ←
+              runAnalysisWithRecovery slot registered.registrationId state admitted request.key
+                runOptions coreCancels cancel?
+            checkCancelledPost coreCancels
+            publishAnalysisResult slot activeState admitted request.key options bundle active?
+        match ← postAdmission.toBaseIO with
+        | .ok entry => return some (.ok entry admitted.prefixMeta)
+        | .error { err := .cancelled _, .. } => return some .cancelled
+        | .error { err, failedCmd? } => return some (.failed err failedCmd? (some admitted.prefixMeta))).toBaseIO
     match outcome with
     | .ok (some result) => return result
     | .ok none => continue
@@ -530,13 +599,13 @@ def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
         { st with registrationId, analysisId? := none, startupFailed := false }
     | none => env
 
-/-- Convenience wrapper over `registerLiveContext` for static prover profiles:
+/-- Convenience wrapper over `registerLiveContext` for prover profiles:
 passes `context` to `mkProfile` lazily so the context key is written only once. -/
 @[nospecialize]
 def registerLiveProfile {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT BaseIO m]
     (context : String) (mkProfile : String → EIO ClientError ContextProfile)
     (options : LiveAnalysisOptions := {}) : m Unit :=
-  registerLiveContext context (LiveContextConfig.ofProfile (mkProfile context) options)
+  registerLiveContext context { profile := mkProfile context, options }
 
 /-- Close and retire the persistent live Rosetta session for `context`, if open,
 returning its `CloseReport` so teardown failures remain observable. Detaches the

@@ -316,27 +316,28 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   once per buffer. Spans at or after a surviving bare `\r` are suppressed.
 - **Opt-in live mode**: Set `set_option rosetta.live true` and register a
   provider via `registerLiveProfile context mkProfile options` or
-  `registerLiveContext context config` (`LiveContextConfig.ofProfile` or dynamic
-  `{ resolve, options }`, stored in a non-persistent `EnvExtension`). For
-  dynamic providers, `resolve` returns `(profile, cacheKey?)` atomically: derive
-  `some key` from the same inputs as the resolved profile (e.g. preamble or
-  imports), or return `none` to disable caching so dynamic edits never serve
-  stale hovers. Live analysis runs only when both `rosetta.live = true` and
-  `Elab.inServer = true` (never during batch `lake build`):
+  `registerLiveContext context { profile, options }` (stored in a
+  non-persistent `EnvExtension`). Registration is the explicit
+  cache-invalidation boundary: re-registering a context invalidates cached
+  snapshots and clears any latched startup failure while reusing a healthy
+  matching `Client`. Live analysis runs only when both `rosetta.live = true`
+  and `Elab.inServer = true` (never during batch `lake build`):
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     slot serialization woken immediately via push-based `IO.CancelToken.onSet`,
     allowing a blocked waiter to cancel under `-j1` with zero polling
     threads), `OwnedDocument` reuse via `didChange` when the overlay path is
-    stable, focused single-request queries, an active-chain prefix cache
-    (`O(N)` retained prefix items with at most one cached snapshot per prefix
-    step—serving unchanged tail-focused prose edits with zero RPCs and no
-    256-entry FIFO cliff while trimming diverging branches before overlay mutation so ordinary
-    code edits, recoverable diagnostic failures, and `Ctrl+Z` undos flow
-    through normal `didChange` to the warm server, and clearing the chain
-    before uncached `providerCacheKey? := none` analyses), and an explicitly
-    published `ActiveOverlay` (`ActiveAnalysis` + strictly fresh process-unique
-    `AnalysisId`) invalidated before every overlay mutation and never inferred
-    from a prefix cache hit alone.
+    stable (recovering `ClientError.staleDocument` locally on an alive client
+    without cold-restarting the LSP server, and reserving server restarts for
+    terminal transport failures), focused single-request queries, an
+    active-chain prefix cache (`O(N)` retained prefix items with at most one
+    cached snapshot per prefix step—serving unchanged tail-focused prose edits
+    with zero RPCs and no 256-entry FIFO cliff while trimming diverging
+    branches before overlay mutation so ordinary code edits, recoverable
+    diagnostic failures, and `Ctrl+Z` undos flow through normal `didChange` to
+    the warm server), and an explicitly published `ActiveOverlay`
+    (`ActiveAnalysis` + strictly fresh process-unique `AnalysisId`) invalidated
+    before every overlay mutation and never inferred from a prefix cache hit
+    alone.
   - Configures live sessions with `LiveAnalysisOptions` (`requestTimeoutMs?`,
     converting via `LiveAnalysisOptions.toAnalysisOptions` with
     `maxQueriesPerCodeBlock := 0` and `includeDefinitions := false`; live
@@ -356,12 +357,11 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
     resolution.
   - Validates `Client.isAlive` and `Client.matchesConfig` before cache lookup,
     resets the accumulated prefix for `context` whenever `profile.languageId`
-    changes (via `registerLiveContext` or dynamically in `resolve`) while
-    preserving same-language prefixes across re-registration, bridges
-    `Core.Context.cancelTk?` via `IO.CancelToken.onSet`, latches prover startup
-    failures once per elaboration pass (warning once while recording subsequent
-    same-language prefix blocks), evicts retired transports, and surfaces
-    incomplete `CloseReport`s via `ClientError.cleanup`.
+    changes while preserving same-language prefixes across re-registration,
+    bridges `Core.Context.cancelTk?` via `IO.CancelToken.onSet`, latches prover
+    startup failures once per elaboration pass (warning once while recording
+    subsequent same-language prefix blocks), evicts retired transports, and
+    surfaces incomplete `CloseReport`s via `ClientError.cleanup`.
   - `lspCode` / `lspRef` call `projectLivePendingRequest` automatically; custom
     extensions can call `projectLivePendingRequest` or `projectLiveRequest`
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
