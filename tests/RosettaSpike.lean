@@ -3,6 +3,8 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
+module
+
 import RosettaProverProfiles
 
 open Lean Rosetta
@@ -3564,7 +3566,7 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
         "snapshotLocation did not reject FIFO target before reading"
   IO.println "Source excerpt validation and capture checks passed"
 
-def main (args : List String) : IO Unit := do
+public def main (args : List String) : IO Unit := do
   match args with
   | ["mock", server] =>
     pureChecks

@@ -3,6 +3,8 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
+module
+
 import WorkflowSupport
 import RosettaProverProfiles
 import Rosetta.FileUri
@@ -169,7 +171,7 @@ private def exerciseClose (config : IsabelleConfig) (hang : Bool) : EIO ClientEr
 end IsabelleWorkflow
 
 open IsabelleWorkflow in
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   match args with
   | ["analyze", isabelle, root, output] =>
     let resolveSource ← WorkflowSupport.sourceResolver #["tests"] document.toPart

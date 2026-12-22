@@ -94,6 +94,18 @@ and `kill`), with no Linux `/proc` scanning:
 
 ## Verso bridge, live editor mode, and sanitization
 
+- **Full Lean 4 `module` system support**:
+  - Every `Rosetta`, `RosettaProverProfiles`, and `VersoRosetta` library module
+    (including `VersoRosetta.Render`, `VersoRosetta.Manual.Intent`,
+    `VersoRosetta.Manual`, and `VersoRosetta`) now uses Lean 4's `module`
+    system, with `VersoRosetta.Live` and `VersoRosetta.Editor` re-exported in
+    both object and `meta` phases and elaboration expanders/helpers
+    (`lspCode`, `lspRef`, `pendingCodeRequest`, `pendingReferenceRequest`,
+    `projectLivePendingRequest`, `Quote` and `FromArgs` instances) exported as
+    `public meta`.
+  - Downstream `module` Verso books and extensions can import `VersoRosetta`
+    directly (adding `meta import RosettaProverProfiles` when invoking prover
+    profiles inside `run_cmd`).
 - **Source resolution & enrichment**:
   - `AuthoredSource` stores module name, 64-bit `sourceContentHash`
     (CRLF-normalized), and optional `packageId?` from

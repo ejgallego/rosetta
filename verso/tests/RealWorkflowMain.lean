@@ -3,13 +3,15 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
+module
+
 import RealProverWorkflow
 
 private def usage : IO.Error := IO.userError
   ("usage: real-verso-workflow analyze RUST_ANALYZER COQ_LSP RUST_PROJECT ROCQ_PROJECT OUTPUT " ++
    "[--record CAPTURE.py TRACE_DIRECTORY] | replay BUNDLE OUTPUT")
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   let resolveSource ← WorkflowSupport.sourceResolver #["tests"] RealProverWorkflow.document
   let (bundle, output) ← match args with
     | "analyze" :: rust :: coq :: rustRoot :: rocqRoot :: output :: rest => do

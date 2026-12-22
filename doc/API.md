@@ -222,6 +222,14 @@ Rendered error text is diagnostic prose, not a machine interface.
 
 ## Bundles, coordinates, and Verso bridge (`import VersoRosetta`)
 
+All `Rosetta`, `RosettaProverProfiles`, and `VersoRosetta` library modules use
+Lean 4's `module` system (`VersoRosetta` re-exports its elaboration expanders,
+`VersoRosetta.Live`, and `VersoRosetta.Editor` in both object and `meta` phases
+so `module` consumers can use `lspCode`, `lspRef`, `registerLiveProfile`,
+`withDeferredLiveProjections`, and custom `public meta` expanders via a single
+`import VersoRosetta`; add `meta import RosettaProverProfiles` when calling
+prover profile constructors inside `run_cmd`).
+
 - **Portable bundles**: Bundle revision 3 stores `RequestSnapshot` records
   (`key`, `context`, `kind`, `text`, `languageId`, `tokens`, `diagnostics`,
   `queries`) with no authored `origins`, projecting diagnostics (including

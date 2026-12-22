@@ -3,6 +3,10 @@ Copyright (c) 2026 Lean FRO LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
-import VersoRosetta.Manual
-import VersoRosetta.Editor
-import VersoRosetta.Live
+module
+
+public import VersoRosetta.Manual
+public import VersoRosetta.Editor
+public import VersoRosetta.Live
+public meta import VersoRosetta.Editor
+public meta import VersoRosetta.Live
