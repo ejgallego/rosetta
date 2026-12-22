@@ -1487,7 +1487,10 @@ run_cmd do
         "  let waiterTask ← IO.asTask (prio := .default) do\n" ++
         "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx (some coreTk)) { env := waitEnv }).toBaseIO\n" ++
         "  IO.sleep 30\n" ++
-        "  coreTk.set\n" ++
+        "  -- Register an extra synchronous listener so `coreTk.set` delays flipping `isSet` after\n" ++
+        "  -- `acquireSlot`'s `onSet` wakes the condvar, ensuring no lost wakeup before `setRef`.\n" ++
+        "  coreTk.onSet (IO.sleep 60)\n" ++
+        "  let setTask ← IO.asTask (prio := .dedicated) coreTk.set\n" ++
         "  let mut finishedEarly := false\n" ++
         "  for _ in [:40] do\n" ++
         "    if ← IO.hasFinished waiterTask then\n" ++
@@ -1495,6 +1498,7 @@ run_cmd do
         "      break\n" ++
         "    IO.sleep 10\n" ++
         "  release.resolve ()\n" ++
+        "  discard <| IO.wait setTask\n" ++
         "  discard <| IO.wait ownerTask\n" ++
         "  discard <| IO.wait waiterTask\n" ++
         "  unless finishedEarly do\n" ++
@@ -1550,7 +1554,8 @@ run_cmd do
         "  Lean.initSearchPath (← Lean.findSysroot)\n" ++
         "  let env ← Lean.importModules #[{ module := `VersoRosetta.Live }] {} 0\n" ++
         "  let opts := (rosetta.live.set ({} : Lean.Options) true).setBool `Elab.inServer true\n" ++
-        "  runCase env opts \"j1-core-condvar\"\n" ++
+        "  for i in [:3] do\n" ++
+        "    runCase env opts s!\"j1-core-condvar-{i}\"\n" ++
         "  runResolveCancelNoSpawn env opts\n"
       let j1Out ← IO.Process.output { cmd := "lean", args := #["-j1", "--run", j1Script.toString] }
       unless j1Out.exitCode == 0 do
@@ -3869,8 +3874,8 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       check (hoverAfterCtrlZ.any (fun h => h.text.contains "Nat") &&
           hoverAfterCtrlZSucc.any (fun h => h.text.contains "succ"))
         s!"Ctrl+Z undo of edited block did not re-sync live hover: nat={repr (hoverAfterCtrlZ.map (·.text))}, succ={repr (hoverAfterCtrlZSucc.map (·.text))}"
-      -- Alternating focus-only prefixes (A, B, A, B) on identical `(session, registrationId, providerKey,
-      -- languageId, provenance, items)` share one `AnalysisId` so live hover stays valid across all passes.
+      -- Alternating focus-only passes (A, B, A, B) over the same prefix keep live hover
+      -- valid across all passes via a fresh `AnalysisId` matching the published `ActiveOverlay`.
       let mkFocusDoc (trailingFocusKey : String) : String := String.intercalate "\n" [
         "import VersoManual",
         "import VersoRosetta",

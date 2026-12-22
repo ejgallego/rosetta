@@ -124,9 +124,9 @@ deriving Inhabited
 
 /-- Active-document prefix chain for one live session (`O(N)` retained
 `PrefixItem`s, storing at most one snapshot per prefix step). Preserves `0`-RPC
-prose edits over unchanged prefixes (with no 256-entry FIFO cliff), while
-evicting diverging historical branches before overlay mutation so ordinary code
-edits and `Ctrl+Z` undos flow through normal `didChange` to the warm LSP
+prose edits over unchanged tail-focused prefixes (with no 256-entry FIFO cliff),
+while evicting diverging historical branches before overlay mutation so ordinary
+code edits and `Ctrl+Z` undos flow through normal `didChange` to the warm LSP
 server. -/
 structure LiveChain where
   partition : ChainPartition
@@ -193,7 +193,9 @@ def acquireSlotBlocking (slot : SessionSlot) : BaseIO Unit :=
   slot.inUse.atomicallyOnce slot.released (return !(← get)) (set true)
 
 /-- Acquire `slot`, waking immediately via `IO.CancelToken.onSet` (`sync := true`)
-if any token in `coreCancels` fires — zero polling and responsive under `-j1`. -/
+if any token in `coreCancels` fires — zero polling and responsive under `-j1`.
+Sets a waiter-local `cancelled` ref under `slot.inUse` before notifying because
+`IO.CancelToken.set` runs `onSet` callbacks before flipping `isSet`. -/
 def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken) :
     EIO ClientError Unit := do
   checkCancelled ClientError.cancelled coreCancels
@@ -202,15 +204,18 @@ def acquireSlot (slot : SessionSlot) (coreCancels : Array IO.CancelToken) :
     acquireSlotBlocking slot
     return ()
   let done ← IO.mkRef false
+  let cancelled ← IO.mkRef false
   for tk in coreCancels do
     tk.onSet do
       unless ← done.get do
-        slot.inUse.atomically slot.released.notifyAll
+        slot.inUse.atomically do
+          cancelled.set true
+          slot.released.notifyAll
   let acquired ← try
       slot.inUse.atomicallyOnce slot.released
-        (do return !(← get) || (← isAnyCancelled coreCancels))
+        (do return !(← get) || (← cancelled.get) || (← isAnyCancelled coreCancels))
         (do
-          if ← isAnyCancelled coreCancels then
+          if (← cancelled.get) || (← isAnyCancelled coreCancels) then
             return false
           set true
           return true)
