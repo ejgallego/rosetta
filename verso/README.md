@@ -150,7 +150,7 @@ or extension:
 
 ```lean
 module
-public import VersoRosetta
+public import VersoRosetta -- plain `import VersoRosetta` suffices for books without public expanders
 meta import RosettaProverProfiles -- only needed when calling prover profiles in `run_cmd`
 ```
 

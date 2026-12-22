@@ -164,7 +164,7 @@ end
 
 -- Compile callers of polymorphic HTML renderers to verify `@[nospecialize]` under `module`.
 def compileRenderers (snap : Rosetta.SourceSnapshot) :
-    Verso.Doc.Html.Code.HighlightHtmlM Verso.Genre.Manual Lean.Html := do
+    Verso.Code.HighlightHtmlM Verso.Genre.Manual Lean.Html := do
   let _ ← VersoRosetta.sourceHtml "x" none
   let _ ← VersoRosetta.codeHtml "x" none
   let _ ← VersoRosetta.referenceHtml "x" none
