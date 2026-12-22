@@ -3193,9 +3193,12 @@ private def runIncrementalDocLiveTests (hoverRoot : System.FilePath)
   check (hModNat.any (·.text.contains "Nat") && hModRfl.any (·.text.contains "rfl"))
     s!"module #doc live hovers failed: nat={repr (hModNat.map (·.text))}, rfl={repr (hModRfl.map (·.text))}"
   let modSemToks ← IO.ofExcept <| (← (dMod.semanticTokens (timeoutMs := 60000)).toBaseIO).mapError toString
-  let hasModBlockTok := modSemToks.any fun span => span.range.start.line == lM1 || span.range.start.line == lM2
-  check hasModBlockTok
-    s!"module #doc missing live semantic tokens on lines {lM1}/{lM2}: {repr (modSemToks.map (·.range.start.line))}"
+  let hasModDefKw := modSemToks.any fun span =>
+    span.tokenType == "keyword" && span.range == ⟨⟨lM1, 0⟩, ⟨lM1, 3⟩⟩
+  let hasModThmKw := modSemToks.any fun span =>
+    span.tokenType == "keyword" && span.range == ⟨⟨lM2, 0⟩, ⟨lM2, 7⟩⟩
+  check (hasModDefKw && hasModThmKw)
+    s!"module #doc missing live keyword semantic tokens on lines {lM1} (0..3) and {lM2} (0..7): {repr ((modSemToks.filter fun s => s.range.start.line == lM1 || s.range.start.line == lM2).map fun s => (s.tokenType, s.range.start.line, s.range.start.character, s.range.end.character))}"
 
 def run : IO Unit := IO.FS.withTempDir fun output => do
   let sourceRoot ← IO.FS.realPath "."

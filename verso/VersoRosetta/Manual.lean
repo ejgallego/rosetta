@@ -31,11 +31,8 @@ open ManualPrivate
 
 meta instance : Quote AuthoredSource where
   quote source :=
-    let opt := match source.packageId? with
-      | none => mkCIdent ``Option.none
-      | some value => Syntax.mkCApp ``Option.some #[quote value]
     ⟨Syntax.mkCApp ``AuthoredSource.mk #[
-      quoteNameMk source.module, quote source.contentHash, opt]⟩
+      quoteNameMk source.module, quote source.contentHash, quote source.packageId?]⟩
 
 meta instance : Quote RequestKind where
   quote
@@ -44,20 +41,14 @@ meta instance : Quote RequestKind where
 
 meta instance : Quote PendingRequest where
   quote request :=
-    let opt := match request.source? with
-      | none => mkCIdent ``Option.none
-      | some value => Syntax.mkCApp ``Option.some #[quote value]
     ⟨Syntax.mkCApp ``PendingRequest.mk #[
       quote request.key, quote request.context, quote request.kind, quote request.text,
-      opt, quote request.lineStarts]⟩
+      quote request.source?, quote request.lineStarts]⟩
 
 meta instance : Quote SourceTarget where
   quote
     | .symbol name container? =>
-      let opt := match container? with
-        | none => mkCIdent ``Option.none
-        | some value => Syntax.mkCApp ``Option.some #[quote value]
-      ⟨Syntax.mkCApp ``SourceTarget.symbol #[quote name, opt]⟩
+      ⟨Syntax.mkCApp ``SourceTarget.symbol #[quote name, quote container?]⟩
     | .file path range? =>
       let opt := match range? with
         | none => mkCIdent ``Option.none
@@ -240,10 +231,6 @@ block_extension Block.lspSource (request : SourceExcerptRequest) via withHighlig
           snapshot.diagnostics.toList.map fun diagnostic =>
             s!"{sanitizeDiagnosticText diagnostic.message} (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"])
       return code ++ diagnostics
-
-structure CodeConfig where
-  key? : Option String
-  context : String
 
 section
 variable [Monad m] [MonadInfoTree m] [MonadResolveName m] [MonadEnv m] [MonadError m]

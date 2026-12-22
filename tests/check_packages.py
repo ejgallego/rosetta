@@ -45,7 +45,9 @@ namespace ModuleExt
 @[code_block]
 public meta def customLspBlock : CodeBlockExpanderOf CodeConfig
   | config, contents => do
-    let req ← pendingCodeRequest config contents
+    -- Construct a fresh `CodeConfig` literal to verify `CodeConfig.mk` is available in `meta`.
+    let cfg : CodeConfig := { key? := config.key?, context := config.context }
+    let req ← pendingCodeRequest cfg contents
     projectLivePendingRequest req (← Lean.getRef)
     ``(Block.other (Block.lspCode $(Lean.quote req)) #[])
 
@@ -159,6 +161,14 @@ meta section
 #check VersoRosetta.pendingReferenceRequest
 #check VersoRosetta.projectLivePendingRequest
 end
+
+-- Compile callers of polymorphic HTML renderers to verify `@[nospecialize]` under `module`.
+def compileRenderers (snap : Rosetta.SourceSnapshot) :
+    Verso.Doc.Html.Code.HighlightHtmlM Verso.Genre.Manual Lean.Html := do
+  let _ ← VersoRosetta.sourceHtml "x" none
+  let _ ← VersoRosetta.codeHtml "x" none
+  let _ ← VersoRosetta.referenceHtml "x" none
+  VersoRosetta.snapshotHtml snap
 
 public def main : IO Unit := do
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"

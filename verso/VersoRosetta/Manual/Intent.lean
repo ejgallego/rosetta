@@ -179,6 +179,13 @@ def PendingRequest.toRequest (pending : PendingRequest) (resolveSource : SourceR
 /-- Logical identity is independent of delimiters and rendered occurrences. -/
 def requestKey (context key : String) : String := (toJson (context, key)).compress
 
+/-- Common configuration for `lspCode` blocks, `lspRef` roles, and custom
+Verso extensions constructing `PendingRequest`s. Defined here so `CodeConfig.mk`
+and record updates are available in both object and `meta` phases. -/
+structure CodeConfig where
+  key? : Option String
+  context : String
+
 /-- Build a relocatable `SourceExcerptRequest` targeting an existing workspace or
 external library symbol, file slice, or definition without starting a prover. -/
 @[nospecialize]

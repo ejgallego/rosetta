@@ -98,14 +98,21 @@ and `kill`), with no Linux `/proc` scanning:
   - Every `Rosetta`, `RosettaProverProfiles`, and `VersoRosetta` library module
     (including `VersoRosetta.Render`, `VersoRosetta.Manual.Intent`,
     `VersoRosetta.Manual`, and `VersoRosetta`) now uses Lean 4's `module`
-    system, with `VersoRosetta.Live` and `VersoRosetta.Editor` re-exported in
-    both object and `meta` phases and elaboration expanders/helpers
-    (`lspCode`, `lspRef`, `pendingCodeRequest`, `pendingReferenceRequest`,
-    `projectLivePendingRequest`, `Quote` and `FromArgs` instances) exported as
-    `public meta`.
-  - Downstream `module` Verso books and extensions can import `VersoRosetta`
-    directly (adding `meta import RosettaProverProfiles` when invoking prover
-    profiles inside `run_cmd`).
+    system: `VersoRosetta.Manual.Intent` (`CodeConfig`, `AuthoredSource`,
+    `PendingRequest`, `pendingSourceExcerpt`, etc.), `VersoRosetta.Live`, and
+    `VersoRosetta.Editor` are exported in both object and `meta` phases;
+    elaboration expanders/helpers (`lspCode`, `lspRef`, `pendingCodeRequest`,
+    `pendingReferenceRequest`, `projectLivePendingRequest`, `Quote` and
+    `FromArgs` instances) are `public meta`; runtime collection, enrichment, and
+    HTML rendering helpers stay object-phase.
+  - Downstream `module` Verso books can use `import VersoRosetta` (plus
+    `meta import RosettaProverProfiles` when invoking prover profiles inside
+    `run_cmd`); downstream `module` libraries defining `public meta` expanders
+    should use `public import VersoRosetta`. Because `Quote` instances for
+    `PendingRequest` / `AuthoredSource` / `SourceTarget` are `meta`, downstream
+    `module` structures containing them should derive `Quote` inside a
+    `meta section` (`meta section; deriving instance Quote for MyData; end`) or
+    write a `meta instance`.
 - **Source resolution & enrichment**:
   - `AuthoredSource` stores module name, 64-bit `sourceContentHash`
     (CRLF-normalized), and optional `packageId?` from

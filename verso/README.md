@@ -144,7 +144,17 @@ parent directory within the Git checkout. For local development use
 `require «verso-rosetta» from "/path/to/rosetta/verso"`.
 
 `import VersoRosetta` registers the experimental `lspCode` block and `lspRef`
-role for Manual documents. Pass a context and optionally an explicit key:
+role for Manual documents. All `Rosetta`, `RosettaProverProfiles`, and
+`VersoRosetta` library modules use Lean 4's `module` system; in a `module` book
+or extension:
+
+```lean
+module
+public import VersoRosetta
+meta import RosettaProverProfiles -- only needed when calling prover profiles in `run_cmd`
+```
+
+Pass a context and optionally an explicit key:
 
 ~~~text
 ```lspCode (context := "rust")
