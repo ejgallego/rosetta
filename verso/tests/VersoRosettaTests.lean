@@ -887,10 +887,14 @@ run_cmd do
         Lean.throwError m!"re-registration preamble change served stale cache: {repr pre2Texts}"
 
       -- (e2) Local `.staleDocument` recovery on a healthy client resets the DocumentSession
-      -- without cold-restarting the LSP server, clears stale LiveChain history, and does not
-      -- loop when `.staleDocument` persists across the single retry.
+      -- without cold-restarting the LSP server, clears stale LiveChain history, does not
+      -- loop when `.staleDocument` persists on a healthy client, and still falls back to a
+      -- fresh server restart when transport death coincides with `.staleDocument` (either on
+      -- the initial attempt or during local retry).
       let staleDocs ← IO.mkRef (#[] : Array Rosetta.Document)
-      let staleMode ← IO.mkRef (0 : Nat) -- 0 = ok, 1 = fail once, 2 = fail always
+      -- 0 = ok, 1 = transient stale (alive), 2 = persistent stale (alive),
+      -- 3 = dead client + stale on initial attempt, 4 = alive stale then dead client + stale on local retry
+      let staleMode ← IO.mkRef (0 : Nat)
       let staleProf : Rosetta.ContextProfile := {
         key := "stale-recover", languageId := "mock"
         client := { command := "python3", args := #[mockLsp.toString, "ws_hover"], root := dirA.toString, timeoutMs := 15000 }
@@ -902,6 +906,13 @@ run_cmd do
             staleMode.set 0
             throw <| Rosetta.ClientError.staleDocument doc.uri doc.version none
           else if mode == 2 then
+            throw <| Rosetta.ClientError.staleDocument doc.uri doc.version none
+          else if mode == 3 then
+            staleMode.set 0
+            discard <| doc.client.close
+            throw <| Rosetta.ClientError.staleDocument doc.uri doc.version none
+          else if mode == 4 then
+            staleMode.set 3
             throw <| Rosetta.ClientError.staleDocument doc.uri doc.version none
           return { coverage := "stale-recover", diagnostics := #[] } }
       let staleReq1 : Rosetta.Request := {
@@ -945,6 +956,28 @@ run_cmd do
       unless stalePersistMsgs.any (·.contains "live analysis failed:") &&
           (← d0.client.isAlive) && stalePersistDocs.size == 5 && persistSameClient do
         Lean.throwError m!"persistent .staleDocument did not stop after single local retry: msgs={repr stalePersistMsgs}, count={stalePersistDocs.size}"
+      -- Dead client coinciding with `.staleDocument` on initial attempt restarts on a fresh Client.
+      staleMode.set 3
+      let (_, stStaleDeadInit) ← ((Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { staleReq2 with key := "s4" } Lean.Syntax.missing).run cmdCtx).run
+        (Lean.Elab.Command.mkState stStale.env {} liveServerOpts)
+      let staleDeadInitMsgs ← stStaleDeadInit.messages.toList.mapM (·.data.toString)
+      let staleDeadInitDocs ← staleDocs.get
+      let some dRestart1 := staleDeadInitDocs[6]?
+        | Lean.throwError s!"dead-client initial .staleDocument did not restart: count={staleDeadInitDocs.size}"
+      unless staleDeadInitMsgs.isEmpty && !dRestart1.belongsTo d0.client && (← dRestart1.client.isAlive) do
+        Lean.throwError m!"dead-client initial .staleDocument restart mismatch: msgs={repr staleDeadInitMsgs}, count={staleDeadInitDocs.size}"
+      -- Client dying during local `.staleDocument` retry also restarts cleanly on a fresh Client.
+      staleMode.set 4
+      let (_, stStaleDeadRetry) ← ((Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveRequest { staleReq2 with key := "s5" } Lean.Syntax.missing).run cmdCtx).run
+        (Lean.Elab.Command.mkState stStaleDeadInit.env {} liveServerOpts)
+      let staleDeadRetryMsgs ← stStaleDeadRetry.messages.toList.mapM (·.data.toString)
+      let staleDeadRetryDocs ← staleDocs.get
+      let some dRestart2 := staleDeadRetryDocs[9]?
+        | Lean.throwError s!"dead-client retry .staleDocument did not restart: count={staleDeadRetryDocs.size}"
+      unless staleDeadRetryMsgs.isEmpty && !dRestart2.belongsTo dRestart1.client && (← dRestart2.client.isAlive) do
+        Lean.throwError m!"dead-client retry .staleDocument restart mismatch: msgs={repr staleDeadRetryMsgs}, count={staleDeadRetryDocs.size}"
       discard <| VersoRosetta.closeLiveSession "stale-recover"
 
       -- (f) Incomplete CloseReport during automatic client replacement is propagated as a warning.
@@ -1264,7 +1297,7 @@ run_cmd do
         codeRpcLines := (← IO.FS.readFile codeCountLog).splitOn "\n" |>.filter (!·.isEmpty)
       unless codeRpcLines.isEmpty do
         Lean.throwError m!"live mode (omitted or timeout-only LiveAnalysisOptions) sent speculative code-block RPCs: {repr codeRpcLines}"
-      -- Language switch on the same context (both static re-registration and dynamic `resolve`,
+      -- Language switch on the same context (both static re-registration and effectful `profile`,
       -- including after a latched startup failure) must reset `livePrefixExt` so prior-language
       -- requests are never mixed into the new language's overlay.
       let rustLikeReq : Rosetta.Request := {

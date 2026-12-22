@@ -40,7 +40,10 @@ Lean server (`rosetta.live = true` and `Elab.inServer = true`).
 Registration is the explicit cache-invalidation boundary: re-registering a
 context via `registerLiveContext` or `registerLiveProfile` invalidates cached
 snapshots and clears any latched startup failure while reusing a healthy
-matching `Client`. -/
+matching `Client`. Because `profile` is effectful, providers that vary
+cache-relevant inputs not captured by `ClientConfig`, `languageId`, or
+`provenance` (such as preambles or imports) must re-register to invalidate
+cached snapshots. -/
 structure LiveContextConfig where
   profile : EIO ClientError ContextProfile
   options : LiveAnalysisOptions := {}
@@ -276,17 +279,23 @@ def LiveChain.trimForMutation (chain? : Option LiveChain) (partition : ChainPart
     else none
   | none => none
 
-def LiveChain.record (chain? : Option LiveChain) (partition : ChainPartition)
+/-- Append `entry` onto a chain already trimmed to a strict common prefix of
+`items` under `partition` by `LiveChain.trimForMutation` (avoiding a second
+prefix scan on publication). Non-tail focus passes keep the trimmed prefix. -/
+def LiveChain.appendTrimmed (trimmed? : Option LiveChain) (partition : ChainPartition)
     (items : Array PrefixItem) (focusKey : String) (entry : CachedPrefix) :
     Option LiveChain :=
   if items.isEmpty then none
   else if !items.back?.any (·.key == focusKey) then
-    LiveChain.trimForMutation chain? partition items
+    trimmed?
   else
     let k := items.size
     let baseEntries : Array ChainEntry :=
-      match LiveChain.trimForMutation chain? partition items with
-      | some trimmed => trimmed.entries
+      match trimmed? with
+      | some trimmed =>
+        if trimmed.partition == partition && trimmed.entries.size < k then
+          trimmed.entries
+        else #[]
       | none => #[]
     let entries := Id.run do
       let mut out := baseEntries
@@ -470,7 +479,10 @@ def recoverTransportFailure (slot : SessionSlot) (registrationId : Nat)
     (cancel? : Option Std.CancellationToken) (err : ClientError) :
     EIO PostAdmissionError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
   liftClient <| closeSlotState slot state (some err)
-  unless isTransportRestartError err do
+  -- Callers invoke `recoverTransportFailure` only when the transport is already dead
+  -- or returned `.disconnected`/`.closed`, so `.staleDocument` reaching here means
+  -- transport death coincided with stale-document reporting and warrants one restart.
+  unless isTransportRestartError err || (err matches .staleDocument ..) do
     throw <| PostAdmissionError.ofClientError err
   checkCancelledPost coreCancels
   let restarted ← startFreshState registrationId admitted.profile cancel?
@@ -536,7 +548,7 @@ def publishAnalysisResult (slot : SessionSlot) (activeState : LiveSessionState)
     generatedErrors }
   let updated : LiveSessionState := {
     activeState with
-    chain? := LiveChain.record activeState.chain? admitted.partition admitted.items requestKey entry }
+    chain? := LiveChain.appendTrimmed activeState.chain? admitted.partition admitted.items requestKey entry }
   slot.stateRef.set (some updated)
   return entry
 

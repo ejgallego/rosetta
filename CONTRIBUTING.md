@@ -51,7 +51,7 @@ API changes. Preserve copyright and license notices.
   or prefix is not.
 - **Strict boundaries for untrusted data, explicit contracts for trusted Lean
   code.** Harden wire framing/JSON, paths, and HTML/Markdown sanitization
-  adversarially. For in-process Lean callbacks (`resolve`, `overlay`,
+  adversarially. For in-process Lean callbacks (`profile`, `overlay`,
   `collectDiagnostics`), document and test cooperative cancellation and
   promptness rather than building thread-abandonment pools.
 - **Prefer upstream lifecycle hooks over local inference.** When Rosetta would

@@ -320,7 +320,10 @@ before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
   non-persistent `EnvExtension`). Registration is the explicit
   cache-invalidation boundary: re-registering a context invalidates cached
   snapshots and clears any latched startup failure while reusing a healthy
-  matching `Client`. Live analysis runs only when both `rosetta.live = true`
+  matching `Client`. Providers that vary cache-relevant inputs not reflected in
+  `ClientConfig`, `languageId`, or `provenance` (such as preambles or imports)
+  must re-register to invalidate cached snapshots. Live analysis runs only when
+  both `rosetta.live = true`
   and `Elab.inServer = true` (never during batch `lake build`):
   - Maintains one warm `Client` per context per file worker (`Std.Condvar`
     slot serialization woken immediately via push-based `IO.CancelToken.onSet`,
