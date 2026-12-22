@@ -139,7 +139,7 @@ open VersoRosetta
 #check VersoRosetta.LiveAnalysisOptions
 #check VersoRosetta.LiveAnalysisOptions.toAnalysisOptions
 #check VersoRosetta.LiveContextConfig
-#check VersoRosetta.LiveContextConfig.ofProfile
+#check VersoRosetta.LiveContextConfig.profile
 #check VersoRosetta.registerLiveContext
 #check VersoRosetta.registerLiveProfile
 #check VersoRosetta.projectLiveRequest
