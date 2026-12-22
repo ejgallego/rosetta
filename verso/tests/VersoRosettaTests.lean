@@ -1478,6 +1478,10 @@ run_cmd do
         "      throw <| Rosetta.ClientError.invalidInput \"done\"\n" ++
         "  }\n" ++
         "  let coreTk ← IO.CancelToken.new\n" ++
+        "  -- Register an extra synchronous listener BEFORE launching the waiter (Lean runs `onSet`\n" ++
+        "  -- callbacks LIFO) so `coreTk.set` delays flipping `isSet` AFTER `acquireSlot`'s `onSet`\n" ++
+        "  -- wakes the condvar, catching any lost wakeup before `setRef`.\n" ++
+        "  coreTk.onSet (IO.sleep 60)\n" ++
         "  let waitEnv ← runCore env <| registerLiveContext label {\n" ++
         "    resolve := throw <| Rosetta.ClientError.invalidInput \"waiter should cancel\"\n" ++
         "  }\n" ++
@@ -1487,9 +1491,6 @@ run_cmd do
         "  let waiterTask ← IO.asTask (prio := .default) do\n" ++
         "    discard <| ((projectLiveRequest (m := Lean.CoreM) req Lean.Syntax.missing).run (mkCtx (some coreTk)) { env := waitEnv }).toBaseIO\n" ++
         "  IO.sleep 30\n" ++
-        "  -- Register an extra synchronous listener so `coreTk.set` delays flipping `isSet` after\n" ++
-        "  -- `acquireSlot`'s `onSet` wakes the condvar, ensuring no lost wakeup before `setRef`.\n" ++
-        "  coreTk.onSet (IO.sleep 60)\n" ++
         "  let setTask ← IO.asTask (prio := .dedicated) coreTk.set\n" ++
         "  let mut finishedEarly := false\n" ++
         "  for _ in [:40] do\n" ++
