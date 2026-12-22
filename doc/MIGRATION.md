@@ -60,8 +60,9 @@ and `kill`), with no Linux `/proc` scanning:
 ## Core sessions, transport, and prover profiles
 
 - `Rosetta.Transport` and `Rosetta.Client` use event-driven `Std.Condvar` and
-  `Std.Async.Selectable.one` waits for the outbound writer and per-request
-  response waits (the write watchdog still polls every 2 ms). Mid-write
+  `Std.Async.Selectable.one` waits for the outbound writer, idle write watchdog,
+  and per-request response waits (polling every 2 ms only while an outbound
+  write is actively in flight). Mid-write
   cancellation on a healthy pipe queues `$/cancelRequest` behind the active
   frame without retiring the transport.
 - `Client.request` rejects both `"textDocument"` params and `textDocument/*`

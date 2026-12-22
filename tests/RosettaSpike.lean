@@ -833,6 +833,35 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
     "active write was not exercised or its interrupted transport was reused"
   check (activeElapsed < 1500) "active write deadline was unbounded"
   check (← active.close).complete "interrupted active writer was not stopped"
+  -- Verify a parked idle write watchdog wakes immediately on clean close.
+  let idle ← Client.start { command := "python3", args := #[server], root := "." }
+  IO.sleep 60
+  let idleCloseStart ← IO.monoMsNow
+  let idleReport ← idle.close
+  check (idleReport.complete && !idleReport.forced && idleReport.workers.watchdog &&
+      (← IO.monoMsNow) - idleCloseStart < 1500)
+    s!"idle client watchdog did not wake cleanly on close: {repr idleReport}"
+  -- Verify a parked idle write watchdog wakes on an outbound notification write
+  -- and independently retires a blocked peer on deadline without any follow-up request.
+  let idleBlocked ← Client.start {
+    command := "python3", args := #[server], root := ".", timeoutMs := 600 }
+  discard <| idleBlocked.request "test/stop-reading" .null
+  IO.sleep 60
+  let blockedStart ← IO.monoMsNow
+  idleBlocked.notify "test/blocked" (toJson large)
+  let mut retired := false
+  let waitDeadline := blockedStart + 2500
+  while (← IO.monoMsNow) < waitDeadline do
+    if !(← idleBlocked.isAlive) then
+      retired := true
+      break
+    IO.sleep 10
+  let retiredElapsed := (← IO.monoMsNow) - blockedStart
+  check retired "parked watchdog did not wake to retire notification-only blocked write"
+  check (retiredElapsed < 2000) s!"notification-only blocked write retirement took {retiredElapsed}ms"
+  let idleBlockedReport ← idleBlocked.close
+  check (idleBlockedReport.complete && idleBlockedReport.forced)
+    s!"notification-only blocked write cleanup was incomplete: {repr idleBlockedReport}"
   let small ← Client.start { command := "python3", args := #[server], root := ".", maxQueuedBytes := 4096 }
   check (← failsWith (small.request "test/large" (toJson large)) (fun error => error matches .queueFull)) "outbound bytes were unbounded"
   check ((← small.request "test/barrier" .null) == toJson true) "rejected frame corrupted the transport"
