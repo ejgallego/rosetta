@@ -197,8 +197,8 @@ private def sanitizationChecks : IO Unit := do
       ("dir file:///tmp/dir/", "dir <path>"),
       ("Open **/home/alice/Book.lean**, **/home/alice/Outer.lean**:12:4, **file:///home/alice/Outer.lean**:12#L1, **file:///home/alice/Outer.lean**#L1:12:4, **file:///home/alice/Outer.lean**?pattern=*:12:4, **file:///home/alice/Outer.lean**?pattern=**:12:4, **file:///home/alice/Outer.lean**?pattern=***:12:4, **file:///home/alice/Outer.lean**?pattern=**#more**:12:4, **file:///home/alice/Outer.lean**:12:4?pattern=**, **file:///home/alice/private/**?pattern=**:12:4, **file:///home/alice/private/**, **file:///home/alice/Outer.lean?raw=true**:12#L1, **file:///home/alice/Outer.lean**:12?raw=true#L1, **file:///home/alice/Inner.lean#L2**:12, __/home/alice/Book.lean__, ~~/home/alice/Strike.lean~~, and _/home/alice/my_dir/my~file.lean:4_.",
        "Open **Book.lean**, **Outer.lean**:12:4, **Outer.lean**:12, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **Outer.lean**:12:4, **<path>**:12:4, **<path>**, **Outer.lean**:12, **Outer.lean**:12, **Inner.lean**:12, __Book.lean__, ~~Strike.lean~~, and _my~file.lean:4_."),
-      ("Open **/home/alice/Book.lean**! Check **/home/alice/Book.lean**? See **/home/alice/Book.lean**:12:4! And **/home/alice/Book.lean:12:4**! Also **file:///home/alice/Book.lean**! **file:///home/alice/Book.lean**? **file:///home/alice/Book.lean**:12:4! **file:///home/alice/Book.lean**:12:4? **file:///home/alice/Book.lean**?secret=1! **file:///home/alice/Book.lean?secret=1**! **file:///home/alice/Book.lean**#L1? **file:///home/alice/Book.lean**?!",
-       "Open **Book.lean**! Check **Book.lean**? See **Book.lean**:12:4! And **Book.lean:12:4**! Also **Book.lean**! **Book.lean**? **Book.lean**:12:4! **Book.lean**:12:4? **Book.lean**! **Book.lean**! **Book.lean**? **Book.lean**?!"),
+      ("Open **/home/alice/Book.lean**! Check **/home/alice/Book.lean**? See **/home/alice/Book.lean**:12:4! And **/home/alice/Book.lean:12:4**! Also **file:///home/alice/Book.lean**! **file:///home/alice/Book.lean**? **file:///home/alice/Book.lean**:12:4! **file:///home/alice/Book.lean**:12:4? **file:///home/alice/Book.lean**?secret=1! **file:///home/alice/Book.lean?secret=1**! **file:///home/alice/Book.lean**#L1? **file:///home/alice/Book.lean**?! **file:///home/alice/Book.lean?raw=true**?download=1 **file:///home/alice/Unclosed.lean",
+       "Open **Book.lean**! Check **Book.lean**? See **Book.lean**:12:4! And **Book.lean:12:4**! Also **Book.lean**! **Book.lean**? **Book.lean**:12:4! **Book.lean**:12:4? **Book.lean**! **Book.lean**! **Book.lean**? **Book.lean**?! **Book.lean** **Unclosed.lean"),
       ("keep home-relative Open ~/src/F.lean", "keep home-relative Open ~/src/F.lean"),
       ("in /home/alice/proj/Foo.thy:12:4 and /Users/bob/src/lib.rs", "in Foo.thy:12:4 and lib.rs"),
       ("error in \"/home/alice/my project/Foo.thy\":42.", "error in \"Foo.thy\":42."),
@@ -341,6 +341,7 @@ private def sanitizationChecks : IO Unit := do
       "[https://docs.example/**v1**/api?next=/a/b](x) and /home/alice/Book.lean",
       "**/home/alice**/Book.lean:12 and [/home/alice](x)/Book.lean and [path](x)/home/alice/Book.lean",
       "`path=/Users/Alice Smith/work/Book.lean:12`",
+      "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `**file:///home/alice/Book.lean?raw=true**?download=1`",
       "**Keep  \nthis** /home/**alice**/B.lean",
       "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
       "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
@@ -408,6 +409,9 @@ private def sanitizationChecks : IO Unit := do
   let prefixedSpacedCodeHtml := renderHoverHtml "`path=/Users/Alice Smith/work/Book.lean:12`"
   check (prefixedSpacedCodeHtml == "<div class=\"lsp-hover\"><p><code>path=Book.lean:12</code></p></div>")
     s!"prefixed inline code path with spaces leaked directories: {repr prefixedSpacedCodeHtml}"
+  let multiPathCodeHtml := renderHoverHtml "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `cp /home/u/one.rs dst=file:///home%2Falice%2FTwo.lean` and `**file:///home/alice/Book.lean?raw=true**?download=1`"
+  check (multiPathCodeHtml == "<div class=\"lsp-hover\"><p><code>cp one.rs two.rs</code> and <code>cp one.rs Two.lean</code> and <code>cp one.rs Two.lean</code> and <code>diff one.rs https://docs.example/api?next=/a/b</code> and <code>cp one.rs dst=Two.lean</code> and <code>**Book.lean**</code></p></div>")
+    s!"multi-path inline code span or second-query emphasized URI mismatch: {repr multiPathCodeHtml}"
   let nestedBreakHtml := renderHoverHtml "**Keep  \nthis** /home/**alice**/B.lean"
   check (nestedBreakHtml == "<div class=\"lsp-hover\"><p><strong>Keep</strong><br/>this B.lean</p></div>")
     s!"nested hard break lost formatting/break semantics on cross-inline flatten: {repr nestedBreakHtml}"
@@ -459,15 +463,18 @@ private def sanitizationChecks : IO Unit := do
   check (sanitizeDiagnosticText manyEncodedUris == String.join (List.replicate 4000 "Book Name.lean "))
     "sanitizeDiagnosticText failed on repeated percent-encoded file: URIs"
   let manyEmphFileUris := String.join (List.replicate 2048 "**file:///a/b=")
-  check (sanitizeDiagnosticText manyEmphFileUris == manyEmphFileUris)
+  check (sanitizeDiagnosticText manyEmphFileUris == "**b=")
     "sanitizeDiagnosticText failed on repeated unclosed emphasized file: URIs"
+  let manyEmphUnixPaths := String.join (List.replicate 2048 "**/a/b=")
+  check (sanitizeDiagnosticText manyEmphUnixPaths == manyEmphUnixPaths)
+    "sanitizeDiagnosticText failed on repeated unclosed emphasized Unix paths"
   let manyQueryChars := "**file:///a/b" ++ String.ofList (List.replicate 8000 '?')
-  check (sanitizeDiagnosticText manyQueryChars == manyQueryChars)
+  check (sanitizeDiagnosticText manyQueryChars == "**b" ++ String.ofList (List.replicate 8000 '?'))
     "sanitizeDiagnosticText failed on emphasized file: URI with long '?' run"
-  let manyEmphPunctStar := String.join (List.replicate 1024 "**file:///a/b=") ++
+  let manyEmphPunctStar := String.join (List.replicate 1024 "**/a/b=") ++
     String.ofList (List.replicate 4000 '.') ++ String.ofList (List.replicate 4000 '*')
   check (sanitizeDiagnosticText manyEmphPunctStar == manyEmphPunctStar)
-    "sanitizeDiagnosticText failed on repeated emphasized file: URIs with long punct/star tail"
+    "sanitizeDiagnosticText failed on repeated emphasized Unix paths with long punct/star tail"
   let manyLinkPaths := String.join (List.replicate 4000 "[/home/alice/Book.lean](x) ")
   check (Internal.sanitizeHoverMarkdown? manyLinkPaths == some (String.join (List.replicate 4000 "Book.lean ") |>.trimAsciiEnd.copy))
     "sanitizeHoverMarkdown? failed on repeated link-wrapped paths"
