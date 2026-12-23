@@ -30,11 +30,14 @@ Regenerate saved analysis bundles (revisions 1 and 2 are rejected):
   `SourceSnapshot` (`snapshotRange`, `snapshotDocument`, `snapshotLocation`,
   `snapshotSymbol`, and `VersoRosetta.snapshotHtml`).
 - Relocatable workspace/library excerpts use `SourceTarget` (`.symbol`, `.file`,
-  `.definition`), `SourceExcerptRequest`, `Bundle.excerpts` (optional in rev-3
-  JSON), `Bundle.findExcerpt`, `VersoRosetta.pendingSourceExcerpt`,
-  `Block.lspSource`, and `VersoRosetta.collectExcerpts`. Pass `excerpts` to
-  `analyze`, `analyzeSharedSession`, `analyzeWithClient`, or
-  `analyzeIsabelleRequests`.
+  `.fileLines`, `.definition`), `SourceExcerptRequest`, `Bundle.excerpts`
+  (optional in rev-3 JSON), `Bundle.findExcerpt`,
+  `VersoRosetta.pendingSourceExcerpt`, `Block.lspSource`, and
+  `VersoRosetta.collectExcerpts`. Pass `excerpts` to `analyze`,
+  `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
+  `Block.lspCode` and `Block.lspSource` TeX rendering uses `LeanVerbatim` with
+  `Verso.Doc.TeX.escapeForVerbatim` so literal `\end{verbatim}` in source text
+  cannot break LaTeX compilation.
 - Diagnostic projection and validation preserve Lean's optional
   `Lsp.Diagnostic.fullRange?` in request/slice coordinates (clearing it when it
   spans generated text or multiple requests).

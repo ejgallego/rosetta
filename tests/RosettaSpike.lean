@@ -3408,6 +3408,8 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       SourceTarget.symbol "foo" (some "Mod"),
       SourceTarget.file "src/lib.rs" none,
       SourceTarget.file "Foo.lean" (some (range 0 0 0 3)),
+      SourceTarget.fileLines "src/lib.rs" 1 1,
+      SourceTarget.fileLines "Foo.lean" 2 5,
       SourceTarget.definition "Nat.add" 2] do
     check valid.validate.isOk s!"SourceTarget.validate rejected valid target: {(toJson valid).compress}"
   for invalid in #[
@@ -3425,6 +3427,10 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       SourceTarget.file "C:foo.rs" none,
       SourceTarget.file "a\x00b.rs" none,
       SourceTarget.file "a.rs" (some (range 2 0 1 0)),
+      SourceTarget.fileLines "" 1 1,
+      SourceTarget.fileLines "../a.rs" 1 1,
+      SourceTarget.fileLines "a.rs" 0 1,
+      SourceTarget.fileLines "a.rs" 3 2,
       SourceTarget.definition "" 0,
       SourceTarget.definition "  " 0,
       SourceTarget.definition "a\nb" 0,
@@ -3472,7 +3478,32 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
     excerpts := #[{ key := badWholeReq.key, context := "demo", target := badWholeReq.target, snapshot := shiftedWholeSnap }] }
   check (!badWholeBundle.validate.isOk && !(badWholeBundle.findExcerpt badWholeReq).isOk)
     "whole-file .file excerpt starting past (0,0) was not rejected"
-  -- 4. Mock server end-to-end: .file capture, dedup, conflict, symlink escape, directory, missing file.
+  -- .fileLines start/end line mismatches must be rejected by both Bundle.validate and Bundle.findExcerpt.
+  let okLinesReq : SourceExcerptRequest := { key := "ex-lines", context := "demo", target := .fileLines "a.txt" 1 1 }
+  let okLinesBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := okLinesReq.key, context := "demo", target := okLinesReq.target, snapshot := validSnap }] }
+  check (okLinesBundle.validate.isOk && (okLinesBundle.findExcerpt okLinesReq).isOk)
+    "valid .fileLines excerpt failed validation or lookup"
+  let badLinesEndReq : SourceExcerptRequest := { key := "ex-lines-end", context := "demo", target := .fileLines "a.txt" 1 2 }
+  let badLinesEndBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := badLinesEndReq.key, context := "demo", target := badLinesEndReq.target, snapshot := validSnap }] }
+  check (!badLinesEndBundle.validate.isOk && !(badLinesEndBundle.findExcerpt badLinesEndReq).isOk)
+    ".fileLines excerpt with mismatched end line was not rejected"
+  let badLinesColSnap : SourceSnapshot := { validSnap with range := range 0 1 0 6 }
+  let badLinesColBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := okLinesReq.key, context := "demo", target := okLinesReq.target, snapshot := badLinesColSnap }] }
+  check (!badLinesColBundle.validate.isOk && !(badLinesColBundle.findExcerpt okLinesReq).isOk)
+    ".fileLines excerpt starting at column > 0 was not rejected"
+  let trailingNlSnap : SourceSnapshot := { validSnap with range := range 0 0 1 0, text := "hello\n" }
+  let trailingNlBundle : Bundle := {
+    requests := #[], contexts := #[ctx]
+    excerpts := #[{ key := okLinesReq.key, context := "demo", target := okLinesReq.target, snapshot := trailingNlSnap }] }
+  check (!trailingNlBundle.validate.isOk && !(trailingNlBundle.findExcerpt okLinesReq).isOk)
+    ".fileLines 1..1 excerpt spanning onto line 2 via trailing newline was not rejected"
+  -- 4. Mock server end-to-end: .file and .fileLines capture, dedup, conflict, symlink escape, directory, missing file.
   let server ← IO.FS.realPath server
   IO.FS.withTempDir fun dir => do
     let root := dir / "ws"
@@ -3480,6 +3511,11 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
     IO.FS.createDirAll (root / "sub")
     IO.FS.createDirAll outside
     IO.FS.writeFile (root / "sample.txt") "alpha beta\ngamma\n"
+    IO.FS.writeFile (root / "no_nl.rs") "fn ok() {}"
+    IO.FS.writeFile (root / "with_nl.rs") "fn ok() {}\n"
+    IO.FS.writeFile (root / "multi_no_nl.rs") "line1\nline2\nline3 😀"
+    IO.FS.writeFile (root / "crlf.rs") "a\r\nb\r\n"
+    IO.FS.writeFile (root / "empty.rs") ""
     IO.FS.writeFile (outside / "secret.txt") "secret\n"
     let ln ← IO.Process.output { cmd := "ln", args := #["-s", (outside / "secret.txt").toString, (root / "escape.txt").toString] }
     check (ln.exitCode == 0) "failed to create escape symlink"
@@ -3528,6 +3564,39 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "miss", context := "demo", target := .file "nope.txt" none }])
         (fun err => match err with | .invalidInput msg => msg.contains "file not found" | _ => false))
         "missing file excerpt was not rejected"
+      -- .fileLines: EOF without trailing newline, with trailing newline, astral UTF-16, CRLF, and out-of-range rejections.
+      let flNoNl : SourceExcerptRequest := { key := "fl-no-nl", context := "demo", target := .fileLines "no_nl.rs" 1 1 }
+      let flWithNl : SourceExcerptRequest := { key := "fl-with-nl", context := "demo", target := .fileLines "with_nl.rs" 1 1 }
+      let flMulti : SourceExcerptRequest := { key := "fl-multi", context := "demo", target := .fileLines "multi_no_nl.rs" 2 3 }
+      let flCrlf : SourceExcerptRequest := { key := "fl-crlf", context := "demo", target := .fileLines "crlf.rs" 1 2 }
+      let flBundle ← analyzeWithClient client profile #[] { maxQueriesPerCodeBlock := 0 }
+        #[flNoNl, flWithNl, flMulti, flCrlf]
+      let flJson ← EIO.ofExcept <| flBundle.toJsonString.mapError ClientError.protocol
+      let flParsed ← EIO.ofExcept <| (Bundle.parseJson flJson).mapError ClientError.protocol
+      let gotNoNl ← EIO.ofExcept <| (flParsed.findExcerpt flNoNl).mapError ClientError.invalidInput
+      let gotWithNl ← EIO.ofExcept <| (flParsed.findExcerpt flWithNl).mapError ClientError.invalidInput
+      let gotMulti ← EIO.ofExcept <| (flParsed.findExcerpt flMulti).mapError ClientError.invalidInput
+      let gotCrlf ← EIO.ofExcept <| (flParsed.findExcerpt flCrlf).mapError ClientError.invalidInput
+      check (gotNoNl.snapshot.text == "fn ok() {}" && gotNoNl.snapshot.range == range 0 0 0 10)
+        s!".fileLines without trailing newline mismatch: {repr (gotNoNl.snapshot.text, gotNoNl.snapshot.range)}"
+      check (gotWithNl.snapshot.text == "fn ok() {}" && gotWithNl.snapshot.range == range 0 0 0 10)
+        s!".fileLines with trailing newline mismatch: {repr (gotWithNl.snapshot.text, gotWithNl.snapshot.range)}"
+      check (gotMulti.snapshot.text == "line2\nline3 😀" && gotMulti.snapshot.range == range 1 0 2 8)
+        s!".fileLines multi-line without trailing newline mismatch: {repr (gotMulti.snapshot.text, gotMulti.snapshot.range)}"
+      check (gotCrlf.snapshot.text == "a\r\nb" && gotCrlf.snapshot.range == range 0 0 1 1)
+        s!".fileLines CRLF mismatch: {repr (gotCrlf.snapshot.text, gotCrlf.snapshot.range)}"
+      for (label, target) in #[
+          ("no-nl oob", SourceTarget.fileLines "no_nl.rs" 1 2),
+          ("with-nl oob", SourceTarget.fileLines "with_nl.rs" 1 2),
+          ("multi oob", SourceTarget.fileLines "multi_no_nl.rs" 1 4),
+          ("crlf oob", SourceTarget.fileLines "crlf.rs" 1 3),
+          ("empty file", SourceTarget.fileLines "empty.rs" 1 1)] do
+        check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := label, context := "demo", target }])
+          (fun err => match err with | .invalidInput msg => msg.contains "exceeds file length" | _ => false))
+          s!".fileLines accepted out-of-range target ({label})"
+      check (← failsWith (analyzeWithClient client profile #[] {} #[{ key := "fl-esc", context := "demo", target := .fileLines "escape.txt" 1 1 }])
+        (fun err => match err with | .invalidInput msg => msg.contains "escapes workspace root" | _ => false))
+        ".fileLines symlink escape was not rejected"
       check (← failsWith (analyzeWithClient client profile #[] {} #[{ fullReq with context := "other" }])
         (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
         "analyzeWithClient accepted excerpt for another context"

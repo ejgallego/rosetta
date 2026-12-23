@@ -92,10 +92,25 @@ inductive SourceTarget where
   | symbol (name : String) (container? : Option String := none)
   /-- Resolve via a workspace-relative POSIX file path and optional LSP range. -/
   | file (path : String) (range? : Option Lsp.Range := none)
+  /-- Resolve via a workspace-relative POSIX file path and inclusive 1-based line
+  range `[startLine, endLine]` (valid whether or not the final line ends with a newline). -/
+  | fileLines (path : String) (startLine endLine : Nat)
   /-- Resolve via a reference probe (`profile.referenceEnvelope` + `textDocument/definition`),
   capturing full lines `[target.range.start.line, target.range.end.line + extraLines]`. -/
   | definition (reference : String) (extraLines : Nat := 0)
 deriving BEq, Inhabited, ToJson, FromJson
+
+private def validateRelativePosixPath (path : String) : Except String Unit := do
+  if path.isEmpty || path.contains '\x00' || path.contains '\\' then
+    throw s!"source excerpt path must be a nonempty relative POSIX path: {repr path}"
+  if path.startsWith "/" then
+    throw s!"source excerpt path must be workspace-relative: {repr path}"
+  if let drive :: ':' :: _ := path.toList then
+    if drive.isAlpha then
+      throw s!"source excerpt path must be workspace-relative: {repr path}"
+  let segments := path.splitOn "/"
+  unless segments.all (fun seg => !seg.isEmpty && seg != "." && seg != "..") do
+    throw s!"source excerpt path must not contain empty, '.', or '..' segments: {repr path}"
 
 /-- Validate that a `SourceTarget` is well-formed and contains no absolute or
 escaping host filesystem paths. -/
@@ -107,19 +122,16 @@ def SourceTarget.validate : SourceTarget → Except String Unit
       if container.isEmpty || container.contains '\x00' then
         throw "source excerpt container name must be nonempty without NUL"
   | .file path range? => do
-    if path.isEmpty || path.contains '\x00' || path.contains '\\' then
-      throw s!"source excerpt path must be a nonempty relative POSIX path: {repr path}"
-    if path.startsWith "/" then
-      throw s!"source excerpt path must be workspace-relative: {repr path}"
-    if let drive :: ':' :: _ := path.toList then
-      if drive.isAlpha then
-        throw s!"source excerpt path must be workspace-relative: {repr path}"
-    let segments := path.splitOn "/"
-    unless segments.all (fun seg => !seg.isEmpty && seg != "." && seg != "..") do
-      throw s!"source excerpt path must not contain empty, '.', or '..' segments: {repr path}"
+    validateRelativePosixPath path
     if let some range := range? then
       if compare range.start range.end == .gt then
         throw "source excerpt file range is reversed"
+  | .fileLines path startLine endLine => do
+    validateRelativePosixPath path
+    if startLine == 0 then
+      throw "source excerpt startLine must be >= 1 (1-based)"
+    if endLine < startLine then
+      throw s!"source excerpt line range is reversed: {startLine}..{endLine}"
   | .definition reference _ => do
     if reference.trimAscii.isEmpty || reference.contains '\x00' ||
         reference.any (fun c => c == '\n' || c == '\r') then
@@ -206,6 +218,10 @@ private def validateExcerptRange (key : String) (target : SourceTarget)
   | .file _ none =>
     unless snapshot.range.start == ⟨0, 0⟩ do
       throw s!"whole-file source excerpt must start at line 0, character 0: {key}"
+  | .fileLines _ startLine endLine =>
+    unless snapshot.range.start == ⟨startLine - 1, 0⟩ &&
+        snapshot.range.end.line == endLine - 1 do
+      throw s!"source excerpt line range does not match target: {key}"
   | _ => pure ()
 
 /-- Find the saved workspace source excerpt matching `request` after validating its target. -/
