@@ -290,15 +290,18 @@ Lean 4's `module` system:
 ### Sanitization and safe location formatters
 
 `VersoRosetta` strips host filesystem paths (`file:` URIs including `%2F`/`%5C`,
-multi-segment Unix paths, Windows drive/UNC paths) at the HTML rendering, live
-editor, and bundle-export boundaries while preserving basenames, `:line[:col]`
-suffixes, and structured `DefinitionTarget` URIs for `externalLink`. Untrusted
-Markdown hovers are parsed with `MD4Lean` (CommonMark + strikethrough, raw HTML
-disabled, link/image destinations stripped, entities decoded, cross-inline host
-paths redacted, with direct-vs-replayed HTML equivalence). Call
-`sanitizeDiagnosticText`, `sanitizeSnapshot`, `sanitizeSourceSnapshot`,
-`sanitizeContextObservation`, or `sanitizeBundle` to sanitize data explicitly
-before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
+multi-segment Unix paths, Windows drive/UNC paths) at the HTML rendering,
+projected-snapshot, and bundle-export boundaries while preserving basenames,
+`:line[:col]` suffixes, and structured `DefinitionTarget` URIs for
+`externalLink`. Untrusted Markdown hovers are parsed with `MD4Lean` (CommonMark
++ strikethrough, raw HTML disabled, link/image destinations stripped, entities
+decoded, with direct-vs-replayed HTML equivalence): published exports and
+projected snapshots redact host paths per leaf (flattening an inline line when a
+host path crosses inline boundaries), while trusted local on-demand live hover
+(`VersoRosetta.Live.Hover`) skips host filesystem-path redaction while keeping
+HTML/link/entity safety. Call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
+`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle` to
+sanitize data explicitly before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
 `formatSnapshotDefinitionLocation?` (skipping queries with non-empty
 `localTargets`) for safe `<basename>:<1-based line>` strings from `file:` URIs.
 

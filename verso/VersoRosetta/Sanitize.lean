@@ -58,8 +58,7 @@ private partial def pushMergedInline (out : Array MD4Lean.Text) (y : MD4Lean.Tex
 
 mutual
   -- Drop untrusted link/image destinations immediately, wrapping labels in `.u` until
-  -- after path detection so adjacent labels (e.g. `[open](url)[/home/a/B.lean](url)`)
-  -- retain their start boundary during detection.
+  -- after redaction so adjacent link labels keep separate boundaries during scanning.
   private partial def normalizeInline : MD4Lean.Text → Array MD4Lean.Text
     | .normal s | .html s => if s.isEmpty then #[] else #[.normal s]
     | .nullchar => #[.normal "\uFFFD"]
@@ -95,161 +94,153 @@ mutual
       | _, _ => out.push y) acc
 end
 
+private def lastChar? (s : String) : Option Char :=
+  if s.isEmpty then none else some ((s.rawEndPos.prev s).get s)
+
+mutual
+  private partial def unwrapAndMergeInline (redactPaths : Bool) :
+      MD4Lean.Text → StateM (Option Char) (Array MD4Lean.Text)
+    | .normal s => do
+      let prev? ← get
+      let out := if redactPaths then (sanitizePathTextWithMeta s (initialPrev? := prev?)).1 else s
+      if let some c := lastChar? s then set (some c)
+      return if out.isEmpty then #[] else #[.normal out]
+    | .br s => do set (none : Option Char); return #[.br s]
+    | .softbr s => do set (none : Option Char); return #[.softbr s]
+    | .u xs => do
+      set (none : Option Char)
+      let inner ← unwrapAndMergeInlines redactPaths xs
+      set (none : Option Char)
+      return inner
+    | .em xs => do
+      set (none : Option Char)
+      let inner ← unwrapAndMergeInlines redactPaths xs
+      return if inner.isEmpty then #[] else #[.em inner]
+    | .strong xs => do
+      set (none : Option Char)
+      let inner ← unwrapAndMergeInlines redactPaths xs
+      return if inner.isEmpty then #[] else #[.strong inner]
+    | .del xs => do
+      set (none : Option Char)
+      let inner ← unwrapAndMergeInlines redactPaths xs
+      return if inner.isEmpty then #[] else #[.del inner]
+    | .code chunks => do
+      let raw := String.join chunks.toList
+      let out := if redactPaths then sanitizeCodeSpanText raw else raw
+      set (none : Option Char)
+      return if out.isEmpty then #[] else #[.code #[out]]
+    | .latexMath chunks => do
+      let raw := String.join chunks.toList
+      let out := if redactPaths then sanitizeDiagnosticText raw else raw
+      set (none : Option Char)
+      return if out.isEmpty then #[] else #[.latexMath #[out]]
+    | .latexMathDisplay chunks => do
+      let raw := String.join chunks.toList
+      let out := if redactPaths then sanitizeDiagnosticText raw else raw
+      set (none : Option Char)
+      return if out.isEmpty then #[] else #[.latexMathDisplay #[out]]
+    | _ => return #[]
+
+  private partial def unwrapAndMergeInlines (redactPaths : Bool) (xs : Array MD4Lean.Text) :
+      StateM (Option Char) (Array MD4Lean.Text) := do
+    let mut out : Array MD4Lean.Text := #[]
+    for x in xs do
+      for y in (← unwrapAndMergeInline redactPaths x) do
+        out := pushMergedInline out y
+    return out
+end
+
 private def pushPos (xs : Array Nat) (pos : Nat) : Array Nat :=
   if xs.back? == some pos then xs else xs.push pos
 
-/-- Preserve every inline code span's start offset while extending adjacent spans
-to their shared run end, so both paths starting at a later adjacent code span
-(e.g. `` [`path=`](u)`/Users/Alice Smith/Book.lean` ``) and paths split across
-adjacent code spans (e.g. `` `/home`[](/x)`/my dir/Book.lean` ``) keep space-aware
-scanning. -/
-private def extendAdjacentQuotedSpans (spans : Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
-  if spans.size < 2 then return spans
-  let mut out := spans
-  let mut idx := out.size - 1
-  while idx > 0 do
-    idx := idx - 1
-    let (start, stop) := out[idx]!
-    let (nextStart, nextStop) := out[idx + 1]!
-    if stop == nextStart then
-      out := out.set! idx (start, nextStop)
-  return out
-
-private structure VisibleScan where
+private structure LineScan where
   text : String := ""
   boundaries : Array Nat := #[]
   uriStops : Array Nat := #[]
-  quotedSpans : Array (Nat × Nat) := #[]
-
-private def trimmedInlineSpanOffsets (s : String) : Nat × Nat := Id.run do
-  let mut start : String.Pos.Raw := 0
-  while !start.atEnd s do
-    let c := start.get s
-    if c == ' ' || c == '\t' then start := start.next s
-    else break
-  let mut stop := s.rawEndPos
-  while stop > start do
-    let prev := stop.prev s
-    let c := prev.get s
-    if c == ' ' || c == '\t' then stop := prev
-    else break
-  return (start.byteIdx, stop.byteIdx)
+  codeSpans : Array (Nat × Nat) := #[]
 
 mutual
-  private partial def collectVisibleInline : MD4Lean.Text → StateM VisibleScan Unit
+  private partial def collectLineScan : MD4Lean.Text → StateM LineScan Unit
     | .normal s => modify fun st => { st with text := st.text ++ s }
     | .br _ | .softbr _ => modify fun st => { st with text := st.text ++ "\n" }
     | .u xs => do
       modify fun st =>
         let pos := st.text.utf8ByteSize
         { st with boundaries := pushPos st.boundaries pos, uriStops := pushPos st.uriStops pos }
-      for x in xs do collectVisibleInline x
+      for x in xs do collectLineScan x
       modify fun st => { st with uriStops := pushPos st.uriStops st.text.utf8ByteSize }
     | .em xs | .strong xs | .del xs => do
       modify fun st => { st with boundaries := pushPos st.boundaries st.text.utf8ByteSize }
-      for x in xs do collectVisibleInline x
+      for x in xs do collectLineScan x
     | .code chunks =>
       modify fun st =>
         let start := st.text.utf8ByteSize
         let chunkText := chunks.foldl (· ++ ·) ""
         let stop := start + chunkText.utf8ByteSize
-        let (trimStart, trimStop) := trimmedInlineSpanOffsets chunkText
-        let quotedSpans :=
-          if trimStart < trimStop then
-            st.quotedSpans.push (start + trimStart, start + trimStop)
-          else st.quotedSpans
-        let boundaries := pushPos (pushPos st.boundaries start) stop
-        let uriStops := pushPos (pushPos st.uriStops start) stop
         { st with
           text := st.text ++ chunkText
-          boundaries
-          uriStops
-          quotedSpans }
+          boundaries := pushPos (pushPos st.boundaries start) stop
+          uriStops := pushPos (pushPos st.uriStops start) stop
+          codeSpans := if start < stop then st.codeSpans.push (start, stop) else st.codeSpans }
     | .latexMath chunks | .latexMathDisplay chunks =>
       modify fun st =>
         let start := st.text.utf8ByteSize
         let chunkText := chunks.foldl (· ++ ·) ""
         let stop := start + chunkText.utf8ByteSize
         { st with
+          text := st.text ++ chunkText
           boundaries := pushPos (pushPos st.boundaries start) stop
-          uriStops := pushPos (pushPos st.uriStops start) stop
-          text := st.text ++ chunkText }
+          uriStops := pushPos (pushPos st.uriStops start) stop }
     | _ => pure ()
 end
 
-private def projectLeaf (leaf : String) (edits : Array TextEdit) : StateM (Nat × Nat) String := do
-  let (leafStart, editIdx0) ← get
-  let leafStop := leafStart + leaf.utf8ByteSize
-  let mut idx := editIdx0
-  while idx < edits.size && edits[idx]!.stop ≤ leafStart do
-    idx := idx + 1
-  let mut out := ""
-  let mut cursor := leafStart
-  let mut changed := false
-  let mut scan := idx
-  while scan < edits.size do
-    let edit := edits[scan]!
-    if edit.start ≥ leafStop then break
-    changed := true
-    if edit.start > cursor then
-      out := out ++ String.Pos.Raw.extract leaf ⟨cursor - leafStart⟩ ⟨edit.start - leafStart⟩
-    if leafStart ≤ edit.start && edit.start < leafStop then
-      out := out ++ edit.replacement
-    cursor := max cursor (min edit.stop leafStop)
-    if edit.stop ≤ leafStop then
-      scan := scan + 1
-      idx := scan
-    else break
-  set (leafStop, idx)
-  if !changed then return leaf
-  if cursor < leafStop then
-    out := out ++ String.Pos.Raw.extract leaf ⟨cursor - leafStart⟩ ⟨leaf.utf8ByteSize⟩
-  return out
+private partial def flattenPlainText (xs : Array MD4Lean.Text) : String :=
+  xs.foldl (init := "") fun acc x => acc ++ match x with
+    | .normal s => s
+    | .u ys | .em ys | .strong ys | .del ys => flattenPlainText ys
+    | .code chunks | .latexMath chunks | .latexMathDisplay chunks => String.join chunks.toList
+    | _ => ""
 
-mutual
-  private partial def projectInline (edits : Array TextEdit) :
-      MD4Lean.Text → StateM (Nat × Nat) (Array MD4Lean.Text)
-    | .normal s => do
-      let projected ← projectLeaf s edits
-      return if projected.isEmpty then #[] else #[.normal projected]
-    | .br s => do modify fun (pos, idx) => (pos + 1, idx); return #[.br s]
-    | .softbr s => do modify fun (pos, idx) => (pos + 1, idx); return #[.softbr s]
-    | .u xs => projectInlines edits xs
-    | .em xs => do
-      let inner ← projectInlines edits xs
-      return if inner.isEmpty then #[] else #[.em inner]
-    | .strong xs => do
-      let inner ← projectInlines edits xs
-      return if inner.isEmpty then #[] else #[.strong inner]
-    | .del xs => do
-      let inner ← projectInlines edits xs
-      return if inner.isEmpty then #[] else #[.del inner]
-    | .code chunks => do
-      let projected ← projectLeaf (String.join chunks.toList) edits
-      return if projected.isEmpty then #[] else #[.code #[projected]]
-    | .latexMath chunks => do
-      let projected ← projectLeaf (String.join chunks.toList) edits
-      return if projected.isEmpty then #[] else #[.latexMath #[projected]]
-    | .latexMathDisplay chunks => do
-      let projected ← projectLeaf (String.join chunks.toList) edits
-      return if projected.isEmpty then #[] else #[.latexMathDisplay #[projected]]
-    | _ => return #[]
+/-- Redact one line of normalized inlines. Preserves inline formatting whenever
+per-leaf redaction catches every host path; falls back to flattening the line
+into sanitized plain text if a host path spans across inline boundaries
+(e.g. `/home/**alice**/Book.lean` or `` `/home/alice`/Book.lean ``). -/
+private def sanitizeMarkdownLine (line : Array MD4Lean.Text) : Array MD4Lean.Text :=
+  let (_, scan) := (line.forM collectLineScan).run {}
+  let (flatClean, crossed) := sanitizePathTextWithMeta scan.text scan.boundaries scan.uriStops scan.codeSpans
+  if crossed then
+    if flatClean.isEmpty then #[] else #[.normal flatClean]
+  else if flatClean == scan.text then
+    (unwrapAndMergeInlines (redactPaths := false) line).run' none
+  else
+    let redacted := (unwrapAndMergeInlines (redactPaths := true) line).run' none
+    let flatRedacted := flattenPlainText redacted
+    let (rechecked, _) := sanitizePathTextWithMeta flatRedacted
+    if rechecked != flatRedacted then
+      if rechecked.isEmpty then #[] else #[.normal rechecked]
+    else redacted
 
-  private partial def projectInlines (edits : Array TextEdit) (xs : Array MD4Lean.Text) :
-      StateM (Nat × Nat) (Array MD4Lean.Text) := do
-    let mut out : Array MD4Lean.Text := #[]
-    for x in xs do
-      for y in (← projectInline edits x) do
-        out := pushMergedInline out y
-    return out
-end
-
-private def sanitizeMarkdownInlines (xs : Array MD4Lean.Text) : Array MD4Lean.Text :=
+private def sanitizeMarkdownInlines (xs : Array MD4Lean.Text) (redactPaths : Bool) :
+    Array MD4Lean.Text :=
   let normalized := normalizeInlines xs
-  let (_, scan) := (normalized.forM collectVisibleInline).run {}
-  let edits := findPathEdits scan.text scan.boundaries scan.uriStops
-    (extendAdjacentQuotedSpans scan.quotedSpans)
-  ((projectInlines edits normalized).run (0, 0)).1
+  if !redactPaths then
+    (unwrapAndMergeInlines (redactPaths := false) normalized).run' none
+  else Id.run do
+    -- Split at top-level `.br`/`.softbr` boundaries so a cross-inline path on one
+    -- line never flattens formatting on unrelated lines of the same paragraph.
+    let mut out : Array MD4Lean.Text := #[]
+    let mut line : Array MD4Lean.Text := #[]
+    for x in normalized do
+      match x with
+      | .br _ | .softbr _ =>
+        for y in sanitizeMarkdownLine line do
+          out := pushMergedInline out y
+        line := #[]
+        out := out.push x
+      | other => line := line.push other
+    for y in sanitizeMarkdownLine line do
+      out := pushMergedInline out y
+    return out
 
 private def attrTextString (xs : Array MD4Lean.AttrText) : String :=
   xs.foldl (init := "") fun acc x => acc ++ match x with
@@ -280,53 +271,57 @@ private def itemNeedsBlankSep (item : MD4Lean.Li MD4Lean.Block) : Bool := Id.run
   return false
 
 private def normalizeListTight (tight : Bool) (items : Array (MD4Lean.Li MD4Lean.Block)) : Bool :=
-  -- When dropping an empty block leaves two adjacent blocks that would merge without a
-  -- blank line (e.g. consecutive blockquotes or paragraphs inside a tight list item),
-  -- normalize the list to loose so direct rendering and CommonMark replay stay identical.
-  -- Conversely, CommonMark §5.3 makes a single-item list with < 2 direct blocks tight.
   if items.any itemNeedsBlankSep then false
   else tight || (items.size < 2 && items.all (·.contents.size < 2))
 
 mutual
-  private partial def sanitizeMarkdownBlock? : MD4Lean.Block → Option MD4Lean.Block
+  private partial def sanitizeMarkdownBlock? (redactPaths : Bool) :
+      MD4Lean.Block → Option MD4Lean.Block
     | .p xs =>
-      let inner := sanitizeMarkdownInlines xs
+      let inner := sanitizeMarkdownInlines xs redactPaths
       if inner.isEmpty then none else some (.p inner)
     | .header level xs =>
-      let inner := sanitizeMarkdownInlines xs
+      let inner := sanitizeMarkdownInlines xs redactPaths
       if inner.isEmpty then none else some (.header level inner)
     | .code info lang fence chunks =>
-      let infoClean := sanitizeDiagnosticText (attrTextString info)
-      let langClean := sanitizeDiagnosticText (attrTextString lang)
-      let body := sanitizeDiagnosticText (String.join chunks.toList)
+      let rawInfo := attrTextString info
+      let rawLang := attrTextString lang
+      let rawBody := String.join chunks.toList
+      let infoClean := if redactPaths then sanitizeDiagnosticText rawInfo else rawInfo
+      let langClean := if redactPaths then sanitizeDiagnosticText rawLang else rawLang
+      let body := if redactPaths then sanitizeDiagnosticText rawBody else rawBody
       some (.code (if infoClean.isEmpty then #[] else #[.normal infoClean])
         (if langClean.isEmpty then #[] else #[.normal langClean]) fence #[body])
     | .hr => some .hr
     | .ul tight mark items =>
-      let cleaned := items.filterMap sanitizeMarkdownListItem?
+      let cleaned := items.filterMap (sanitizeMarkdownListItem? redactPaths)
       if cleaned.isEmpty then none
       else some (.ul (normalizeListTight tight cleaned) mark cleaned)
     | .ol tight start mark items =>
-      let cleaned := items.filterMap sanitizeMarkdownListItem?
+      let cleaned := items.filterMap (sanitizeMarkdownListItem? redactPaths)
       if cleaned.isEmpty then none
       else some (.ol (normalizeListTight tight cleaned) start mark cleaned)
     | .blockquote bs =>
-      let cleaned := bs.filterMap sanitizeMarkdownBlock?
+      let cleaned := bs.filterMap (sanitizeMarkdownBlock? redactPaths)
       if cleaned.isEmpty then none else some (.blockquote cleaned)
     | .table .. | .html _ => none
 
-  private partial def sanitizeMarkdownListItem? (item : MD4Lean.Li MD4Lean.Block) :
-      Option (MD4Lean.Li MD4Lean.Block) :=
-    let cleaned := item.contents.filterMap sanitizeMarkdownBlock?
+  private partial def sanitizeMarkdownListItem? (redactPaths : Bool)
+      (item : MD4Lean.Li MD4Lean.Block) : Option (MD4Lean.Li MD4Lean.Block) :=
+    let cleaned := item.contents.filterMap (sanitizeMarkdownBlock? redactPaths)
     if cleaned.isEmpty then none else some { item with contents := cleaned }
 end
 
 /-- Parse untrusted hover Markdown with `MD4Lean` (CommonMark + strikethrough, raw HTML
-disabled), drop untrusted link/image destinations and empty blocks, and strip host
-filesystem paths across inline formatting, entity, and code boundaries in linear time. -/
-public def Internal.parseSanitizedMarkdown? (text : String) : Option MD4Lean.Document :=
+disabled) and drop untrusted link/image destinations and empty blocks. When
+`redactPaths` is `true` (default, for published exports and projected snapshots), also
+strips host filesystem paths (flattening only inline lines where a path crosses an inline
+boundary); when `false` (trusted local live hover), preserves local filesystem paths while
+retaining HTML/link/entity safety. -/
+public def Internal.parseSanitizedMarkdown? (text : String) (redactPaths : Bool := true) :
+    Option MD4Lean.Document :=
   (MD4Lean.parse (Internal.normalizeHoverText text) hoverMarkdownFlags).map fun doc =>
-    { blocks := doc.blocks.filterMap sanitizeMarkdownBlock? }
+    { blocks := doc.blocks.filterMap (sanitizeMarkdownBlock? redactPaths) }
 
 private def escapeEditorMd (text : String) (atLineStart : Bool) : String × Bool := Id.run do
   let mut out := ""
@@ -338,8 +333,6 @@ private def escapeEditorMd (text : String) (atLineStart : Bool) : String × Bool
   while !i.atEnd text do
     let c := i.get text
     if c == '\n' || c == '\r' then
-      -- Any CR/LF inside `.normal` came from a decoded numeric entity (actual breaks are
-      -- `.br`/`.softbr`); re-encode as numeric entities so blank lines cannot split paragraphs.
       out := out ++ String.Pos.Raw.extract text copyStart i ++ (if c == '\n' then "&#10;" else "&#13;")
       i := i.next text
       copyStart := i
@@ -392,8 +385,6 @@ private def encodeCharEntity (c : Char) : String :=
   s!"&#{c.toNat};"
 
 private def encodeEdgeWhitespace (s : String) : String :=
-  -- CommonMark Unicode whitespace immediately inside emphasis/strong/strikethrough
-  -- delimiters breaks flanking; preserve leading/trailing whitespace as numeric entities.
   let s := if s.isEmpty then s else
     let first := String.Pos.Raw.get s 0
     if isCommonMarkWhitespace first then
@@ -464,7 +455,6 @@ private partial def renderEditorInlinesM (xs : Array MD4Lean.Text) :
       out := out ++ "\n"
     | .em ys | .strong ys | .del ys =>
       let delim := match x with | .em _ => "*" | .strong _ => "**" | _ => "~~"
-      -- MD4Lean requires whitespace or punctuation outside `~~` even for alphanumeric inner edges.
       let isDel := x matches .del _
       set (InlineRenderState.mk false false)
       let inner := encodeEdgeWhitespace (← renderEditorInlinesM ys)
@@ -513,8 +503,6 @@ mutual
         prevListMark? := some delim
         let itemSep := if tight then "\n" else "\n\n"
         let rendered := String.intercalate itemSep <| items.toList.mapIdx fun idx item =>
-          -- CommonMark §5.2 limits ordered list markers to 9 digits (`0..999999999`);
-          -- only the first item determines `start`.
           let lead := s!"{min (start + idx) 999999999}{delim} "
           let pad := String.ofList (List.replicate lead.length ' ')
           prefixLines lead pad (renderEditorBlocks item.contents itemSep)
@@ -539,22 +527,24 @@ mutual
     | .table .. | .html _ => ""
 end
 
-/-- Sanitize untrusted hover Markdown for live editor popups and bundle export (stripping
-raw HTML, link/image destinations, and cross-inline host paths), returning `none` when no
-visible content remains. -/
-public def Internal.sanitizeHoverMarkdown? (text : String) : Option String :=
+/-- Sanitize untrusted hover Markdown for editor popups and bundle export (stripping
+raw HTML and link/image destinations, and stripping host filesystem paths when
+`redactPaths` is `true`), returning `none` when no visible content remains. -/
+public def Internal.sanitizeHoverMarkdown? (text : String) (redactPaths : Bool := true) :
+    Option String :=
   if text.trimAscii.isEmpty then none
-  else match Internal.parseSanitizedMarkdown? text with
+  else match Internal.parseSanitizedMarkdown? text redactPaths with
     | some doc =>
       if doc.blocks.isEmpty then none
       else some (renderEditorBlocks doc.blocks)
     | none =>
-      some (Internal.formatFencedCodeBlock "text"
-        (sanitizeDiagnosticText (Internal.normalizeHoverText text)))
+      let normalized := Internal.normalizeHoverText text
+      let body := if redactPaths then sanitizeDiagnosticText normalized else normalized
+      some (Internal.formatFencedCodeBlock "text" body)
 
 private def sanitizeHover (hover : Hover) : Hover :=
   if hover.format == "markdown" then
-    { hover with text := (Internal.sanitizeHoverMarkdown? hover.text).getD "" }
+    { hover with text := (Internal.sanitizeHoverMarkdown? hover.text (redactPaths := true)).getD "" }
   else
     { hover with text := sanitizeDiagnosticText hover.text }
 

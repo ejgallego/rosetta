@@ -171,13 +171,15 @@ and `kill`), with no Linux `/proc` scanning:
     and consolidated hover Markdown sanitization into `VersoRosetta.Sanitize`.
     Bundle export (reserializing sanitized CommonMark), `Render`, and `Editor`
     share one `MD4Lean` hover sanitizer (disabling raw HTML, dropping
-    link/image destinations, decoding entities, redacting cross-inline host
-    paths, and preserving consistent direct-vs-replayed HTML rendering).
+    link/image destinations, decoding entities, redacting host paths per leaf
+    and flattening an inline line when a host path crosses inline boundaries,
+    and preserving consistent direct-vs-replayed HTML rendering). Trusted local
+    live hover (`VersoRosetta.Live.Hover`) skips host filesystem-path redaction
+    while retaining `MD4Lean` raw-HTML and link/image destination stripping.
   - `PathSanitize` reuses `sanitizedFileUriBasename?` for `file:` URI tokens
-    (including `%2F`/`%5C` and `file:%2F...`), handles paired Markdown emphasis
-    and `~~...~~` wrappers without breaking literal `*` in paths or globs, and
-    deletes literal directory/scheme prefixes in place to preserve inline
-    formatting on retained basenames.
+    (including `%2F`/`%5C` and `file:%2F...`) and handles paired Markdown
+    emphasis and `~~...~~` wrappers in plain text without breaking literal `*`
+    in paths or globs.
   - `VersoRosetta.Sanitize` provides `formatUriLocation?`,
     `formatDefinitionTarget?`, and `formatSnapshotDefinitionLocation?` for safe
     `<basename>:<1-based line>` display.

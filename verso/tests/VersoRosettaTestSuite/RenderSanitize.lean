@@ -143,7 +143,7 @@ private def hoverRenderingChecks : IO Unit := do
       "tight foo<strong>Tight.lean</strong> bar<code>Tight2.lean</code>, punct See <code>Punct.lean</code>.",
       "<code>in Book.lean:7</code>",
       "packages/<strong>tests</strong>/fixtures/example.rs",
-      "<p>split Book.lean:12, Other.lean:9, and <strong>Keep.lean</strong>:12</p>",
+      "<p>split Book.lean:12, Other.lean:9, and Keep.lean:12</p>",
       "<p>encoded Book.lean</p>",
       "<pre><code>at Code.rs:9:2</code></pre>"] do
     check (pathTooltip.contains expected) s!"Markdown hover sanitization lost {expected}: {pathTooltip}"
@@ -276,7 +276,7 @@ private def sanitizationChecks : IO Unit := do
       queries := #[{
         range := extent
         hover := .ok (some ⟨"markdown",
-          "Opened **/home/alice/Book.lean**, __/home/alice/Under.lean__, ~~/home/alice/Strike~v2.lean~~, file:///home%2Falice%2FEnc.lean, /home[/alice](https://docs.example)/Split.lean:12, packages/__tests__/fixtures/example.rs, and [See docs](/home/alice/Secret.lean)"⟩)
+          "Opened **/home/alice/Book.lean**, __/home/alice/Under.lean__, ~~/home/alice/Strike~v2.lean~~, file:///home%2Falice%2FEnc.lean, packages/__tests__/fixtures/example.rs, and [See docs](/home/alice/Secret.lean)\n\n/home[/alice](https://docs.example)/Split.lean:12"⟩)
         definitions := .ok #[defTarget] }] }]
     excerpts := #[{
       key := "ex-sample", context := "demo", target := .file "sample.rs" (some extent)
@@ -368,7 +368,8 @@ private def sanitizationChecks : IO Unit := do
         !direct.contains "Program Files" && !replayed.contains "Program Files" &&
         !direct.contains "one*secret" && !replayed.contains "one*secret")
       s!"Markdown round-trip leaked host path for {repr hoverMd}"
-  -- Formatted file: URI basenames preserve inline markup and drop fragments.
+  -- Cross-inline file: URI and split code-span paths flatten to sanitized plain text
+  -- without leaking directory segments, while preserving direct-vs-replayed HTML equality.
   let renderHoverHtml (hoverMd : String) : String :=
     let snap : RequestSnapshot := {
       key := "fmt-uri", context := "demo", kind := .code, text := "foo", languageId := "lean"
@@ -379,8 +380,8 @@ private def sanitizationChecks : IO Unit := do
     (st.dedup.get? 0).map Html.render |>.getD ""
   let fmtUriHtml := renderHoverHtml
     "file:///home/alice/**Book.lean**:12 and file:///home/alice/`Code.lean`:12 and file:///home/alice/**Frag.lean**:12#L1 and file:///home/alice/**Book%20Name.lean**:12 and file:///home/alice/`Code%20Name.lean`:12 and file:///home/alice/Book%20`Name.lean`:12 and file:///home/alice/Book%20`%4Eame.lean`:12"
-  check (fmtUriHtml == "<div class=\"lsp-hover\"><p><strong>Book.lean</strong>:12 and <code>Code.lean</code>:12 and <strong>Frag.lean</strong>:12 and <strong>Book Name.lean</strong>:12 and <code>Code Name.lean</code>:12 and Book <code>Name.lean</code>:12 and Book <code>Name.lean</code>:12</p></div>")
-    s!"formatted file: URI basename lost inline markup: {repr fmtUriHtml}"
+  check (fmtUriHtml == "<div class=\"lsp-hover\"><p>Book.lean:12 and Code.lean:12 and Frag.lean:12 and Book Name.lean:12 and Code Name.lean:12 and Book Name.lean:12 and Book Name.lean:12</p></div>")
+    s!"cross-inline file: URI flattening mismatch: {repr fmtUriHtml}"
   let outerLocCodeHtml := renderHoverHtml "`**/home/alice/Outer.lean**:12` and `Open **/home/alice/Book.lean**!` and `**file:///home/alice/Outer.lean**:12#L1` and `**file:///home/alice/Outer.lean?raw=true**:12#L1` and `**file:///home/alice/Outer.lean**#L1:12:4` and `**file:///home/alice/Outer.lean**?pattern=*:12:4` and `**file:///home/alice/Outer.lean**?pattern=**:12:4` and `**file:///home/alice/Outer.lean**?pattern=***:12:4` and `**file:///home/alice/Outer.lean**?pattern=**#more**:12:4` and `**file:///home/alice/Outer.lean**:12:4?pattern=**` and `**file:///home/alice/private/**?pattern=**:12:4` and `**file:///home/alice/private/**`"
   check (outerLocCodeHtml == "<div class=\"lsp-hover\"><p><code>**Outer.lean**:12</code> and <code>Open **Book.lean**!</code> and <code>**Outer.lean**:12</code> and <code>**Outer.lean**:12</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**Outer.lean**:12:4</code> and <code>**&lt;path&gt;**:12:4</code> and <code>**&lt;path&gt;**</code></p></div>")
     s!"code span emphasized path with outer :line/#fragment leaked host path: {repr outerLocCodeHtml}"
@@ -388,8 +389,34 @@ private def sanitizationChecks : IO Unit := do
   check (spacedCodeHtml == "<div class=\"lsp-hover\"><p><code>bar.rs:7</code> and <code>foo.rs:10</code> and <code>baz.rs</code> and <code> pad.rs:3 </code> and <code>foo</code>Book.lean and <code>https://example.com/a/b</code>Book.lean</p></div>")
     s!"code span path with spaces or adjacent boundary mismatch: {repr spacedCodeHtml}"
   let splitCodePathHtml := renderHoverHtml "`/tmp`/Book.lean:12 and `/home/alice`/Book.lean and `/home`[](/x)`/Book.lean` and `/home`[](/x)`/my dir/Book.lean` and [`/home`](https://docs.example)`/my dir/Book.lean` and [`path=`](https://docs.example)`/Users/Alice Smith/work/Book.lean:12` and `/Users/bob/my dir/`Book.lean:12"
-  check (splitCodePathHtml == "<div class=\"lsp-hover\"><p>Book.lean:12 and Book.lean and <code>Book.lean</code> and <code>Book.lean</code> and <code>Book.lean</code> and <code>path=Book.lean:12</code> and Book.lean:12</p></div>")
+  check (splitCodePathHtml == "<div class=\"lsp-hover\"><p>Book.lean:12 and Book.lean and Book.lean and Book.lean and Book.lean and path=Book.lean:12 and Book.lean:12</p></div>")
     s!"split path crossing code-span boundary mismatch: {repr splitCodePathHtml}"
+  -- Same-line mix of a relative path with inline emphasis and a cross-inline host path
+  -- must flatten the line cleanly without truncating the relative path's `/fixtures/` suffix.
+  let sameLineMixHtml := renderHoverHtml "packages/__tests__/fixtures/example.rs and /home/**alice**/Split.lean:12"
+  check (sameLineMixHtml == "<div class=\"lsp-hover\"><p>packages/tests/fixtures/example.rs and Split.lean:12</p></div>")
+    s!"same-line relative path + cross-inline path mismatch: {repr sameLineMixHtml}"
+  -- Local live hover (`redactPaths := false`) preserves local filesystem paths while
+  -- still stripping raw HTML and untrusted link/image destinations.
+  let localMdHover : Rosetta.Hover := {
+    format := "markdown"
+    text := "Defined in `/home/alice/proj/Book.lean:12` and [open](javascript:alert(1)) <script>x</script>" }
+  let localMdOut := Internal.hoverMarkdown? localMdHover (redactPaths := false)
+  check (localMdOut.any fun s =>
+      s.contains "/home/alice/proj/Book.lean:12" && s.contains "open" &&
+      !s.contains "javascript:" && !s.contains "<script>")
+    s!"local live Markdown hover did not preserve path or strip HTML/links: {repr localMdOut}"
+  let localPlainHover : Rosetta.Hover := {
+    format := "plaintext", text := "at /home/alice/proj/Book.lean:12" }
+  let localPlainOut := Internal.hoverMarkdown? localPlainHover (redactPaths := false)
+  check (localPlainOut.any (·.contains "/home/alice/proj/Book.lean:12"))
+    s!"local live plaintext hover unexpectedly redacted local path: {repr localPlainOut}"
+  -- Same hover with default `redactPaths := true` (exported/projected boundary) redacts the path.
+  let exportMdOut := Internal.hoverMarkdown? localMdHover
+  check (exportMdOut.any fun s =>
+      s.contains "`Book.lean:12`" && !s.contains "/home/alice/" &&
+      !s.contains "javascript:" && !s.contains "<script>")
+    s!"export Markdown hover leaked path or HTML: {repr exportMdOut}"
   -- Serialized bundle diagnostics must redact emphasized paths followed by punctuation.
   let punctDiagBundle : Bundle := {
     contexts := #[{ key := "demo", languageId := "lean", diagnosticCoverage := "", completion := .null, generatedDiagnostics := #[] }]
@@ -408,10 +435,13 @@ private def sanitizationChecks : IO Unit := do
   let punctEmphHtml := renderHoverHtml "**file:///home/alice/Book%2E**suffix and A[*'x'*](x)B and A[~~file:///home/alice/Book%2E~~](x)B and **file:///home/alice/Outer.lean?raw=true**:12"
   check (punctEmphHtml == "<div class=\"lsp-hover\"><p><strong>Book.</strong>suffix and A<em>'x'</em>B and A<del>Book.</del>B and <strong>Outer.lean</strong>:12</p></div>")
     s!"punctuation-edged emphasis/strikethrough or URI metadata replay mismatch: {repr punctEmphHtml}"
-  -- Repeated percent-encoded URIs and many-block hovers must scale linearly.
+  -- Repeated percent-encoded URIs, link-wrapped paths, and many-block hovers must scale linearly.
   let manyEncodedUris := String.join (List.replicate 4000 "file:///home/alice/Book%20Name.lean ")
   check (sanitizeDiagnosticText manyEncodedUris == String.join (List.replicate 4000 "Book Name.lean "))
     "sanitizeDiagnosticText failed on repeated percent-encoded file: URIs"
+  let manyLinkPaths := String.join (List.replicate 4000 "[/home/alice/Book.lean](x) ")
+  check (Internal.sanitizeHoverMarkdown? manyLinkPaths == some (String.join (List.replicate 4000 "Book.lean ") |>.trimAsciiEnd.copy))
+    "sanitizeHoverMarkdown? failed on repeated link-wrapped paths"
   let manyBlocks := String.intercalate "\n\n" (List.replicate 4000 "para")
   check (Internal.sanitizeHoverMarkdown? manyBlocks == some manyBlocks)
     "sanitizeHoverMarkdown? failed on many-block input"
@@ -512,7 +542,7 @@ private def sanitizationChecks : IO Unit := do
           infos.size == 1 && infos[0]!.location == relatedLoc && infos[0]!.message == "see B.lean:7") &&
       s.queries[0]?.any fun q =>
         (q.hover matches .ok (some ⟨"markdown",
-          "Opened **Book.lean**, **Under.lean**, ~~Strike\\~v2.lean~~, Enc.lean, Split.lean:12, packages/**tests**/fixtures/example.rs, and See docs"⟩)) &&
+          "Opened **Book.lean**, **Under.lean**, ~~Strike\\~v2.lean~~, Enc.lean, packages/**tests**/fixtures/example.rs, and See docs\n\nSplit.lean:12"⟩)) &&
         match q.definitions with | .ok defs => defs == #[defTarget] | _ => false)
     "sanitizeBundle did not sanitize Markdown hover or relatedInformation while preserving request identity and structured locations"
   check (cleanBundle.contexts[0]?.any fun c =>

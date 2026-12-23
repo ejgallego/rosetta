@@ -82,8 +82,6 @@ A new introduction adds lines before the unchanged code.
 😀 {lspRef "bracketless" (context := "isabelle")}`step`.
 :::::::
 
-open TestSupport (check)
-
 def checkCompiledOrigins (sourceRoot : System.FilePath) : IO Unit := do
   for (relative, part) in #[("tests/VersoRosettaTests.lean", document.toPart),
       ("tests/VersoRosettaTests.lean", unicodeDocument.toPart),

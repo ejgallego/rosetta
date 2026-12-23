@@ -42,11 +42,16 @@ def EditorSourceIndex.ofString (text : String) : EditorSourceIndex :=
   { index := SourceIndex.ofString text, firstCR? := firstCRByte? text }
 
 /-- Format a `Rosetta.Hover` payload for Lean/Verso editor display, sanitizing
-Markdown via `MD4Lean` and fencing plaintext. Returns `none` for blank hovers. -/
-def Internal.hoverMarkdown? (hover : Rosetta.Hover) : Option String :=
+Markdown via `MD4Lean` (stripping raw HTML and link/image destinations) and
+fencing plaintext. Set `redactPaths := false` for trusted local live hover
+popups that preserve local filesystem paths while keeping HTML/link safety.
+Returns `none` for blank hovers. -/
+def Internal.hoverMarkdown? (hover : Rosetta.Hover) (redactPaths : Bool := true) : Option String :=
   if hover.text.trimAscii.isEmpty then none
-  else if hover.format == "markdown" then Internal.sanitizeHoverMarkdown? hover.text
-  else some (Internal.formatFencedCodeBlock "text" (sanitizeDiagnosticText hover.text))
+  else if hover.format == "markdown" then Internal.sanitizeHoverMarkdown? hover.text redactPaths
+  else
+    let body := if redactPaths then sanitizeDiagnosticText hover.text else hover.text
+    some (Internal.formatFencedCodeBlock "text" body)
 
 private def editorHoverMarkdown? (query : QuerySnapshot) : Option String := do
   let .ok (some hover) := query.hover | none
