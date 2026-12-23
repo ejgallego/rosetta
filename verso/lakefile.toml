@@ -24,6 +24,11 @@ name = "leanCancelFilterFixture"
 path = "tests/fixtures/lean_cancel_filter.py"
 text = true
 
+[[lean_lib]]
+name = "VersoRosettaTestSuite"
+srcDir = "tests"
+needs = ["mockLspFixture", "leanCancelFilterFixture"]
+
 [[lean_exe]]
 name = "VersoRosettaTests"
 srcDir = "tests"
