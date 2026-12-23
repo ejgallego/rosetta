@@ -338,6 +338,10 @@ private def sanitizationChecks : IO Unit := do
       "`/tmp`/Book.lean:12 and `/home/alice`/Book.lean and `/home`[](/x)`/Book.lean` and `/home`[](/x)`/my dir/Book.lean` and [`/home`](https://docs.example)`/my dir/Book.lean` and [`path=`](https://docs.example)`/Users/Alice Smith/work/Book.lean:12` and `/Users/bob/my dir/`Book.lean:12",
       "&#32;&#32;&#32;&#32;indented\n\npara\n&#32;&#32;&#32;&#32;line2",
       "[https://docs.example/**v1**/api?next=/a/b](https://docs.example)",
+      "[https://docs.example/**v1**/api?next=/a/b](x) and /home/alice/Book.lean",
+      "**/home/alice**/Book.lean:12 and [/home/alice](x)/Book.lean and [path](x)/home/alice/Book.lean",
+      "`path=/Users/Alice Smith/work/Book.lean:12`",
+      "**Keep  \nthis** /home/**alice**/B.lean",
       "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
       "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
       deepOpen ++ "/home/alice/Deep.lean" ++ deepOpen,
@@ -396,6 +400,20 @@ private def sanitizationChecks : IO Unit := do
   let sameLineMixHtml := renderHoverHtml "packages/__tests__/fixtures/example.rs and /home/**alice**/Split.lean:12"
   check (sameLineMixHtml == "<div class=\"lsp-hover\"><p>packages/tests/fixtures/example.rs and Split.lean:12</p></div>")
     s!"same-line relative path + cross-inline path mismatch: {repr sameLineMixHtml}"
+  -- Authoritative flattened-scan regressions: cross-inline dir prefixes, link-label ends,
+  -- prefixed inline code paths with spaces, nested hard breaks, and protected non-file URLs.
+  let crossEdgeHtml := renderHoverHtml "**/home/alice**/Book.lean:12 and [/home/alice](x)/Book.lean and [path](x)/home/alice/Book.lean"
+  check (crossEdgeHtml == "<div class=\"lsp-hover\"><p>Book.lean:12 and Book.lean and pathBook.lean</p></div>")
+    s!"cross-inline dir prefix or link-end boundary leaked host path: {repr crossEdgeHtml}"
+  let prefixedSpacedCodeHtml := renderHoverHtml "`path=/Users/Alice Smith/work/Book.lean:12`"
+  check (prefixedSpacedCodeHtml == "<div class=\"lsp-hover\"><p><code>path=Book.lean:12</code></p></div>")
+    s!"prefixed inline code path with spaces leaked directories: {repr prefixedSpacedCodeHtml}"
+  let nestedBreakHtml := renderHoverHtml "**Keep  \nthis** /home/**alice**/B.lean"
+  check (nestedBreakHtml == "<div class=\"lsp-hover\"><p><strong>Keep</strong><br/>this B.lean</p></div>")
+    s!"nested hard break lost formatting/break semantics on cross-inline flatten: {repr nestedBreakHtml}"
+  let urlAndPathHtml := renderHoverHtml "[https://docs.example/**v1**/api?next=/a/b](x) and /home/alice/Book.lean"
+  check (urlAndPathHtml == "<div class=\"lsp-hover\"><p>https://docs.example/v1/api?next=/a/b and Book.lean</p></div>")
+    s!"per-leaf rescan corrupted protected non-file URL query param: {repr urlAndPathHtml}"
   -- Local live hover (`redactPaths := false`) preserves local filesystem paths while
   -- still stripping raw HTML and untrusted link/image destinations.
   let localMdHover : Rosetta.Hover := {
@@ -435,10 +453,21 @@ private def sanitizationChecks : IO Unit := do
   let punctEmphHtml := renderHoverHtml "**file:///home/alice/Book%2E**suffix and A[*'x'*](x)B and A[~~file:///home/alice/Book%2E~~](x)B and **file:///home/alice/Outer.lean?raw=true**:12"
   check (punctEmphHtml == "<div class=\"lsp-hover\"><p><strong>Book.</strong>suffix and A<em>'x'</em>B and A<del>Book.</del>B and <strong>Outer.lean</strong>:12</p></div>")
     s!"punctuation-edged emphasis/strikethrough or URI metadata replay mismatch: {repr punctEmphHtml}"
-  -- Repeated percent-encoded URIs, link-wrapped paths, and many-block hovers must scale linearly.
+  -- Repeated percent-encoded URIs, unclosed emphasized URIs, long punctuation tails,
+  -- link-wrapped paths, and many-block hovers must scale linearly.
   let manyEncodedUris := String.join (List.replicate 4000 "file:///home/alice/Book%20Name.lean ")
   check (sanitizeDiagnosticText manyEncodedUris == String.join (List.replicate 4000 "Book Name.lean "))
     "sanitizeDiagnosticText failed on repeated percent-encoded file: URIs"
+  let manyEmphFileUris := String.join (List.replicate 2048 "**file:///a/b=")
+  check (sanitizeDiagnosticText manyEmphFileUris == manyEmphFileUris)
+    "sanitizeDiagnosticText failed on repeated unclosed emphasized file: URIs"
+  let manyQueryChars := "**file:///a/b" ++ String.ofList (List.replicate 8000 '?')
+  check (sanitizeDiagnosticText manyQueryChars == manyQueryChars)
+    "sanitizeDiagnosticText failed on emphasized file: URI with long '?' run"
+  let manyEmphPunctStar := String.join (List.replicate 1024 "**file:///a/b=") ++
+    String.ofList (List.replicate 4000 '.') ++ String.ofList (List.replicate 4000 '*')
+  check (sanitizeDiagnosticText manyEmphPunctStar == manyEmphPunctStar)
+    "sanitizeDiagnosticText failed on repeated emphasized file: URIs with long punct/star tail"
   let manyLinkPaths := String.join (List.replicate 4000 "[/home/alice/Book.lean](x) ")
   check (Internal.sanitizeHoverMarkdown? manyLinkPaths == some (String.join (List.replicate 4000 "Book.lean ") |>.trimAsciiEnd.copy))
     "sanitizeHoverMarkdown? failed on repeated link-wrapped paths"

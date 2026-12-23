@@ -283,41 +283,84 @@ private def redactPathToken (token : String) (isUri : Bool) : String :=
   let punct := String.Pos.Raw.extract token punctPos token.rawEndPos
   redactPathCore core isUri ++ punct
 
-/-- Match a closing emphasis/strikethrough run (`ch` repeated `openCount` times) ending at
-`limit` (after peeling trailing punctuation and `:line[:col]`), rejecting raw-path glob tails
-such as `**/fixtures/*`. Returns the byte position where the closing run starts. -/
-private def matchClosingDelim? (text : String) (floor limit : String.Pos.Raw)
-    (ch : Char) (openCount : Nat) (isFileUri : Bool) : Option String.Pos.Raw := Id.run do
-  let p := peelLineColPos text floor (peelTrailingPunctPos text floor limit)
-  if p ≤ floor then return none
-  let mut q := p
-  let mut cnt := 0
+/-- Precomputed delimiter info at the end of a cached unquoted-token boundary
+(`stop`, first `?`, or first `#`), allowing O(1) closing-delimiter matching. -/
+private structure CachedEnd where
+  limit : String.Pos.Raw := 0
+  trimmed : String.Pos.Raw := 0
+  runChar : Char := '\x00'
+  runStart : String.Pos.Raw := 0
+
+private def CachedEnd.compute (text : String) (floor limit : String.Pos.Raw) : CachedEnd := Id.run do
+  let trimmed := peelLineColPos text floor (peelTrailingPunctPos text floor limit)
+  if trimmed ≤ floor then
+    return { limit, trimmed, runChar := '\x00', runStart := trimmed }
+  let ch := (trimmed.prev text).get text
+  if ch != '*' && ch != '_' && ch != '~' then
+    return { limit, trimmed, runChar := '\x00', runStart := trimmed }
+  let mut q := trimmed
   while q > floor && (q.prev text).get text == ch do
     q := q.prev text
-    cnt := cnt + 1
-  if cnt != openCount then return none
-  let before? := if q > floor then some ((q.prev text).get text) else none
-  if ch == '*' && !isFileUri && (before? == some '/' || before? == some '\\') then
-    return none
-  return some q
+  return { limit, trimmed, runChar := ch, runStart := q }
+
+/-- Match a closing emphasis/strikethrough run (`ch` repeated `openCount` times) at a
+cached boundary `ce`, rejecting raw-path glob tails such as `**/fixtures/*`. -/
+private def matchCachedClosingDelim? (text : String) (ce : CachedEnd) (floor : String.Pos.Raw)
+    (ch : Char) (openCount : Nat) (isFileUri : Bool) : Option String.Pos.Raw :=
+  if ce.trimmed ≤ floor || ce.runChar != ch then none
+  else
+    let q := if ce.runStart < floor then floor else ce.runStart
+    if ce.trimmed.byteIdx - q.byteIdx != openCount then none
+    else
+      let before? := if q > floor then some ((q.prev text).get text) else none
+      if ch == '*' && !isFileUri && (before? == some '/' || before? == some '\\') then none
+      else some q
+
+/-- Advance a monotonic single-character scan for `target` within `[max floor scanFrom, stop)`,
+caching its `CachedEnd` so repeated emphasis checks inside one unquoted token run in O(1). -/
+private def cachedCharEnd (text : String) (floor stop : String.Pos.Raw) (target : Char)
+    (scanFrom : String.Pos.Raw) (cached : Option CachedEnd) :
+    String.Pos.Raw × Option CachedEnd := Id.run do
+  if let some ce := cached then
+    if floor ≤ ce.limit then return (scanFrom, some ce)
+  let mut p := if scanFrom < floor then floor else scanFrom
+  while p < stop do
+    if p.get text == target then
+      return (p.next text, some (CachedEnd.compute text floor p))
+    p := p.next text
+  return (stop, none)
+
+/-- Trim leading/trailing ASCII spaces and tabs from `text`, returning byte bounds
+shifted by `base`. Used for inline code span ranges. -/
+public def trimAsciiSpaceSpan (text : String) (base : Nat := 0) : Nat × Nat := Id.run do
+  let mut start : String.Pos.Raw := 0
+  while !start.atEnd text && (start.get text == ' ' || start.get text == '\t') do
+    start := start.next text
+  let mut stop := text.rawEndPos
+  while stop > start do
+    let prev := stop.prev text
+    if prev.get text == ' ' || prev.get text == '\t' then stop := prev else break
+  return (base + start.byteIdx, base + stop.byteIdx)
 
 /-- Strip host filesystem paths in one linear pass over `text`.
 Optional sorted `extraBoundaries` mark inline boundaries where paths may begin,
 `uriStops` bound non-`file:` URIs from swallowing adjacent inline spans, and
-`codeSpans` allow spaces inside inline code spans when flattening cross-inline paths.
-Returns `(sanitizedText, crossedBoundary)` where `crossedBoundary` is `true` iff any
-detected host path spanned strictly across an offset in `extraBoundaries`. -/
-public def sanitizePathTextWithMeta (text : String) (extraBoundaries : Array Nat := #[])
+`codeSpans` allow spaces inside inline code spans. -/
+public def sanitizePathText (text : String) (extraBoundaries : Array Nat := #[])
     (uriStops : Array Nat := #[]) (codeSpans : Array (Nat × Nat) := #[])
-    (initialPrev? : Option Char := none) : String × Bool := Id.run do
+    (initialPrev? : Option Char := none) : String := Id.run do
   let mut out := ""
   let mut copyStart : String.Pos.Raw := 0
   let mut changed := false
-  let mut crossed := false
   let mut quoteMisses : Array (Char × Nat) := #[]
   let mut delimRunChar : Char := '\x00'
   let mut delimRunEnd : String.Pos.Raw := 0
   let mut unquotedCacheEnd : String.Pos.Raw := 0
+  let mut unquotedStopEnd : CachedEnd := {}
+  let mut unquotedQScanFrom : String.Pos.Raw := 0
+  let mut unquotedFirstQ : Option CachedEnd := none
+  let mut unquotedHashScanFrom : String.Pos.Raw := 0
+  let mut unquotedFirstHash : Option CachedEnd := none
   let mut boundaryIdx := 0
   let mut stopIdx := 0
   let mut codeSpanIdx := 0
@@ -352,27 +395,38 @@ public def sanitizePathTextWithMeta (text : String) (extraBoundaries : Array Nat
         let openCount := u.byteIdx - i.byteIdx
         let minCount := if ch == '~' then 2 else 1
         if openCount ≥ minCount && !u.atEnd text && startsWithAnyPathAt text u then
-          let stop : String.Pos.Raw := if u < unquotedCacheEnd then
-              unquotedCacheEnd
-            else Id.run do
-              let mut k := u
-              while !k.atEnd text && !isUnquotedTokenStop (k.get text) do
-                k := k.next text
-              return k
-          unquotedCacheEnd := stop
+          if u ≥ unquotedCacheEnd then
+            let mut k := u
+            while !k.atEnd text && !isUnquotedTokenStop (k.get text) do
+              k := k.next text
+            unquotedCacheEnd := k
+            unquotedStopEnd := CachedEnd.compute text u k
+            unquotedQScanFrom := u
+            unquotedFirstQ := none
+            unquotedHashScanFrom := u
+            unquotedFirstHash := none
+          let stop := unquotedCacheEnd
           let isFileUri := startsWithFileUriAt text u
-          -- For `file:` URIs, check for a closing delimiter before `?`/`#` first, then at token end.
-          let delimMatch? : Option (String.Pos.Raw × Option String.Pos.Raw) := Id.run do
-            if isFileUri then
-              let mut q := u
-              while q < stop do
-                let c := q.get text
-                if c == '?' || c == '#' then
-                  if let some cp := matchClosingDelim? text u q ch openCount true then
-                    return some (cp, some q)
-                  if c == '#' then break
-                q := q.next text
-            return (matchClosingDelim? text u stop ch openCount isFileUri).map (·, none)
+          -- For `file:` URIs, check for a closing delimiter before the first `?`/`#`,
+          -- then at token end, reusing monotonic per-token caches in O(1).
+          let mut delimMatch? : Option (String.Pos.Raw × Option String.Pos.Raw) := none
+          if isFileUri then
+            let (qScan, qEnd?) := cachedCharEnd text u stop '?' unquotedQScanFrom unquotedFirstQ
+            unquotedQScanFrom := qScan
+            unquotedFirstQ := qEnd?
+            let (hScan, hEnd?) := cachedCharEnd text u stop '#' unquotedHashScanFrom unquotedFirstHash
+            unquotedHashScanFrom := hScan
+            unquotedFirstHash := hEnd?
+            if let some qEnd := qEnd? then
+              if hEnd?.all (fun hEnd => qEnd.limit < hEnd.limit) then
+                if let some cp := matchCachedClosingDelim? text qEnd u ch openCount true then
+                  delimMatch? := some (cp, some qEnd.limit)
+            if delimMatch?.isNone then
+              if let some hEnd := hEnd? then
+                if let some cp := matchCachedClosingDelim? text hEnd u ch openCount true then
+                  delimMatch? := some (cp, some hEnd.limit)
+          if delimMatch?.isNone then
+            delimMatch? := (matchCachedClosingDelim? text unquotedStopEnd u ch openCount isFileUri).map (·, none)
           if let some (closePos, outerQ?) := delimMatch? then
             if let some isUri := classifyPathSpan? text u closePos then
               let inner := String.Pos.Raw.extract text u closePos
@@ -384,13 +438,6 @@ public def sanitizePathTextWithMeta (text : String) (extraBoundaries : Array Nat
                   String.Pos.Raw.extract text closePos qPos ++
                     String.Pos.Raw.extract text lineColPos stop
                 | none => String.Pos.Raw.extract text closePos stop
-              let coreStop := peelTrailingPunctPos text u stop
-              let mut bIdx := boundaryIdx
-              while bIdx < extraBoundaries.size && extraBoundaries[bIdx]! ≤ u.byteIdx do
-                bIdx := bIdx + 1
-              if extraBoundaries[bIdx]?.any (· < coreStop.byteIdx) then
-                crossed := true
-              boundaryIdx := bIdx
               out := out ++ String.Pos.Raw.extract text copyStart u ++ replacement ++ tail
               copyStart := stop
               changed := true
@@ -422,9 +469,6 @@ public def sanitizePathTextWithMeta (text : String) (extraBoundaries : Array Nat
           codeSpanIdx := nextSpanIdx
           let token := String.Pos.Raw.extract text i stop
           let replacement := redactPathToken token isUri
-          let coreStop := peelTrailingPunctPos text i stop
-          if nextBoundary?.any (· < coreStop.byteIdx) then
-            crossed := true
           if replacement != token then
             out := out ++ String.Pos.Raw.extract text copyStart i ++ replacement
             copyStart := stop
@@ -434,32 +478,17 @@ public def sanitizePathTextWithMeta (text : String) (extraBoundaries : Array Nat
           continue
     prev? := some (i.get text)
     i := i.next text
-  let result := if !changed then text else out ++ String.Pos.Raw.extract text copyStart text.rawEndPos
-  return (result, crossed)
+  return if !changed then text else out ++ String.Pos.Raw.extract text copyStart text.rawEndPos
 
 /-- Sanitize an inline Markdown code span whose surrounding backticks were already
-removed by `MD4Lean`. When the trimmed span starts with a single-line host path
-(including paths containing spaces such as `` `/Users/bob/my dir/bar.rs:7` ``),
-redacts the path while preserving outer padding; otherwise delegates to
-`sanitizePathTextWithMeta`. -/
+removed by `MD4Lean`, allowing spaces inside the trimmed single-line span so both
+bare and prefixed space-containing paths (e.g. `` `/Users/bob/my dir/bar.rs:7` `` and
+`` `path=/Users/Alice Smith/work/Book.lean:12` ``) redact to their basenames while
+preserving outer padding. -/
 public def sanitizeCodeSpanText (text : String) : String :=
-  if text.any (fun c => c == '\n' || c == '\r') then
-    (sanitizePathTextWithMeta text).1
-  else Id.run do
-    let mut start : String.Pos.Raw := 0
-    while !start.atEnd text && (start.get text == ' ' || start.get text == '\t') do
-      start := start.next text
-    let mut stop := text.rawEndPos
-    while stop > start do
-      let prev := stop.prev text
-      if prev.get text == ' ' || prev.get text == '\t' then stop := prev else break
-    if start < stop && startsWithAnyPathAt text start then
-      if let some isUri := classifyPathSpan? text start stop then
-        let lead := String.Pos.Raw.extract text 0 start
-        let core := String.Pos.Raw.extract text start stop
-        let trail := String.Pos.Raw.extract text stop text.rawEndPos
-        return lead ++ redactPathToken core isUri ++ trail
-    return (sanitizePathTextWithMeta text).1
+  let (start, stop) := trimAsciiSpaceSpan text
+  let spans := if start < stop then #[(start, stop)] else #[]
+  sanitizePathText text (codeSpans := spans)
 
 end Internal
 
@@ -468,6 +497,6 @@ Windows drive paths, and Windows UNC paths, including quoted, backtick-quoted, a
 Markdown-emphasized spans) from plain-text diagnostics, hovers, and feature-failure
 messages, preserving basenames and `:line[:col]` suffixes. -/
 public def sanitizeDiagnosticText (text : String) : String :=
-  (Internal.sanitizePathTextWithMeta text).1
+  Internal.sanitizePathText text
 
 end VersoRosetta

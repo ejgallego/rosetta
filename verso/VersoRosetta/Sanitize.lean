@@ -102,7 +102,7 @@ mutual
       MD4Lean.Text → StateM (Option Char) (Array MD4Lean.Text)
     | .normal s => do
       let prev? ← get
-      let out := if redactPaths then (sanitizePathTextWithMeta s (initialPrev? := prev?)).1 else s
+      let out := if redactPaths then sanitizePathText s (initialPrev? := prev?) else s
       if let some c := lastChar? s then set (some c)
       return if out.isEmpty then #[] else #[.normal out]
     | .br s => do set (none : Option Char); return #[.br s]
@@ -158,17 +158,20 @@ private structure LineScan where
   boundaries : Array Nat := #[]
   uriStops : Array Nat := #[]
   codeSpans : Array (Nat × Nat) := #[]
+  hasNestedBreak : Bool := false
 
 mutual
   private partial def collectLineScan : MD4Lean.Text → StateM LineScan Unit
     | .normal s => modify fun st => { st with text := st.text ++ s }
-    | .br _ | .softbr _ => modify fun st => { st with text := st.text ++ "\n" }
+    | .br _ | .softbr _ => modify fun st => { st with text := st.text ++ "\n", hasNestedBreak := true }
     | .u xs => do
       modify fun st =>
         let pos := st.text.utf8ByteSize
         { st with boundaries := pushPos st.boundaries pos, uriStops := pushPos st.uriStops pos }
       for x in xs do collectLineScan x
-      modify fun st => { st with uriStops := pushPos st.uriStops st.text.utf8ByteSize }
+      modify fun st =>
+        let pos := st.text.utf8ByteSize
+        { st with boundaries := pushPos st.boundaries pos, uriStops := pushPos st.uriStops pos }
     | .em xs | .strong xs | .del xs => do
       modify fun st => { st with boundaries := pushPos st.boundaries st.text.utf8ByteSize }
       for x in xs do collectLineScan x
@@ -177,11 +180,12 @@ mutual
         let start := st.text.utf8ByteSize
         let chunkText := chunks.foldl (· ++ ·) ""
         let stop := start + chunkText.utf8ByteSize
+        let (csStart, csStop) := trimAsciiSpaceSpan chunkText start
         { st with
           text := st.text ++ chunkText
           boundaries := pushPos (pushPos st.boundaries start) stop
           uriStops := pushPos (pushPos st.uriStops start) stop
-          codeSpans := if start < stop then st.codeSpans.push (start, stop) else st.codeSpans }
+          codeSpans := if csStart < csStop then st.codeSpans.push (csStart, csStop) else st.codeSpans }
     | .latexMath chunks | .latexMathDisplay chunks =>
       modify fun st =>
         let start := st.text.utf8ByteSize
@@ -197,50 +201,89 @@ end
 private partial def flattenPlainText (xs : Array MD4Lean.Text) : String :=
   xs.foldl (init := "") fun acc x => acc ++ match x with
     | .normal s => s
+    | .br _ | .softbr _ => "\n"
     | .u ys | .em ys | .strong ys | .del ys => flattenPlainText ys
     | .code chunks | .latexMath chunks | .latexMathDisplay chunks => String.join chunks.toList
     | _ => ""
 
-/-- Redact one line of normalized inlines. Preserves inline formatting whenever
-per-leaf redaction catches every host path; falls back to flattening the line
-into sanitized plain text if a host path spans across inline boundaries
-(e.g. `/home/**alice**/Book.lean` or `` `/home/alice`/Book.lean ``). -/
-private def sanitizeMarkdownLine (line : Array MD4Lean.Text) : Array MD4Lean.Text :=
-  let (_, scan) := (line.forM collectLineScan).run {}
-  let (flatClean, crossed) := sanitizePathTextWithMeta scan.text scan.boundaries scan.uriStops scan.codeSpans
-  if crossed then
-    if flatClean.isEmpty then #[] else #[.normal flatClean]
-  else if flatClean == scan.text then
-    (unwrapAndMergeInlines (redactPaths := false) line).run' none
-  else
-    let redacted := (unwrapAndMergeInlines (redactPaths := true) line).run' none
-    let flatRedacted := flattenPlainText redacted
-    let (rechecked, _) := sanitizePathTextWithMeta flatRedacted
-    if rechecked != flatRedacted then
-      if rechecked.isEmpty then #[] else #[.normal rechecked]
-    else redacted
+mutual
+  /-- Push inline wrappers down across nested `.br`/`.softbr` nodes so break-separated
+  segments can be sanitized independently without losing line breaks when one segment
+  falls back to flattened plain text. -/
+  private partial def splitNestedBreaksInline : MD4Lean.Text → Array MD4Lean.Text
+    | .em xs => wrapBreakSegments .em (splitNestedBreaks xs)
+    | .strong xs => wrapBreakSegments .strong (splitNestedBreaks xs)
+    | .del xs => wrapBreakSegments .del (splitNestedBreaks xs)
+    | .u xs => wrapBreakSegments .u (splitNestedBreaks xs)
+    | other => #[other]
+
+  private partial def wrapBreakSegments (wrap : Array MD4Lean.Text → MD4Lean.Text)
+      (xs : Array MD4Lean.Text) : Array MD4Lean.Text := Id.run do
+    let mut out : Array MD4Lean.Text := #[]
+    let mut seg : Array MD4Lean.Text := #[]
+    for x in xs do
+      match x with
+      | .br _ | .softbr _ =>
+        if !seg.isEmpty then
+          out := out.push (wrap seg)
+          seg := #[]
+        out := out.push x
+      | other => seg := seg.push other
+    if !seg.isEmpty then
+      out := out.push (wrap seg)
+    return out
+
+  private partial def splitNestedBreaks (xs : Array MD4Lean.Text) : Array MD4Lean.Text :=
+    xs.foldl (init := #[]) fun acc x => acc ++ splitNestedBreaksInline x
+end
+
+mutual
+  /-- Redact one line of normalized inlines using the flattened scan as the
+  authoritative redaction result. Preserves inline formatting iff per-leaf
+  redaction produces the exact same visible text as `flatClean`; otherwise
+  splits any nested line breaks first (so breaks and unaffected lines keep their
+  semantics) and falls back to sanitized plain text for affected segments. -/
+  private partial def sanitizeMarkdownLine (line : Array MD4Lean.Text) (allowBreakSplit : Bool) :
+      Array MD4Lean.Text :=
+    let (_, scan) := (line.forM collectLineScan).run {}
+    let flatClean := sanitizePathText scan.text scan.boundaries scan.uriStops scan.codeSpans
+    if flatClean == scan.text then
+      (unwrapAndMergeInlines (redactPaths := false) line).run' none
+    else
+      let redacted := (unwrapAndMergeInlines (redactPaths := true) line).run' none
+      if flattenPlainText redacted == flatClean then
+        redacted
+      else if allowBreakSplit && scan.hasNestedBreak then
+        sanitizeMarkdownLines (splitNestedBreaks line) (allowBreakSplit := false)
+      else if flatClean.isEmpty then #[]
+      else #[.normal flatClean]
+
+  private partial def sanitizeMarkdownLines (xs : Array MD4Lean.Text) (allowBreakSplit : Bool) :
+      Array MD4Lean.Text := Id.run do
+    -- Split at top-level `.br`/`.softbr` boundaries so a cross-inline path on one
+    -- line never flattens formatting on unrelated lines of the same paragraph.
+    let mut out : Array MD4Lean.Text := #[]
+    let mut line : Array MD4Lean.Text := #[]
+    for x in xs do
+      match x with
+      | .br _ | .softbr _ =>
+        for y in sanitizeMarkdownLine line allowBreakSplit do
+          out := pushMergedInline out y
+        line := #[]
+        out := out.push x
+      | other => line := line.push other
+    for y in sanitizeMarkdownLine line allowBreakSplit do
+      out := pushMergedInline out y
+    return out
+end
 
 private def sanitizeMarkdownInlines (xs : Array MD4Lean.Text) (redactPaths : Bool) :
     Array MD4Lean.Text :=
   let normalized := normalizeInlines xs
   if !redactPaths then
     (unwrapAndMergeInlines (redactPaths := false) normalized).run' none
-  else Id.run do
-    -- Split at top-level `.br`/`.softbr` boundaries so a cross-inline path on one
-    -- line never flattens formatting on unrelated lines of the same paragraph.
-    let mut out : Array MD4Lean.Text := #[]
-    let mut line : Array MD4Lean.Text := #[]
-    for x in normalized do
-      match x with
-      | .br _ | .softbr _ =>
-        for y in sanitizeMarkdownLine line do
-          out := pushMergedInline out y
-        line := #[]
-        out := out.push x
-      | other => line := line.push other
-    for y in sanitizeMarkdownLine line do
-      out := pushMergedInline out y
-    return out
+  else
+    sanitizeMarkdownLines normalized (allowBreakSplit := true)
 
 private def attrTextString (xs : Array MD4Lean.AttrText) : String :=
   xs.foldl (init := "") fun acc x => acc ++ match x with
