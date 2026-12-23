@@ -209,17 +209,22 @@ private def scanTokenEnd (text : String) (start : String.Pos.Raw) (isFileUri : B
       misses := cacheQuoteMiss misses q k.byteIdx
   let mut j := start
   let mut spanIdx := spanIdx0
+  let mut inUriQuery := false
   while !j.atEnd text do
-    -- Inside a Markdown inline code span, allow spaces inside a single path (e.g.
-    -- `` `/Users/bob/my dir/bar.rs:7` ``) while stopping before non-space delimiters
-    -- and before subsequent independent paths, URIs, or emphasized paths.
+    -- Inside a Markdown inline code span, keep spaces and internal punctuation
+    -- (e.g. `C:\Program Files (x86)\...`, `/Users/O'Neil/...`, `/Users/Smith, Alice/...`)
+    -- while stopping before subsequent independent paths, URIs, or emphasized paths.
     while spanIdx < codeSpans.size && codeSpans[spanIdx]!.2 ≤ j.byteIdx do
       spanIdx := spanIdx + 1
     if spanIdx < codeSpans.size && codeSpans[spanIdx]!.1 ≤ j.byteIdx && j.byteIdx < codeSpans[spanIdx]!.2 then
       let c := j.get text
       if c == '\n' || c == '\r' then break
-      if c == ' ' || c == '\t' then
-        let spanEnd := codeSpans[spanIdx]!.2
+      let spanEnd := codeSpans[spanIdx]!.2
+      if isFileUri && (c == '?' || c == '#') then
+        inUriQuery := true
+        j := j.next text
+      else if c == ' ' || c == '\t' then
+        if inUriQuery then break
         let mut next := j.next text
         while !next.atEnd text && next.byteIdx < spanEnd &&
             (next.get text == ' ' || next.get text == '\t') do
@@ -229,12 +234,12 @@ private def scanTokenEnd (text : String) (start : String.Pos.Raw) (isFileUri : B
               startsWithEmphPathAt text next (some spanEnd)) then
           break
         j := next
-      else if isUnquotedTokenStop c then
-        break
-      else if !isFileUri && (c == '=' || c == '(' || c == '[') then
-        let spanEnd := codeSpans[spanIdx]!.2
-        let next := j.next text
-        if !next.atEnd text && next.byteIdx < spanEnd &&
+      else if !inUriQuery && c != ':' && isPathBoundaryBefore (some c) then
+        let mut next := j.next text
+        while !next.atEnd text && next.byteIdx < spanEnd &&
+            (next.get text == ' ' || next.get text == '\t') do
+          next := next.next text
+        if next.byteIdx < spanEnd &&
             (startsWithAnyPathAt text next || startsWithNonFileUriAt text next (some spanEnd) ||
               startsWithEmphPathAt text next (some spanEnd)) then
           break
@@ -323,10 +328,9 @@ private def redactPathToken (token : String) (isUri : Bool) : String :=
   let punct := String.Pos.Raw.extract token punctPos token.rawEndPos
   redactPathCore core isUri ++ punct
 
-/-- Precomputed delimiter info at the end of a cached unquoted-token boundary
-(`stop`, first `?`, or first `#`), allowing O(1) closing-delimiter matching. -/
+/-- Precomputed trailing delimiter info at the end of a cached unquoted token,
+allowing O(1) closing-delimiter matching across repeated emphasis attempts. -/
 private structure CachedEnd where
-  limit : String.Pos.Raw := 0
   trimmed : String.Pos.Raw := 0
   runChar : Char := '\x00'
   runStart : String.Pos.Raw := 0
@@ -334,14 +338,14 @@ private structure CachedEnd where
 private def CachedEnd.compute (text : String) (floor limit : String.Pos.Raw) : CachedEnd := Id.run do
   let trimmed := peelLineColPos text floor (peelTrailingPunctPos text floor limit)
   if trimmed ≤ floor then
-    return { limit, trimmed, runChar := '\x00', runStart := trimmed }
+    return { trimmed, runChar := '\x00', runStart := trimmed }
   let ch := (trimmed.prev text).get text
   if ch != '*' && ch != '_' && ch != '~' then
-    return { limit, trimmed, runChar := '\x00', runStart := trimmed }
+    return { trimmed, runChar := '\x00', runStart := trimmed }
   let mut q := trimmed
   while q > floor && (q.prev text).get text == ch do
     q := q.prev text
-  return { limit, trimmed, runChar := ch, runStart := q }
+  return { trimmed, runChar := ch, runStart := q }
 
 /-- Match a closing emphasis/strikethrough run (`ch` repeated `openCount` times) at a
 cached boundary `ce`, rejecting raw-path glob tails such as `**/fixtures/*`. -/

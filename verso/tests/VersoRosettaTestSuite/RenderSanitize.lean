@@ -341,7 +341,7 @@ private def sanitizationChecks : IO Unit := do
       "[https://docs.example/**v1**/api?next=/a/b](x) and /home/alice/Book.lean",
       "**/home/alice**/Book.lean:12 and [/home/alice](x)/Book.lean and [path](x)/home/alice/Book.lean",
       "`path=/Users/Alice Smith/work/Book.lean:12`",
-      "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `**file:///home/alice/Book.lean?raw=true**?download=1`",
+      "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `cp file:///tmp/one.rs dst=/home/user/Book.lean` and `cp file:///tmp/one.rs?v=1 dst=/home/user/Book.lean` and `C:\\Program Files (x86)\\PrivateVendor\\src\\Book.lean:4` and `/Users/O'Neil/private/project/Book.lean:3` and `/Users/Smith, Alice/work/Book.lean:4` and `**file:///home/alice/Book.lean?raw=true**?download=1`",
       "**Keep  \nthis** /home/**alice**/B.lean",
       "/home/alice/**Book.lean**:12 and /home[/alice](https://docs.example)/Split.lean:9",
       "```/home/alice/lang\nat /home/alice/src/lib.rs:5\n```",
@@ -371,6 +371,9 @@ private def sanitizationChecks : IO Unit := do
         !direct.contains "Alice Smith" && !replayed.contains "Alice Smith" &&
         !direct.contains "my dir" && !replayed.contains "my dir" &&
         !direct.contains "Program Files" && !replayed.contains "Program Files" &&
+        !direct.contains "PrivateVendor" && !replayed.contains "PrivateVendor" &&
+        !direct.contains "O'Neil" && !replayed.contains "O'Neil" &&
+        !direct.contains "Smith, Alice" && !replayed.contains "Smith, Alice" &&
         !direct.contains "one*secret" && !replayed.contains "one*secret")
       s!"Markdown round-trip leaked host path for {repr hoverMd}"
   -- Cross-inline file: URI and split code-span paths flatten to sanitized plain text
@@ -409,9 +412,12 @@ private def sanitizationChecks : IO Unit := do
   let prefixedSpacedCodeHtml := renderHoverHtml "`path=/Users/Alice Smith/work/Book.lean:12`"
   check (prefixedSpacedCodeHtml == "<div class=\"lsp-hover\"><p><code>path=Book.lean:12</code></p></div>")
     s!"prefixed inline code path with spaces leaked directories: {repr prefixedSpacedCodeHtml}"
-  let multiPathCodeHtml := renderHoverHtml "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `cp /home/u/one.rs dst=file:///home%2Falice%2FTwo.lean` and `**file:///home/alice/Book.lean?raw=true**?download=1`"
-  check (multiPathCodeHtml == "<div class=\"lsp-hover\"><p><code>cp one.rs two.rs</code> and <code>cp one.rs Two.lean</code> and <code>cp one.rs Two.lean</code> and <code>diff one.rs https://docs.example/api?next=/a/b</code> and <code>cp one.rs dst=Two.lean</code> and <code>**Book.lean**</code></p></div>")
+  let multiPathCodeHtml := renderHoverHtml "`cp /home/u/one.rs /home/v/two.rs` and `cp /home/u/one.rs file:///home%2Falice%2FTwo.lean` and `cp /home/u/one.rs file:%2Fhome%2Falice%2FTwo.lean` and `diff /tmp/one.rs https://docs.example/api?next=/a/b` and `cp /home/u/one.rs dst=file:///home%2Falice%2FTwo.lean` and `cp file:///tmp/one.rs dst=/home/user/Book.lean` and `cp file:///tmp/one.rs?v=1 dst=/home/user/Book.lean` and `**file:///home/alice/Book.lean?raw=true**?download=1`"
+  check (multiPathCodeHtml == "<div class=\"lsp-hover\"><p><code>cp one.rs two.rs</code> and <code>cp one.rs Two.lean</code> and <code>cp one.rs Two.lean</code> and <code>diff one.rs https://docs.example/api?next=/a/b</code> and <code>cp one.rs dst=Two.lean</code> and <code>cp one.rs dst=Book.lean</code> and <code>cp one.rs dst=Book.lean</code> and <code>**Book.lean**</code></p></div>")
     s!"multi-path inline code span or second-query emphasized URI mismatch: {repr multiPathCodeHtml}"
+  let punctDirCodeHtml := renderHoverHtml "`C:\\Program Files (x86)\\PrivateVendor\\src\\Book.lean:4` and `/Users/O'Neil/private/project/Book.lean:3` and `/Users/Smith, Alice/work/Book.lean:4` and `foo(/home/u/one.rs, /home/v/two.rs)`"
+  check (punctDirCodeHtml == "<div class=\"lsp-hover\"><p><code>Book.lean:4</code> and <code>Book.lean:3</code> and <code>Book.lean:4</code> and <code>foo(one.rs, two.rs)</code></p></div>")
+    s!"punctuation-containing directory in inline code leaked host path: {repr punctDirCodeHtml}"
   let nestedBreakHtml := renderHoverHtml "**Keep  \nthis** /home/**alice**/B.lean"
   check (nestedBreakHtml == "<div class=\"lsp-hover\"><p><strong>Keep</strong><br/>this B.lean</p></div>")
     s!"nested hard break lost formatting/break semantics on cross-inline flatten: {repr nestedBreakHtml}"
