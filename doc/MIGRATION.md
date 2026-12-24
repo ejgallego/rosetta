@@ -7,12 +7,12 @@ earlier VBP history and [API.md](API.md) for the current contract. Rosetta makes
 no compatibility promise between revisions; update callers and saved bundles
 together.
 
-## Toolchain (`v4.37.0-rc2`)
+## Toolchain (`v4.37.1` / Verso `v4.37.0`)
 
-Both packages and CI pin `leanprover/lean4:v4.37.0-rc2` and Verso `v4.37.0-rc2`.
-Set your project's `lean-toolchain` to `leanprover/lean4:v4.37.0-rc2`, pin the
+Both packages and CI pin `leanprover/lean4:v4.37.1` and Verso `v4.37.0`.
+Set your project's `lean-toolchain` to `leanprover/lean4:v4.37.1`, pin the
 same Rosetta commit for `rosetta` and `verso-rosetta`, align any direct Verso
-dependency to `v4.37.0-rc2`, and run `lake update`.
+dependency to `v4.37.0`, and run `lake update`.
 
 ## Bundle revision 3 and `SourceSnapshot`
 
