@@ -192,7 +192,8 @@ def run : IO Unit := do
     let v1 := mkManual "" "theorem ok : True := by sorry"
     let v2 := mkManual "Intro line.\n\n" "theorem ok : True := by trivial"
     let client ← IO.ofExcept <| (← (Rosetta.Client.start {
-      command := "lake", args := #["env", "lean", "--server"], root := versoRoot.toString, timeoutMs := 60000 }).toBaseIO).mapError toString
+      command := "lake", args := #["env", "lean", "--server"], root := versoRoot.toString
+      timeoutMs := 60000, closeTimeoutMs := 5000 }).toBaseIO).mapError toString
     try
       let docUri := System.Uri.pathToUri (versoRoot / "examples/LiveLeanManual.lean")
       let doc ← IO.ofExcept <| (← (client.openDocument docUri "lean4" v1).toBaseIO).mapError toString
@@ -377,7 +378,8 @@ def run : IO Unit := do
     let dropCancelFlag := hoverRoot / "drop_cancel_flag"
     let hClient ← IO.ofExcept <| (← (Rosetta.Client.start {
       command := "python3", args := #[proxyScript.toString], root := versoRoot.toString
-      env := #[("ROSETTA_DROP_CANCEL_FLAG", some dropCancelFlag.toString)], timeoutMs := 60000 }).toBaseIO).mapError toString
+      env := #[("ROSETTA_DROP_CANCEL_FLAG", some dropCancelFlag.toString)], timeoutMs := 60000
+      closeTimeoutMs := 5000 }).toBaseIO).mapError toString
     try
       let hUri := System.Uri.pathToUri (versoRoot / "examples/LiveLeanManual.lean")
       let hDoc ← IO.ofExcept <| (← (hClient.openDocument hUri "lean4" hv1).toBaseIO).mapError toString

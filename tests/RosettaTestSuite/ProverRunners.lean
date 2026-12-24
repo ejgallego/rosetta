@@ -88,9 +88,13 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "file-as-root accepted"
     let profiles ← ({ executable? := some fakeExe, root? := some dir } : IsabelleSessionConfig).toProfiles
     check (match profiles.toList with
-        | [p0, p1] => p0.key == "isabelle" && p1.key == "isabelle-terms" && p0.client == p1.client
+        | [p0, p1] => p0.key == "isabelle" && p1.key == "isabelle-terms" && p0.client == p1.client &&
+            p0.client.closeTimeoutMs == 5000
         | _ => false)
-      "toProfiles did not produce two profiles sharing one ClientConfig"
+      "toProfiles did not produce two profiles sharing one ClientConfig with 5000ms closeTimeoutMs"
+    let customCloseProfiles ← ({ executable? := some fakeExe, root? := some dir, closeTimeoutMs := 9000 } : IsabelleSessionConfig).toProfiles
+    check (customCloseProfiles[0]?.any (·.client.closeTimeoutMs == 9000))
+      "IsabelleSessionConfig did not propagate custom closeTimeoutMs"
     let singleProfile ← ({ executable? := some fakeExe, root? := some dir, termContext? := none } : IsabelleSessionConfig).toProfiles
     check (match singleProfile.toList with
         | [p0] => p0.key == "isabelle"

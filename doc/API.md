@@ -132,7 +132,7 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
 | `document.semanticTokens range? timeoutMs cancel?` | Request range or full semantic tokens (pre-cancelled returns `cancelled "textDocument/semanticTokens"`) |
 | `owner.change text` / `owner.close` | Admit an edit (returning the new owner) / close the owned version |
 | `client.retryDocumentClose uri version` | Retry releasing a temporary scope whose close timed out |
-| `client.close` / `report.finish result` | Return shared `CloseReport` in `BaseIO` / combine cleanup with primary result |
+| `client.close` / `report.finish result` | Return shared `CloseReport` in `BaseIO` (using `ClientConfig.closeTimeoutMs`, default `500` ms per shutdown/exit/pipe-drain stage) / combine cleanup with primary result |
 
 - Startup cancellation (`cancel? := some token`) returns `cancelled "initialize"`
   before spawn if pre-cancelled, or closes the transport and terminates the
@@ -436,7 +436,8 @@ Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
 
 `isabelleProfile key config` (`IsabelleConfig`: `executable`, `root`,
 `logic := "HOL"`, `sessionDirectories`, `imports := #["Main"]`,
-`termReferences := false`, `noBuild := true`, `readinessTimeoutMs := 30000`)
+`termReferences := false`, `noBuild := true`, `closeTimeoutMs := 5000`,
+`readinessTimeoutMs := 30000`)
 analyzes theory-body commands in a synthetic `theory … imports … begin … end`
 overlay at a fresh URI under `root` without writing to disk. For multi-context
 documents (fact `thm` and optional `term \<open>…\<close>` contexts), use

@@ -25,6 +25,8 @@ structure IsabelleConfig where
   noBuild : Bool := true
   env : Array (String × Option String) := #[]
   timeoutMs : Nat := 60000
+  /-- Per-stage shutdown grace timeout in milliseconds for Isabelle JVM/PolyML teardown. -/
+  closeTimeoutMs : Nat := 5000
   readinessTimeoutMs : Nat := 30000
   provenance : Json := .null
 
@@ -196,7 +198,8 @@ def isabelleClientConfig (config : IsabelleConfig) : EIO ClientError ClientConfi
     config.sessionDirectories.flatMap (fun dir => #["-d", dir.toString])
   return {
     command := executable.toString, args, root, env := config.env
-    timeoutMs := config.timeoutMs, retainedNotificationMethods := #[decorationMethod] }
+    timeoutMs := config.timeoutMs, closeTimeoutMs := config.closeTimeoutMs
+    retainedNotificationMethods := #[decorationMethod] }
 
 /-- Analyze code inside a fresh theory with the given imports. Code requests
 contain theory commands. Reference requests contain a fact name or a term,
@@ -242,6 +245,8 @@ structure IsabelleSessionConfig where
   env : Array (String × Option String) := #[]
   /-- Per-request LSP timeout in milliseconds. -/
   timeoutMs : Nat := 60000
+  /-- Per-stage shutdown grace timeout in milliseconds for Isabelle JVM/PolyML teardown. -/
+  closeTimeoutMs : Nat := 5000
   /-- Timeout waiting for Isabelle PIDE to process the generated trailer. -/
   readinessTimeoutMs : Nat := 30000
   /-- Optional caller-owned provenance JSON stored in the saved bundle. -/
@@ -309,6 +314,7 @@ def IsabelleSessionConfig.toProverConfig (cfg : IsabelleSessionConfig)
     noBuild := cfg.noBuild
     env := cfg.env
     timeoutMs := cfg.timeoutMs
+    closeTimeoutMs := cfg.closeTimeoutMs
     readinessTimeoutMs := cfg.readinessTimeoutMs
     provenance := cfg.provenance
   }
