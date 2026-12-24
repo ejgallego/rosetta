@@ -431,6 +431,14 @@ Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
   `$/lean/fileProgress`, rejects bare CR, waits on
   `textDocument/waitForDiagnostics`, wraps references in `#check …`, and queries
   the final identifier of dot-qualified names.
+- **Declarative JSON profile loader (`RosettaProverProfiles.Spec`)**:
+  `ProverKind` (`rust`, `coq`/`rocq`, `clangd`, `lean`/`lean4`, `isabelle`),
+  `ProfileSpec` (`ToJson`/`FromJson`, strictly rejecting unknown or
+  prover-irrelevant fields), `parseProfileSpecs` (accepting a JSON array or a
+  context-keyed JSON object, rejecting duplicate contexts),
+  `ProfileSpec.toProfile spec baseDir?`, `loadProfiles specs baseDir?`, and
+  `loadProfilesFromFile path` (resolving relative `root` and path-containing
+  `command`/`executable` values against the config file's parent directory).
 
 ## Isabelle profile
 

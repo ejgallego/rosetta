@@ -10,3 +10,4 @@ public import RosettaProverProfiles.Coq
 public import RosettaProverProfiles.Clangd
 public import RosettaProverProfiles.Lean
 public import RosettaProverProfiles.Isabelle
+public import RosettaProverProfiles.Spec

@@ -232,8 +232,123 @@ private def clangdProfileChecks (server : String) : EIO ClientError Unit := do
             "clangd did not compose distinct indexed reference wrappers in a fresh overlay"
       check ((← allocated.get) == 2) "analysis did not allocate a fresh overlay exactly once per run"
 
+open ProverProfiles in
+private def profileSpecChecks : EIO ClientError Unit := do
+  IO.FS.withTempDir fun dir => do
+    let sub := dir / "proj"
+    IO.FS.createDir sub
+    let realSub ← IO.FS.realPath sub
+    -- 1. Context-keyed object JSON across all 5 built-in provers + ToJson/FromJson round-trip.
+    let objJsonStr := "{
+      \"rust\": {
+        \"kind\": \"rust\",
+        \"root\": \"proj\",
+        \"document\": \"src/lib.rs\",
+        \"env\": { \"RUST_LOG\": \"warn\", \"DROP_ME\": null },
+        \"configuration\": { \"rust-analyzer\": { \"check\": false } },
+        \"timeoutMs\": 45000,
+        \"closeTimeoutMs\": 1200,
+        \"provenance\": { \"owner\": \"test\" }
+      },
+      \"rocq\": {
+        \"kind\": \"rocq\",
+        \"root\": \"proj\",
+        \"document\": \"Probe.v\"
+      },
+      \"c-demo\": {
+        \"kind\": \"clangd\",
+        \"root\": \"proj\",
+        \"document\": \"demo.c\",
+        \"languageId\": \"c\",
+        \"compileCommandsDir\": \"build\",
+        \"backgroundIndex\": true,
+        \"preamble\": \"#include <stdint.h>\"
+      },
+      \"lean\": {
+        \"kind\": \"lean4\",
+        \"root\": \"proj\",
+        \"document\": \"_Live.lean\",
+        \"preamble\": \"open Nat\"
+      },
+      \"isabelle-terms\": {
+        \"kind\": \"isabelle\",
+        \"root\": \"proj\",
+        \"executable\": \"./fake-isabelle\",
+        \"logic\": \"HOL-Analysis\",
+        \"sessionDirectories\": [\"sessions\"],
+        \"imports\": [\"HOL-Analysis.Analysis\"],
+        \"termReferences\": true,
+        \"noBuild\": false,
+        \"closeTimeoutMs\": 8000
+      }
+    }"
+    let parsedJson ← EIO.ofExcept <| (Json.parse objJsonStr).mapError ClientError.invalidInput
+    let specs ← EIO.ofExcept <| (parseProfileSpecs parsedJson).mapError ClientError.invalidInput
+    check (specs.size == 5) s!"expected 5 parsed specs, got {specs.size}"
+    for spec in specs do
+      let rt ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) (toJson spec)).mapError ClientError.invalidInput
+      check (rt == spec) s!"ProfileSpec JSON round-trip mismatch for {spec.context}"
+    let cfgFile := dir / "rosetta-profiles.json"
+    IO.FS.writeFile cfgFile (toJson specs).pretty
+    let profiles ← loadProfilesFromFile cfgFile
+    check (profiles.size == 5) s!"expected 5 loaded profiles, got {profiles.size}"
+    let byKey (k : String) : Option ContextProfile := profiles.find? (·.key == k)
+    check ((byKey "rust").any fun p =>
+        p.languageId == "rust" && p.client.command == "rust-analyzer" &&
+        p.client.root == realSub && p.client.timeoutMs == 45000 &&
+        p.client.closeTimeoutMs == 1200 && p.provenance == Json.mkObj [("owner", toJson "test")] &&
+        p.client.env.contains ("RUST_LOG", some "warn") && p.client.env.contains ("DROP_ME", none))
+      "loaded rust profile mismatch"
+    check ((byKey "rocq").any fun p =>
+        p.languageId == "coq" && p.client.command == "coq-lsp" && p.client.root == realSub)
+      "loaded rocq profile mismatch"
+    check ((byKey "c-demo").any fun p =>
+        p.languageId == "c" && p.client.command == "clangd" &&
+        p.client.args.contains "--background-index" &&
+        p.client.args.contains s!"--compile-commands-dir={realSub / "build"}")
+      "loaded clangd profile mismatch"
+    check ((byKey "lean").any fun p =>
+        p.languageId == "lean4" && p.client.command == "lean" &&
+        p.client.args == #["--server"] && p.client.root == realSub)
+      "loaded lean profile mismatch"
+    let realDir ← IO.FS.realPath dir
+    check ((byKey "isabelle-terms").any fun p =>
+        p.languageId == "isabelle" &&
+        p.client.command == (realDir / "./fake-isabelle").toString &&
+        p.client.closeTimeoutMs == 8000 &&
+        p.client.args.contains "HOL-Analysis" && !p.client.args.contains "-n" &&
+        p.referenceEnvelope 0 == ("term \\<open>", "\\<close>"))
+      "loaded isabelle-terms profile mismatch"
+    -- Custom Lean command without explicit args does not inject `--server`.
+    let customLeanJson ← EIO.ofExcept <| (Json.parse "{\"context\": \"l2\", \"kind\": \"lean\", \"root\": \"proj\", \"command\": \"lake\", \"args\": [\"serve\"]}").mapError ClientError.invalidInput
+    let customLeanSpec ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) customLeanJson).mapError ClientError.invalidInput
+    let customLean ← customLeanSpec.toProfile (some dir)
+    check (customLean.client.command == "lake" && customLean.client.args == #["serve"])
+      "custom lean command/args mismatch"
+    -- 2. Strict rejection of unknown fields, mismatched fields, duplicates, missing roots.
+    for (label, badJson) in #[
+        ("unknown field", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"typo\": 1}"),
+        ("isabelle field on rust", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"logic\": \"HOL\"}"),
+        ("document on isabelle", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"document\": \"A.thy\"}"),
+        ("missing document on rust", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\"}"),
+        ("both command and executable", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"command\": \"a\", \"executable\": \"b\"}"),
+        ("unknown kind", "{\"context\": \"x\", \"kind\": \"agda\", \"root\": \"proj\"}"),
+        ("bad env value", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"env\": {\"K\": 42}}"),
+        ("mismatched map key", "{\"a\": {\"context\": \"b\", \"kind\": \"lean\", \"root\": \"proj\"}}"),
+        ("duplicate contexts", "[{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}, {\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}]")] do
+      let parsed ← EIO.ofExcept <| (Json.parse badJson).mapError ClientError.invalidInput
+      let res := if badJson.startsWith "[" || label == "mismatched map key" then
+          parseProfileSpecs parsed |>.map (fun _ => ())
+        else
+          fromJson? (α := ProfileSpec) parsed |>.map (fun _ => ())
+      check (res matches .error _) s!"ProfileSpec accepted invalid JSON ({label})"
+    let missingRootSpec : ProfileSpec := { context := "l", kind := .lean, root := "does-not-exist" }
+    check (← failsWith (missingRootSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
+      "ProfileSpec.toProfile accepted missing root directory"
+
 public def run (server : String) : EIO ClientError Unit := do
   profileChecks
+  profileSpecChecks
   directProfileChecks server
   clangdProfileChecks server
 
