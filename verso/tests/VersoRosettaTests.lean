@@ -296,7 +296,7 @@ def run : IO Unit := IO.FS.withTempDir fun output => do
       !externalHtml.contains "SUPPRESSED CHECK HINT" &&
       externalHtml.contains "fixture at Profile.thy")
     "Manual rendering did not sanitize diagnostic/context coverage or filter info/hint generated diagnostics"
-  check (externalDocs.contains "<strong>Lib.thy</strong>" && externalDocs.contains "“Lib.thy:12”" &&
+  check (externalDocs.contains "from Lib.thy and “Lib.thy:12”" &&
       externalDocs.contains "hover failed in Local.thy")
     "Manual rendering did not sanitize bold, curly-quoted, or feature-failure hover text"
   check (!externalHtml.contains "/home/alice/" && !externalDocs.contains "/home/alice/" &&

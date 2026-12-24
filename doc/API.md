@@ -195,13 +195,11 @@ Pass `excerpts : Array SourceExcerptRequest` (default `#[]`) to `analyze`,
 `analyzeSharedSession`, `analyzeWithClient`, or `analyzeIsabelleRequests`.
 Excerpts are captured in order using `profile.collectDiagnostics` on the opened
 target document, validated in `Bundle.validate`, stored in `Bundle.excerpts`
-(optional in rev-3 JSON), and looked up via `Bundle.findExcerpt`. Note that
-captured `SourceSnapshot.uri`, `DefinitionTarget.uri`, and `ContextObservation`
-`completion`/`provenance` retain capture-machine metadata even after
-`sanitizeBundle`; display locations should be formatted via `formatUriLocation?`
-/ `formatDefinitionTarget?` / `formatSnapshotDefinitionLocation?` (and callers
-publishing JSON artifacts should rewrite structured `uri`/`completion`/`provenance`
-fields if host paths must not appear in JSON).
+(optional in rev-3 JSON), and looked up via `Bundle.findExcerpt`.
+
+Keep the original bundle private for replay. Even a display copy retains source
+text, `SourceSnapshot.uri`, `DefinitionTarget.uri`, related diagnostic locations
+and context `completion` and `provenance`. Review generated output before publishing.
 
 ## Error contract (`ClientError`)
 
@@ -287,30 +285,39 @@ Lean 4's `module` system:
     labels). `lspContexts` HTML asides omit `information`/`hint` generated
     diagnostics.
 
-### Sanitization and safe location formatters
+### Hover display and file locations
 
-`VersoRosetta` strips host filesystem paths (`file:` URIs including `%2F`/`%5C`,
-multi-segment Unix paths, Windows drive/UNC paths) at the HTML rendering,
-projected-snapshot, and bundle-export boundaries while preserving basenames,
-`:line[:col]` suffixes, and structured `DefinitionTarget` URIs for
-`externalLink`. Untrusted Markdown hovers are parsed with `MD4Lean` (CommonMark
-+ strikethrough, raw HTML disabled, link/image destinations stripped, entities
-decoded, with direct-vs-replayed HTML equivalence): published exports and
-projected snapshots redact host paths per leaf (flattening an inline line when a
-host path crosses inline boundaries), while trusted local on-demand live hover
-(`VersoRosetta.Live.Hover`) skips host filesystem-path redaction while keeping
-HTML/link/entity safety. Call `sanitizeDiagnosticText`, `sanitizeSnapshot`,
-`sanitizeSourceSnapshot`, `sanitizeContextObservation`, or `sanitizeBundle` to
-sanitize data explicitly before export. Use `formatUriLocation?`, `formatDefinitionTarget?`, and
-`formatSnapshotDefinitionLocation?` (skipping queries with non-empty
-`localTargets`) for safe `<basename>:<1-based line>` strings from `file:` URIs.
+- **Replay.** `Bundle.toJsonString` and `Bundle.parseJson` preserve the original
+  evidence. Render that bundle directly to keep rich hover formatting.
+- **Display copies.** `sanitizeSnapshot`, `sanitizeSourceSnapshot` and
+  `sanitizeBundle` turn Markdown hovers into visible `plaintext`. They and
+  `sanitizeContextObservation` shorten paths in messages. These helpers leave
+  structured data intact and cannot guarantee removal of private information.
+- **Locations.** Use `formatUriLocation?`, `formatDefinitionTarget?` and
+  `formatSnapshotDefinitionLocation?` for `basename:line` labels. They require
+  a `file:` URI, decode UTF-8 escapes before splitting on either path separator,
+  and omit invalid basenames. The snapshot formatter skips local targets.
+
+`sanitizeDiagnosticText` treats diagnostics as plain text. It shortens common
+absolute Unix, Windows, UNC and `file:` paths and keeps ordinary `:line[:col]`
+suffixes. This is a display heuristic. Ambiguous punctuation, source code and
+unusual filenames can cause missed paths or changed text. Applications with
+strict privacy requirements should omit unreviewed prover text from exports.
+
+`Lean.Markdown.parseDocument` parses CommonMark hovers. HTML from the prover
+is displayed literally. Markdown links and images contribute only their labels.
+The HTML renderer uses escaped text and a fixed set of tags.
+If shortening changes a paragraph, it is displayed as text so a path split
+across formatting can be shortened together. Editor popups use escaped prose
+and fenced code. On-demand local hover keeps filesystem paths. Projected
+hovers and diagnostics use the display heuristic.
 
 ### Editor projection and opt-in live mode
 
 - `VersoRosetta.projectSnapshotToEditor request snapshot fallbackRef
   (sourceIndex? := none)` (requiring `[MonadEnv m]`) checks
   `snapshot.matchesRequest request`, sanitizes diagnostics (including
-  `relatedInformation`) and hovers (sanitizing Markdown hovers via `MD4Lean` and
+  `relatedInformation`) and hovers (sanitizing Markdown hovers via `Lean.Markdown` and
   fencing plaintext), maps ranges through `request.origins` (preferring
   `fullRange?`), and emits `Lean.MessageLog` entries, `Verso.Hover.CustomHover`
   leaves, and non-persistent, branch-local (`asyncMode := .local`) live semantic

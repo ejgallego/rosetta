@@ -161,7 +161,8 @@ analyses in that session. To let Rosetta start and close a server for each used
 context, call `Rosetta.analyze`. With default analysis options its type is
 `Rosetta.analyze : Array ContextProfile → Array Request → EIO ClientError Bundle`.
 Use `Bundle.toJsonString` and `Bundle.parseJson` to validate analysis evidence
-when encoding or decoding it for replay. A saved bundle can replay after a checkout
+when encoding or decoding it for replay. Keep this evidence private because it
+can contain source code, absolute paths and prover output. A saved bundle can replay after a checkout
 move or a prose edit that shifts authored code. Keep the request key, context,
 kind and text unchanged. Replay uses the current authored locations.
 For a named symbol, `snapshotSymbol client "rust" "compress" (container? := some "EdwardsPoint")`

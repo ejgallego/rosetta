@@ -166,20 +166,20 @@ and `kill`), with no Linux `/proc` scanning:
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,
     or prefix recording.
-- **Sanitization & location formatters**:
-  - Removed public `VersoRosetta.MarkdownSanitize` (`parseSanitizedMarkdown?`)
-    and consolidated hover Markdown sanitization into `VersoRosetta.Sanitize`.
-    Bundle export (reserializing sanitized CommonMark), `Render`, and `Editor`
-    share one `MD4Lean` hover sanitizer (disabling raw HTML, dropping
-    link/image destinations, decoding entities, redacting host paths per leaf
-    and flattening an inline line when a host path crosses inline boundaries,
-    and preserving consistent direct-vs-replayed HTML rendering). Trusted local
-    live hover (`VersoRosetta.Live.Hover`) skips host filesystem-path redaction
-    while retaining `MD4Lean` raw-HTML and link/image destination stripping.
-  - `PathSanitize` reuses `sanitizedFileUriBasename?` for `file:` URI tokens
-    (including `%2F`/`%5C` and `file:%2F...`) and handles paired Markdown
-    emphasis and `~~...~~` wrappers in plain text without breaking literal `*`
-    in paths or globs.
-  - `VersoRosetta.Sanitize` provides `formatUriLocation?`,
-    `formatDefinitionTarget?`, and `formatSnapshotDefinitionLocation?` for safe
-    `<basename>:<1-based line>` display.
+- **Hover display and paths.** Render the original rev-3 bundle for rich HTML
+  and faithful replay. Existing bundles need no migration. `sanitizeBundle`,
+  `sanitizeSnapshot` and `sanitizeSourceSnapshot` now produce `plaintext`
+  hovers. Go back to the original evidence if you need the Markdown.
+  - The bridge now uses `Lean.Markdown.parseDocument` from the pinned Lean
+    toolchain. CommonMark leaves `~~strikethrough~~` literal. Markdown links
+    and images retain only their labels. Prover HTML is displayed literally.
+    Editors show escaped text and fenced code. HTML may drop inline
+    formatting in paragraphs with shortened paths.
+  - `sanitizeDiagnosticText` shortens common paths on a best-effort basis.
+    It no longer interprets Markdown delimiters in plain diagnostics or code.
+    On-demand local hover preserves paths. Use `formatUriLocation?`,
+    `formatDefinitionTarget?` or `formatSnapshotDefinitionLocation?` when you
+    have structured locations.
+  - Keep `analysis.json` private. Display copies still include source text,
+    structured URIs and metadata. See
+    [the display contract](API.md#hover-display-and-file-locations).
