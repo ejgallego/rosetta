@@ -6,6 +6,14 @@ testDriverArgs = ["mock", "tests/lsp/mock_server.py"]
 [[lean_lib]]
 name = "Rosetta"
 
+[[lean_lib]]
+name = "RosettaTestSupport"
+srcDir = "tests"
+
+[[lean_lib]]
+name = "RosettaTestSuite"
+srcDir = "tests"
+
 [[lean_exe]]
 name = "rosetta-spike"
 srcDir = "tests"
