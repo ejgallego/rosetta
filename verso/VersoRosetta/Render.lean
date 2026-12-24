@@ -96,7 +96,9 @@ private partial def renderMarkdownBlock? (tight : Bool) : Markdown.Block s → O
     return if tight then body else Html.element "p" #[] body
   | .atxHeading _ _ xs _ | .setextHeading _ xs _ => do
     return Html.element "p" #[] (Html.element "strong" #[] (← renderParagraph? xs))
-  | .fencedCode _ _ _ lines | .indentedCode lines | .html lines =>
+  | .html lines =>
+    some (Html.element "p" #[] (.text (sanitizeDiagnosticText (Internal.verbatimText lines))))
+  | .fencedCode _ _ _ lines | .indentedCode lines =>
     let body := sanitizeDiagnosticText (Internal.verbatimText lines)
     some (Html.element "pre" #[] (Html.element "code" #[] (.text body)))
   | .thematicBreak _ => some (Html.element "hr" #[] .empty)
