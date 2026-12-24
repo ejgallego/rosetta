@@ -7,7 +7,9 @@ module
 
 public import Rosetta.Document
 public import VersoRosetta.Sanitize
-import MD4Lean
+import all VersoRosetta.Sanitize
+import all VersoRosetta.PathSanitize
+import Lean.Data.Markdown
 public import Verso.Doc.Html
 
 public section
@@ -71,62 +73,60 @@ private def tokenClass (kind : String) : String :=
   | "comment" => "lsp-comment"
   | _ => "lsp-token"
 
-private def stripTrailingNewline (text : String) : String :=
-  if text.endsWith "\n" then (text.dropEnd 1).copy else text
+variable {s : String.Slice}
 
-private partial def renderMarkdownTexts (xs : Array MD4Lean.Text) : Array Html :=
-  xs.filterMap fun
-    | .normal s => some (.text s)
-    | .br _ => some (Html.element "br" #[] .empty)
-    | .softbr _ => some (.text "\n")
-    | .em ys => some (Html.element "em" #[] (.seq (renderMarkdownTexts ys)))
-    | .strong ys => some (Html.element "strong" #[] (.seq (renderMarkdownTexts ys)))
-    | .del ys => some (Html.element "del" #[] (.seq (renderMarkdownTexts ys)))
-    | .code chunks | .latexMath chunks | .latexMathDisplay chunks =>
-      some (Html.element "code" #[] (.text (String.join chunks.toList)))
-    | _ => none
+private partial def renderMarkdownTexts (xs : Array (Markdown.Inline s)) : Array Html :=
+  xs.map fun x => match x with
+    | .italic _ ys _ => Html.element "em" #[] (.seq (renderMarkdownTexts ys))
+    | .bold _ ys _ => Html.element "strong" #[] (.seq (renderMarkdownTexts ys))
+    | .link _ ys .. | .image _ _ ys .. => .seq (renderMarkdownTexts ys)
+    | .hardBreak .. => Html.element "br" #[] .empty
+    | .code .. | .math .. => Html.element "code" #[] (.text (Internal.inlineLiteral x))
+    | _ => .text (Internal.inlineLiteral x)
 
-mutual
-  private partial def renderMarkdownBlock? : MD4Lean.Block → Option Html
-    | .p xs => some (Html.element "p" #[] (.seq (renderMarkdownTexts xs)))
-    | .header _ xs =>
-      some (Html.element "p" #[] (Html.element "strong" #[] (.seq (renderMarkdownTexts xs))))
-    | .code _ _ _ chunks =>
-      let body := stripTrailingNewline (String.join chunks.toList)
-      some (Html.element "pre" #[] (Html.element "code" #[] (.text body)))
-    | .hr => some (Html.element "hr" #[] .empty)
-    | .ul tight _ items =>
-      some (Html.element "ul" #[] (.seq (items.map (renderMarkdownListItem tight))))
-    | .ol tight start _ items =>
+private def renderParagraph? (xs : Array (Markdown.Inline s)) : Option Html := do
+  let input := Internal.visibleInlines xs
+  guard (!input.text.trimAscii.isEmpty)
+  let clean := input.shortenPaths
+  return if clean == input.text then .seq (renderMarkdownTexts xs) else .text clean
+
+private partial def renderMarkdownBlock? (tight : Bool) : Markdown.Block s → Option Html
+  | .paragraph xs => do
+    let body ← renderParagraph? xs
+    return if tight then body else Html.element "p" #[] body
+  | .atxHeading _ _ xs _ | .setextHeading _ xs _ => do
+    return Html.element "p" #[] (Html.element "strong" #[] (← renderParagraph? xs))
+  | .html lines =>
+    some (Html.element "p" #[] (.text (sanitizeDiagnosticText (Internal.verbatimText lines))))
+  | .fencedCode _ _ _ lines | .indentedCode lines =>
+    let body := sanitizeDiagnosticText (Internal.verbatimText lines)
+    some (Html.element "pre" #[] (Html.element "code" #[] (.text body)))
+  | .thematicBreak _ => some (Html.element "hr" #[] .empty)
+  | .list kind isTight items => do
+    let children := items.filterMap (renderMarkdownBlock? isTight)
+    guard (!children.isEmpty)
+    match kind with
+    | .bullet _ => return Html.element "ul" #[] (.seq children)
+    | .ordered start _ =>
       let attrs := if start == 1 then #[] else #[("start", toString start)]
-      some (Html.element "ol" attrs (.seq (items.map (renderMarkdownListItem tight))))
-    | .blockquote bs =>
-      some (Html.element "blockquote" #[] (.seq (bs.filterMap renderMarkdownBlock?)))
-    | .table .. | .html _ => none
-
-  private partial def renderMarkdownListItem (tight : Bool) (item : MD4Lean.Li MD4Lean.Block) :
-      Html :=
-    let rendered := item.contents.filterMap fun
-      | .p xs =>
-        let inner := renderMarkdownTexts xs
-        if tight then some (.seq inner) else some (Html.element "p" #[] (.seq inner))
-      | block => renderMarkdownBlock? block
-    Html.element "li" #[] (.seq rendered)
-end
+      return Html.element "ol" attrs (.seq children)
+  | .listItem _ bs => do
+    let children := bs.filterMap (renderMarkdownBlock? tight)
+    guard (!children.isEmpty)
+    return Html.element "li" #[] (.seq children)
+  | .blockquote _ bs => do
+    let children := bs.filterMap (renderMarkdownBlock? false)
+    guard (!children.isEmpty)
+    return Html.element "blockquote" #[] (.seq children)
+  | .linkRefDef _ => none
 
 private def hoverBox (body : Html) : Html :=
   Html.element "div" #[("class", "lsp-hover")] body
 
 private def markdownHover (text : String) : Option Html :=
-  if text.trimAscii.isEmpty then none
-  else
-    match Internal.parseSanitizedMarkdown? text with
-    | some doc =>
-      let blocks := doc.blocks.filterMap renderMarkdownBlock?
-      if blocks.isEmpty then none else some (hoverBox (.seq blocks))
-    | none =>
-      let normalized := Internal.normalizeHoverText text
-      some (hoverBox (Html.element "pre" #[] (.text (sanitizeDiagnosticText normalized))))
+  let doc := Markdown.parseDocument (Internal.hoverSource text)
+  let blocks := doc.filterMap (renderMarkdownBlock? false)
+  if blocks.isEmpty then none else some (hoverBox (.seq blocks))
 
 private def hoverContent (query : QuerySnapshot) (isReference : Bool) : Option Html := do
   let content := match query.hover with

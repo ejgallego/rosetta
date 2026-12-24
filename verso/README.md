@@ -56,6 +56,10 @@ project, runs analysis, and saves `analysis.json` alongside `html-single/` and
 document without starting a server. Serve either HTML directory over HTTP to
 inspect its hover popups.
 
+Keep `analysis.json` private. It contains original prover output and may include
+local paths and source code. Review the rendered pages and hover data before
+publishing an HTML directory.
+
 [RosettaWorkflow.lean](examples/RosettaWorkflow.lean) contains the authoring,
 profile and generation stages. [WorkflowMain.lean](examples/WorkflowMain.lean)
 handles the command line. Repeated inclusions share analysis while receiving
@@ -197,14 +201,17 @@ Repeated inclusions share snapshots and receive distinct Verso IDs. Definition
 links use Verso's page registry and select the first rendered occurrence,
 including in multi-page output. Pass `externalLink` to `VersoRosetta.enrich` or
 the generic renderers to map a unique definition target to an application URL
-when no local target resolves. Rendering automatically strips host filesystem
-paths from diagnostics, hovers, and failure text across `codeHtml`,
-`referenceHtml`, `snapshotHtml`, and Manual HTML/TeX output while preserving
-basenames and `:line[:col]` suffixes (`sanitizeDiagnosticText`,
-`sanitizeSnapshot`, `sanitizeSourceSnapshot`, `sanitizeContextObservation`,
-`sanitizeBundle`). Markdown hovers parse CommonMark (with strikethrough) via
-`MD4Lean` before sanitizing their text and code leaves, keeping raw HTML
-disabled and rendering links and images as plain text.
+when no local target resolves.
+
+The bridge uses Lean’s CommonMark parser for hovers. It shows HTML as literal
+text and keeps only Markdown link and image labels. It shortens common paths
+in messages for readability.
+A paragraph with shortened paths may lose inline formatting. Local on-demand
+hovers retain paths so you can find files on your machine.
+
+Use the original bundle for rich HTML. `sanitizeBundle` makes a display copy
+with plaintext hovers and leaves source text and structured locations intact.
+See [hover display and file locations](../doc/API.md#hover-display-and-file-locations).
 
 The workflow examples validate bundle JSON with `Rosetta.Bundle.toJsonString`
 and `Rosetta.Bundle.parseJson`. Saved bundles use revision 3 and omit authored

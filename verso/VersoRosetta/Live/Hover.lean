@@ -115,7 +115,7 @@ private def handleLiveHover (p : Lsp.HoverParams)
           | return Server.ServerTask.pure (.ok prevHover?)
         unless stillActive.analysisId == active.analysisId do
           return Server.ServerTask.pure (.ok prevHover?)
-        let some md := Internal.hoverMarkdown? hover
+        let some md := Internal.hoverMarkdown? hover (redactPaths := false)
           | return Server.ServerTask.pure (.ok prevHover?)
         return Server.ServerTask.pure (.ok (some {
           contents := { kind := .markdown, value := md }
