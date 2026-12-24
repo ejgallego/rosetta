@@ -9,7 +9,8 @@ together.
 
 ## Toolchain (`v4.37.1` / Verso `v4.37.0`)
 
-Both packages and CI pin `leanprover/lean4:v4.37.1` and Verso `v4.37.0`.
+Both packages and CI pin `leanprover/lean4:v4.37.1`; the `verso/` bridge pins
+Verso `v4.37.0`.
 Set your project's `lean-toolchain` to `leanprover/lean4:v4.37.1`, pin the
 same Rosetta commit for `rosetta` and `verso-rosetta`, align any direct Verso
 dependency to `v4.37.0`, and run `lake update`.
