@@ -1260,6 +1260,160 @@ run_cmd do
       unless closeLeanEx?.any (·.complete) do
         Lean.throwError "ex-lean session did not close cleanly"
 
+      -- (i) Astra regressions:
+      -- (i1) Retargeted symlink invalidates cached excerpt immediately.
+      let symA := exDir / "target_a.mock"
+      let symB := exDir / "target_b.mock"
+      let symLink := exDir / "link.mock"
+      IO.FS.writeFile symA "A\n"
+      IO.FS.writeFile symB "B\n"
+      let lnA ← IO.Process.output { cmd := "ln", args := #["-sf", symA.toString, symLink.toString] }
+      unless lnA.exitCode == 0 do Lean.throwError "failed to create symlink A"
+      let symEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-sym", context := "ex-retarget", target := .fileLines "link.mock" 1 1 }
+      let symCollects ← IO.mkRef (0 : Nat)
+      let mkSymProf : EIO Rosetta.ClientError Rosetta.ContextProfile := do
+        let base := TestSupport.mockProfile "ex-retarget" "mock" "ws_tag" mockLsp exDir
+        return { base with
+          collectDiagnostics := fun _ _ => do
+            symCollects.modify (· + 1)
+            return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
+      let stSymReg ← runExCmd env none do
+        VersoRosetta.registerLiveContext "ex-retarget" { profile := mkSymProf }
+      let stSym1 ← runExCmd stSymReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt symEx spanStx
+      unless (VersoRosetta.liveSourceSnapshot? stSym1.env symEx.key).any (·.text == "A") &&
+          (← symCollects.get) == 1 do
+        Lean.throwError "expected initial symlink capture 'A'"
+      let lnB ← IO.Process.output { cmd := "ln", args := #["-sf", symB.toString, symLink.toString] }
+      unless lnB.exitCode == 0 do Lean.throwError "failed to retarget symlink B"
+      let stSym2 ← runExCmd stSym1.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt symEx spanStx
+      unless (VersoRosetta.liveSourceSnapshot? stSym2.env symEx.key).any (·.text == "B") &&
+          (← symCollects.get) == 2 do
+        Lean.throwError m!"retargeted symlink returned stale cached excerpt (collects={← symCollects.get}, text={repr ((VersoRosetta.liveSourceSnapshot? stSym2.env symEx.key).map (·.text))})"
+
+      -- (i2) File modified OR deleted during collectDiagnostics must never poison the cache.
+      let raceFile := exDir / "race.mock"
+      let delRaceFile := exDir / "del_race.mock"
+      IO.FS.writeFile raceFile "old\n"
+      IO.FS.writeFile delRaceFile "ephemeral\n"
+      let mutateOnce ← IO.mkRef true
+      let deleteOnce ← IO.mkRef true
+      let mkRaceProf : EIO Rosetta.ClientError Rosetta.ContextProfile := do
+        let base := TestSupport.mockProfile "ex-race" "mock" "ws_tag" mockLsp exDir
+        return { base with
+          collectDiagnostics := fun doc _ => do
+            if doc.uri.endsWith "race.mock" && (← mutateOnce.get) then
+              mutateOnce.set false
+              IO.FS.writeFile raceFile "new and longer\n"
+            if doc.uri.endsWith "del_race.mock" && (← deleteOnce.get) then
+              deleteOnce.set false
+              IO.FS.removeFile delRaceFile
+            return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
+      let raceEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-race-k", context := "ex-race", target := .fileLines "race.mock" 1 1 }
+      let delRaceEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-del-race-k", context := "ex-race", target := .fileLines "del_race.mock" 1 1 }
+      let stRaceReg ← runExCmd env none do
+        VersoRosetta.registerLiveContext "ex-race" { profile := mkRaceProf }
+      discard <| runExCmd stRaceReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt raceEx spanStx
+      let stRace2 ← runExCmd stRaceReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt raceEx spanStx
+      unless (VersoRosetta.liveSourceSnapshot? stRace2.env raceEx.key).any (·.text == "new and longer") do
+        Lean.throwError m!"in-flight edit poisoned live excerpt cache: {repr ((VersoRosetta.liveSourceSnapshot? stRace2.env raceEx.key).map (·.text))}"
+      discard <| runExCmd stRaceReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt delRaceEx spanStx
+      let stDelRace2 ← runExCmd stRaceReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt delRaceEx spanStx
+      let delRaceMsgs ← stDelRace2.messages.toList.mapM (·.data.toString)
+      unless (VersoRosetta.liveSourceExcerpt? stDelRace2.env delRaceEx.key).isNone &&
+          delRaceMsgs.any (·.contains "live source excerpt failed:") do
+        Lean.throwError m!"in-flight deletion poisoned live excerpt cache: {repr delRaceMsgs}"
+
+      -- (i3) Exhausted scoped `.documentCleanup` (`.queueFull`) must NOT wedge subsequent captures.
+      let scopeMock ← IO.FS.realPath "../tests/lsp/mock_server.py"
+      let satFile := exDir / "sat.mock"
+      IO.FS.writeFile satFile "sat ok\n"
+      let satOnce ← IO.mkRef true
+      let satWrites ← IO.mkRef (#[] : Array (Task (Except Rosetta.ClientError Lean.Json)))
+      let mkSatProf : EIO Rosetta.ClientError Rosetta.ContextProfile := do
+        return {
+          key := "ex-sat", languageId := "mock"
+          client := {
+            command := "python3", args := #[scopeMock.toString], root := exDir
+            initializationOptions := Lean.Json.mkObj [("mode", Lean.toJson "scope")]
+            retainedNotificationMethods := #["test/scope-write-started"]
+            maxQueuedMessages := 1, timeoutMs := 600, closeTimeoutMs := 2000 }
+          overlay := Rosetta.AnalysisOverlay.static "sat.mock"
+          collectDiagnostics := fun doc _ => do
+            if ← satOnce.get then
+              satOnce.set false
+              discard <| doc.client.request "test/scope-pause" Lean.Json.null 5000
+              let payload := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
+              let blocked ← EIO.asTask (doc.client.request "test/scope-ping" (Lean.toJson payload) 15000) .dedicated
+              discard <| doc.client.waitForNotification "test/scope-write-started" (fun _ => true) 5000
+              let f1 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
+              let f2 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
+              satWrites.set #[blocked, f1, f2]
+              discard <| IO.waitAny [f1, f2]
+            return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
+      let satEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-sat-k", context := "ex-sat", target := .fileLines "sat.mock" 1 1 }
+      let stSatReg ← runExCmd env none do
+        VersoRosetta.registerLiveContext "ex-sat" { profile := mkSatProf }
+      -- Let the writer resume slightly after the scoped close timeout expires (~900ms).
+      let resumeTask ← IO.asTask (prio := .dedicated) do
+        IO.sleep 900
+        IO.FS.writeFile (exDir / "resume") ""
+      let stSat1 ← runExCmd stSatReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt satEx spanStx
+      discard <| IO.wait resumeTask
+      for t in ← satWrites.get do
+        discard <| IO.wait t
+      let sat1Msgs ← stSat1.messages.toList.mapM (·.data.toString)
+      unless sat1Msgs.any (fun m => m.contains "live source excerpt failed:" && m.contains "document cleanup failed") do
+        Lean.throwError m!"expected documentCleanup warning on queue saturation, got: {repr sat1Msgs}"
+      -- Subsequent capture must succeed cleanly (never stuck on `document is awaiting close`).
+      let stSat2 ← runExCmd stSatReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt satEx spanStx
+      let sat2Msgs ← stSat2.messages.toList.mapM (·.data.toString)
+      unless sat2Msgs.isEmpty &&
+          (VersoRosetta.liveSourceSnapshot? stSat2.env satEx.key).any (·.text == "sat ok") do
+        Lean.throwError m!"subsequent capture after documentCleanup stayed wedged: {repr sat2Msgs}"
+
+      -- (i4) Consistent bare-CR boundary in projectSourceSnapshotToEditor with and without EditorSourceIndex.
+      let crSource := "test\rABC"
+      let crFileMap := Lean.FileMap.ofString crSource
+      let crCtx : Lean.Elab.Command.Context :=
+        { fileName := "<cr-excerpt>", fileMap := crFileMap, snap? := none, cancelTk? := none }
+      let crSpan := Lean.Syntax.atom (.synthetic ⟨0⟩ ⟨4⟩ true) ""
+      let crSnap : Rosetta.SourceSnapshot := {
+        uri := "file:///tmp/cr.rs", range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, text := "abc", languageId := "rust"
+        tokens := .unsupported
+        diagnostics := #[{ range := ⟨⟨0, 0⟩, ⟨0, 3⟩⟩, severity? := some .warning, message := "cr-warn" }]
+        queries := #[] }
+      let (_, stCrWith) ← ((Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectSourceSnapshotToEditor "cr" crSnap crSpan
+            (some (VersoRosetta.EditorSourceIndex.ofString crSource))).run crCtx).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let (_, stCrWithout) ← ((Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectSourceSnapshotToEditor "cr" crSnap crSpan none).run crCtx).run
+        (Lean.Elab.Command.mkState env {} liveServerOpts)
+      let crHoversWith := stCrWith.infoState.trees.foldl (init := #[]) fun acc t =>
+        collectHovers stCrWith.infoState t acc
+      let crHoversWithout := stCrWithout.infoState.trees.foldl (init := #[]) fun acc t =>
+        collectHovers stCrWithout.infoState t acc
+      unless stCrWith.messages.toList.length == 1 && stCrWithout.messages.toList.length == 1 &&
+          crHoversWith.size == 1 && crHoversWithout.size == 1 do
+        Lean.throwError m!"projectSourceSnapshotToEditor bare-CR boundary mismatch (with={stCrWith.messages.toList.length}/{crHoversWith.size}, without={stCrWithout.messages.toList.length}/{crHoversWithout.size})"
+
+      for ctxName in #["ex-retarget", "ex-race", "ex-sat"] do
+        let rep? ← VersoRosetta.closeLiveSession ctxName
+        unless rep?.all (·.complete) do
+          Lean.throwError m!"session {ctxName} did not close cleanly"
+
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

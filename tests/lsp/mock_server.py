@@ -464,6 +464,28 @@ while True:
             field = "uri" if query == "bad-uri" else "range"
             symbol["location"][field] = 1
             reply(request_id, [symbol])
+        elif query == "Needle" and options.get("overlayAwareSymbol"):
+            target_uri = options["overlayAwareSymbol"]
+            target_path = Path(unquote(urlsplit(target_uri).path))
+            src_text = documents.get(target_uri)
+            if src_text is None:
+                src_text = target_path.read_text(encoding="utf-8")
+            matches = []
+            for line_no, line in enumerate(src_text.splitlines()):
+                col = line.find("Needle")
+                if col != -1:
+                    matches.append({
+                        "name": "Needle", "kind": 12,
+                        "location": {
+                            "uri": target_uri,
+                            "range": {
+                                "start": {"line": line_no, "character": col},
+                                "end": {"line": line_no, "character": col + len("Needle")}
+                            }
+                        }
+                    })
+                    break
+            reply(request_id, matches)
         else:
             reply(request_id, [])
     elif method == "workspaceSymbol/resolve":
@@ -556,7 +578,7 @@ while True:
                 diagnostics(document["uri"], document["version"] - 1, "stale diagnostic")
                 diagnostics(document["uri"], document["version"], prover + " diagnostic")
             continue
-        if mode in ("incremental", "scope"):
+        if mode in ("incremental", "scope") or options.get("overlayAwareSymbol"):
             assert document["uri"] not in documents
             documents[document["uri"]] = document["text"]
         if mode == "isabelle":
@@ -584,7 +606,7 @@ while True:
             documents[uri] = text
         diagnostics(document["uri"], 1, "stale after edit")
         diagnostics(document["uri"], document["version"], "current warning")
-    elif method == "textDocument/didClose" and mode in ("incremental", "scope"):
+    elif method == "textDocument/didClose" and (mode in ("incremental", "scope") or options.get("overlayAwareSymbol")):
         del documents[params["textDocument"]["uri"]]
     elif method == "test/scope-state":
         reply(request_id, {"pid": os.getpid(), "documents": documents})
