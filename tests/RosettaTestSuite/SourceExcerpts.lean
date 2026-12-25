@@ -319,6 +319,48 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
         check (← failsWith (session.captureExcerpt defProfile { nonColliding with context := "other" })
             (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
           "DocumentSession.captureExcerpt accepted mismatched context"
+        -- Cancellation triggered inside profile.overlay during .definition must NOT destroy warm overlay.
+        let (_, activeCancel?) ← session.analyze defProfile #[codeReq] { maxQueriesPerCodeBlock := 0 }
+        let some activeCancel := activeCancel? | throw <| ClientError.protocol "missing ActiveAnalysis for cancel test"
+        let some openBeforeCancel ← session.overlayUri?
+          | throw <| ClientError.protocol "expected warm overlay before cancel test"
+        let cancelTk ← Std.CancellationToken.new
+        let cancelProf : ContextProfile := { defProfile with
+          overlay := do
+            cancelTk.cancel
+            defProfile.overlay }
+        check (← failsWith (session.captureExcerpt cancelProf
+              { key := "ds-cancel-def", context := "defctx", target := .definition "line_zero" 0 }
+              { maxQueriesPerCodeBlock := 0, cancel? := some cancelTk })
+            (fun err => err matches .cancelled _))
+          "expected cancelled .definition excerpt to fail with .cancelled"
+        check ((← session.overlayUri?) == some openBeforeCancel)
+          "cancelled .definition excerpt unexpectedly destroyed warm overlay"
+        discard <| activeCancel.document.text
+    -- 7. Colliding .symbol excerpt must re-resolve symbol after releasing synthetic warm overlay.
+    let symFile := root / "sym_target.txt"
+    IO.FS.writeFile symFile "WRONG\nNeedle\n"
+    let symUri := (System.Uri.pathToUri (← IO.FS.realPath symFile) : String)
+    let symProfile : ContextProfile := {
+      key := "symctx", languageId := "mock"
+      client := {
+        command := "python3", args := #[server.toString], root
+        initializationOptions := Json.mkObj [("mode", "analysis"), ("overlayAwareSymbol", symUri)] }
+      overlay := AnalysisOverlay.static "sym_target.txt"
+      collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[] } }
+    Client.withSession symProfile.client fun client =>
+      client.withDocumentSession fun session => do
+        -- Synthetic overlay puts "Needle" on line 0, whereas disk has "WRONG" on line 0 and "Needle" on line 1.
+        let synthReq : Request := {
+          key := "synth-needle", context := "symctx", kind := .code, text := "Needle\nWRONG\n"
+          origins := #[⟨"a.lean", 0, 0⟩, ⟨"a.lean", 1, 0⟩, ⟨"a.lean", 2, 0⟩] }
+        discard <| session.analyze symProfile #[synthReq] { maxQueriesPerCodeBlock := 0 }
+        let captured ← session.captureExcerpt symProfile
+          { key := "sym-needle", context := "symctx", target := .symbol "Needle" none }
+          { maxQueriesPerCodeBlock := 0 }
+        check (captured.snapshot.text == "Needle" && captured.snapshot.range == range 1 0 1 6 &&
+            (← session.overlayUri?).isNone)
+          s!"colliding .symbol excerpt used synthetic overlay range on disk text: {repr (captured.snapshot.text, captured.snapshot.range)}"
   IO.println "Source excerpt validation and capture checks passed"
 
 public def run (server : String) : EIO ClientError Unit := do

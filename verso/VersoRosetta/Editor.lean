@@ -227,6 +227,14 @@ private def lineUtf16Length (text : FileMap) (line : Nat) : Nat := Id.run do
     p := p.next text.source
   return utf16
 
+/-- Return `true` if a bare `'\r'` byte appears in `text` strictly before `limitByte`. -/
+private def hasCRBefore (text : String) (limitByte : Nat) : Bool := Id.run do
+  let mut p : String.Pos.Raw := 0
+  while !p.atEnd text && p.byteIdx < limitByte do
+    if p.get text == '\r' then return true
+    p := p.next text
+  return false
+
 /-- Return `true` if a bare `'\r'` byte appears in `text` at or before `limitByte`. -/
 def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool := Id.run do
   let mut p : String.Pos.Raw := 0
@@ -448,7 +456,7 @@ def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
     | none =>
       let fileMap ← getFileMap
       let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD fileMap.source.utf8ByteSize
-      pure (Internal.hasCRUpTo fileMap.source fallbackStop)
+      pure (hasCRBefore fileMap.source fallbackStop)
   if afterCR then return ()
   for diagnostic in snapshot.diagnostics do
     let loc? := formatUriLocation? snapshot.uri (snapshot.range.start.line + diagnostic.range.start.line)
