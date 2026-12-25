@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 module
 public import RosettaProverProfiles.Common
+public import RosettaProverProfiles.Holes
 import all RosettaProverProfiles.Common
 public section
 namespace Rosetta.ProverProfiles
@@ -34,9 +35,11 @@ def coqDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
   let status ← EIO.ofExcept <| ((completion.getObjVal? "completed") >>= (·.getObjValAs? (Array String) "status")).mapError ClientError.protocol
   unless status == #["Yes"] || status == #["Failed"] do
     throw <| ClientError.protocol s!"expected terminal coq-lsp completion status: {repr status}"
+  let text ← doc.text
   return {
     coverage := "coq-lsp final current-version push diagnostics and getDocument", completion
-    diagnostics := snapshot.diagnostics }
+    diagnostics := snapshot.diagnostics
+    holes := .ok (observeCoqHoles text) }
 
 /-- Analyze an existing Rocq project member and query references with Check. -/
 def coqProfile (key : String) (config : CoqConfig) : EIO ClientError ContextProfile := do

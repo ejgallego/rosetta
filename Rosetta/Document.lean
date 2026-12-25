@@ -57,6 +57,35 @@ structure AuthoredLocation where
   range : Lsp.Range
 deriving ToJson, FromJson
 
+/-- Canonical 64-bit lowercase hex content digest over CRLF-normalized text.
+Intended for staleness and change detection (for example invalidating downstream
+review bindings when checked source text changes), not as a cryptographic
+integrity proof. -/
+def contentHash (text : String) : String :=
+  (hash text.crlfToLf).toBitVec.toHex
+
+/-- Classification of an observed proof/implementation hole or assumption
+reported by a prover profile separately from generic LSP diagnostics. -/
+inductive HoleKind where
+  /-- Explicit proof hole or skipped obligation (e.g. `sorry`, `Admitted`, `oops`). -/
+  | proofHole
+  /-- Unproved assumption or axiom declaration (e.g. `axiom`, `Axiom`, `Parameter`, `axiomatization`). -/
+  | assumption
+  /-- Explicit unfinished implementation stub (e.g. `todo!`, `unimplemented!`). -/
+  | stub
+deriving BEq, Hashable, Inhabited, Repr, ToJson, FromJson
+
+/-- One prover-observed hole or assumption inside a document or snapshot. -/
+structure ObservedHole where
+  kind : HoleKind
+  /-- Snapshot-relative (or document-relative before projection) UTF-16 LSP range. -/
+  range : Lsp.Range
+  /-- Prover-native token or construct label (e.g. `"sorry"`, `"Admitted"`, `"oops"`, `"todo!"`). -/
+  label : String
+  /-- Short human-readable description of the evidence source. -/
+  detail : String := ""
+deriving BEq, Inhabited, ToJson, FromJson
+
 /-- Portable LSP analysis facts for one authored request, independent of authored file origins. -/
 structure RequestSnapshot where
   key : String
@@ -67,12 +96,56 @@ structure RequestSnapshot where
   tokens : Outcome (Array SemanticSpan)
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot
-deriving ToJson, FromJson
+  /-- Prover-observed completeness/hole evidence for this request.
+  `.unsupported` means no hole observer ran; `.ok #[]` means the profile's hole
+  observer ran and observed no holes (not a kernel proof certificate). -/
+  holes : Outcome (Array ObservedHole) := .unsupported
+
+instance : ToJson RequestSnapshot where
+  toJson snapshot :=
+    let fields := [
+      ("key", toJson snapshot.key),
+      ("context", toJson snapshot.context),
+      ("kind", toJson snapshot.kind),
+      ("text", toJson snapshot.text),
+      ("languageId", toJson snapshot.languageId),
+      ("tokens", toJson snapshot.tokens),
+      ("diagnostics", toJson snapshot.diagnostics),
+      ("queries", toJson snapshot.queries)]
+    let fields := match snapshot.holes with
+      | .unsupported => fields
+      | other => fields ++ [("holes", toJson other)]
+    Json.mkObj fields
+
+instance : FromJson RequestSnapshot where
+  fromJson? json := do
+    let key ← json.getObjValAs? String "key"
+    let context ← json.getObjValAs? String "context"
+    let kind ← json.getObjValAs? RequestKind "kind"
+    let text ← json.getObjValAs? String "text"
+    let languageId ← json.getObjValAs? String "languageId"
+    let tokens ← json.getObjValAs? (Outcome (Array SemanticSpan)) "tokens"
+    let diagnostics ← json.getObjValAs? (Array Lsp.Diagnostic) "diagnostics"
+    let queries ← json.getObjValAs? (Array QuerySnapshot) "queries"
+    let holes ← match json.getObjVal? "holes" with
+      | .error _ => pure Outcome.unsupported
+      | .ok value => fromJson? value
+    return { key, context, kind, text, languageId, tokens, diagnostics, queries, holes }
 
 /-- Check whether this snapshot matches the analyzable content of `request`. -/
 def RequestSnapshot.matchesRequest (snapshot : RequestSnapshot) (request : Request) : Bool :=
   snapshot.key == request.key && snapshot.context == request.context &&
     snapshot.kind == request.kind && snapshot.text == request.text
+
+/-- Canonical CRLF-normalized checked-content digest of `snapshot.text`. -/
+def RequestSnapshot.contentHash (snapshot : RequestSnapshot) : String :=
+  Rosetta.contentHash snapshot.text
+
+/-- Return `true` when the prover profile's hole observer ran and recorded at least one hole. -/
+def RequestSnapshot.hasObservedHoles (snapshot : RequestSnapshot) : Bool :=
+  match snapshot.holes with
+  | .ok holes => !holes.isEmpty
+  | _ => false
 
 /-- Portable LSP analysis facts for a range inside a workspace document. -/
 structure SourceSnapshot where
@@ -83,7 +156,49 @@ structure SourceSnapshot where
   tokens : Outcome (Array SemanticSpan)
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot
-deriving ToJson, FromJson
+  /-- Prover-observed completeness/hole evidence clipped to this source slice.
+  `.unsupported` means no hole observer ran; `.ok #[]` means the profile's hole
+  observer ran and observed no holes in this slice (not a kernel proof certificate). -/
+  holes : Outcome (Array ObservedHole) := .unsupported
+
+instance : ToJson SourceSnapshot where
+  toJson snapshot :=
+    let fields := [
+      ("uri", toJson snapshot.uri),
+      ("range", toJson snapshot.range),
+      ("text", toJson snapshot.text),
+      ("languageId", toJson snapshot.languageId),
+      ("tokens", toJson snapshot.tokens),
+      ("diagnostics", toJson snapshot.diagnostics),
+      ("queries", toJson snapshot.queries)]
+    let fields := match snapshot.holes with
+      | .unsupported => fields
+      | other => fields ++ [("holes", toJson other)]
+    Json.mkObj fields
+
+instance : FromJson SourceSnapshot where
+  fromJson? json := do
+    let uri ← json.getObjValAs? String "uri"
+    let range ← json.getObjValAs? Lsp.Range "range"
+    let text ← json.getObjValAs? String "text"
+    let languageId ← json.getObjValAs? String "languageId"
+    let tokens ← json.getObjValAs? (Outcome (Array SemanticSpan)) "tokens"
+    let diagnostics ← json.getObjValAs? (Array Lsp.Diagnostic) "diagnostics"
+    let queries ← json.getObjValAs? (Array QuerySnapshot) "queries"
+    let holes ← match json.getObjVal? "holes" with
+      | .error _ => pure Outcome.unsupported
+      | .ok value => fromJson? value
+    return { uri, range, text, languageId, tokens, diagnostics, queries, holes }
+
+/-- Canonical CRLF-normalized checked-content digest of `snapshot.text`. -/
+def SourceSnapshot.contentHash (snapshot : SourceSnapshot) : String :=
+  Rosetta.contentHash snapshot.text
+
+/-- Return `true` when the prover profile's hole observer ran and recorded at least one hole. -/
+def SourceSnapshot.hasObservedHoles (snapshot : SourceSnapshot) : Bool :=
+  match snapshot.holes with
+  | .ok holes => !holes.isEmpty
+  | _ => false
 
 /-- Relocatable selector for capturing a `SourceSnapshot` from an existing
 workspace or external library document without embedding host filesystem paths. -/
@@ -261,7 +376,7 @@ def Request.authoredLocations (request : Request) (range : Lsp.Range)
 
 private def validateEvidence (sourceIndex : SourceIndex) (tokens : Outcome (Array SemanticSpan))
     (queries : Array QuerySnapshot) (diagnostics : Array Lsp.Diagnostic)
-    (isLocalTarget : String → Bool) : Except String Unit := do
+    (holes : Outcome (Array ObservedHole)) (isLocalTarget : String → Bool) : Except String Unit := do
   if let .ok spans := tokens then
     sourceIndex.validateSemanticSpans spans
   for query in queries do
@@ -273,6 +388,14 @@ private def validateEvidence (sourceIndex : SourceIndex) (tokens : Outcome (Arra
     if let some fullRange := diagnostic.fullRange? then
       unless (sourceIndex.byteRange? fullRange).isSome do
         throw "invalid snapshot-relative diagnostic fullRange"
+  if let .ok entries := holes then
+    for hole in entries do
+      if hole.label.trimAscii.isEmpty || hole.label.contains '\x00' then
+        throw "invalid observed hole label"
+      if hole.detail.contains '\x00' then
+        throw "invalid observed hole detail"
+      unless (sourceIndex.byteRange? hole.range).isSome do
+        throw "invalid snapshot-relative observed hole range"
 
 /-- Validate the workspace range and the evidence relative to the captured text.
 A standalone slice has no request keys for local targets. -/
@@ -286,7 +409,8 @@ def SourceSnapshot.validate (snapshot : SourceSnapshot) : Except String Unit := 
     ⟨start.line + endOfText.line, endOfText.character + if endOfText.line == 0 then start.character else 0⟩
   unless snapshot.range.end == expectedEnd do
     throw "source snapshot range does not match the captured text"
-  validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics (fun _ => false)
+  validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics snapshot.holes
+    (fun _ => false)
 
 /-- Decode and validate a saved source snapshot. -/
 def SourceSnapshot.parseJson (text : String) : Except String SourceSnapshot := do
@@ -314,7 +438,7 @@ def Bundle.validate (bundle : Bundle) : Except String Unit := do
     requestContexts := requestContexts.insert snapshot.key snapshot.context
   for snapshot in bundle.requests do
     let sourceIndex := SourceIndex.ofString snapshot.text
-    validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics fun target =>
+    validateEvidence sourceIndex snapshot.tokens snapshot.queries snapshot.diagnostics snapshot.holes fun target =>
       requestContexts[target]? == some snapshot.context
   let mut excerptKeys : Std.HashSet String := {}
   for excerpt in bundle.excerpts do

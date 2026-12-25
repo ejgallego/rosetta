@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 module
 public import RosettaProverProfiles.Common
+public import RosettaProverProfiles.Holes
 import all RosettaProverProfiles.Common
 public section
 namespace Rosetta.ProverProfiles
@@ -45,11 +46,13 @@ def rustDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
   let report ← doc.request "textDocument/diagnostic" params
     (← remainingTime "textDocument/diagnostic" deadline) cancel?
   let diagnostics ← EIO.ofExcept <| (report.getObjValAs? (Array Lsp.Diagnostic) "items").mapError ClientError.protocol
+  let text ← doc.text
   return {
     coverage := "rust-analyzer native pull diagnostics (cargo check disabled)"
     completion := Json.mkObj [("observedProcessStatus", status),
       ("admittedDocumentVersion", toJson doc.version)]
-    diagnostics }
+    diagnostics
+    holes := .ok (observeRustHoles text) }
 
 /-- Analyze an existing Rust project member. Simple qualified references query the final
 segment, including Rust raw identifiers. Set referenceQueryOffset for other expressions. -/

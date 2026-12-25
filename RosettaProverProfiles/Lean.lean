@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 module
 public import RosettaProverProfiles.Common
+public import RosettaProverProfiles.Holes
 import Rosetta.FileUri
 import all RosettaProverProfiles.Common
 public section
@@ -99,12 +100,15 @@ def leanDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
   ] ++ match fileProgress? with
     | some (progress, fatal) => [("fatalError", toJson fatal), ("fileProgress", progress)]
     | none => []
+  let diagnostics := snapshot?.map (·.diagnostics) |>.getD #[]
+  let text ← doc.text
   return {
     coverage := if fatalError then
         "Lean 4 waitForDiagnostics and push diagnostics (fatal header/elaboration error)"
       else "Lean 4 waitForDiagnostics and push diagnostics"
     completion := Json.mkObj completionFields
-    diagnostics := snapshot?.map (·.diagnostics) |>.getD #[] }
+    diagnostics
+    holes := .ok (observeLeanHoles text diagnostics) }
 
 /-- Analyze Lean 4 code blocks and `#check` references using a caller-configured
 `lean --server` or `lake serve` session. When `config.document?` is `none`,

@@ -20,6 +20,10 @@ structure DiagnosticEvidence where
   diagnostics : Array Lsp.Diagnostic
   /-- Semantic spans in the admitted overlay. None requests standard LSP tokens. -/
   tokens? : Option (Outcome (Array SemanticSpan)) := none
+  /-- Prover-observed proof/implementation holes or assumptions in the admitted
+  document (document-relative UTF-16 LSP ranges), projected onto each request
+  and source snapshot. Defaults to `.unsupported` when no hole observer ran. -/
+  holes : Outcome (Array ObservedHole) := .unsupported
 
 /-- An analysis document and generated text enclosing the composed requests. -/
 structure AnalysisOverlay where
@@ -189,6 +193,7 @@ private structure ProjectedEvidence where
   diagnostics : Std.HashMap String (List Lsp.Diagnostic) := {}
   generatedDiagnostics : List Lsp.Diagnostic := []
   spans : Std.HashMap String (List (SemanticSpan × Lsp.Position)) := {}
+  holes : Std.HashMap String (List ObservedHole) := {}
 
 private def ProjectedEvidence.addDiagnostic (result : ProjectedEvidence) (projection : Projection)
     (diagnostic : Lsp.Diagnostic) : Except String ProjectedEvidence := do
@@ -225,6 +230,18 @@ private def ProjectedEvidence.addSpan (result : ProjectedEvidence) (projection :
     spans := prependFor spans location.uri ({ token with range := location.range }, range.start)
   return { result with spans }
 
+private def ProjectedEvidence.addHole (result : ProjectedEvidence) (projection : Projection)
+    (hole : ObservedHole) : Except String ProjectedEvidence := do
+  if hole.label.trimAscii.isEmpty || hole.label.contains '\x00' then
+    throw "invalid observed hole label"
+  if hole.detail.contains '\x00' then
+    throw "invalid observed hole detail"
+  let (_, mapped) ← projection.mapServerRange hole.range
+  let mut holes := result.holes
+  for location in mapped.locations do
+    holes := prependFor holes location.uri { hole with range := location.range }
+  return { result with holes }
+
 private def collectTokens (document : Document) (index : SourceIndex) (options : AnalysisOptions)
     (evidence? : Option DiagnosticEvidence) (range? : Option Lsp.Range := none) :
     EIO ClientError (Outcome (Array SemanticSpan)) := do
@@ -240,7 +257,8 @@ private def collectTokens (document : Document) (index : SourceIndex) (options :
       (sourceIndex? := some index)
 
 private def projectEvidence (projection : Projection) (tokens : Outcome (Array SemanticSpan))
-    (diagnostics : Array Lsp.Diagnostic) (options : AnalysisOptions) (clip? : Option Lsp.Range := none) :
+    (diagnostics : Array Lsp.Diagnostic) (holes : Outcome (Array ObservedHole))
+    (options : AnalysisOptions) (clip? : Option Lsp.Range := none) :
     EIO ClientError ProjectedEvidence := do
   let mut projected : ProjectedEvidence := {}
   for diagnostic in diagnostics do
@@ -250,6 +268,10 @@ private def projectEvidence (projection : Projection) (tokens : Outcome (Array S
     for span in spans do
       options.checkCancelled
       projected ← EIO.ofExcept <| (projected.addSpan projection span clip?).mapError ClientError.protocol
+  if let .ok entries := holes then
+    for hole in entries do
+      options.checkCancelled
+      projected ← EIO.ofExcept <| (projected.addHole projection hole).mapError ClientError.protocol
   return projected
 
 private def ProjectedEvidence.spansFor (projected : ProjectedEvidence) (key : String) :
@@ -260,10 +282,21 @@ private def ProjectedEvidence.diagnosticsFor (projected : ProjectedEvidence) (ke
     Array Lsp.Diagnostic :=
   (projected.diagnostics[key]?.getD []).reverse.toArray
 
+private def ProjectedEvidence.holesFor (projected : ProjectedEvidence) (key : String) :
+    Array ObservedHole :=
+  (projected.holes[key]?.getD []).reverse.toArray
+
 private def projectedTokens (tokens : Outcome (Array SemanticSpan)) (spans : List (SemanticSpan × Lsp.Position)) :
     Outcome (Array SemanticSpan) :=
   match tokens with
   | .ok _ => .ok (spans.toArray.map (·.1))
+  | .unsupported => .unsupported
+  | .failed message => .failed message
+
+private def projectedHoles (holes : Outcome (Array ObservedHole)) (entries : Array ObservedHole) :
+    Outcome (Array ObservedHole) :=
+  match holes with
+  | .ok _ => .ok entries
   | .unsupported => .unsupported
   | .failed message => .failed message
 
@@ -287,7 +320,7 @@ private def analyzePreparedDocument (client : Client) (document : Document)
   let evidence ← collectDiag document options.cancel?
   let caps ← client.capabilities
   let tokens ← collectTokens document projection.sourceIndex options (some evidence)
-  let projected ← projectEvidence projection tokens evidence.diagnostics options
+  let projected ← projectEvidence projection tokens evidence.diagnostics evidence.holes options
   let mut snapshots := #[]
   for placement in placements do
     options.checkCancelled
@@ -301,7 +334,8 @@ private def analyzePreparedDocument (client : Client) (document : Document)
     snapshots := snapshots.push {
       key := request.key, context := request.context, kind := request.kind, text := request.text
       languageId := document.languageId, tokens := projectedTokens tokens spans, queries
-      diagnostics := projected.diagnosticsFor request.key }
+      diagnostics := projected.diagnosticsFor request.key
+      holes := projectedHoles evidence.holes (projected.holesFor request.key) }
   options.checkCancelled
   -- Verify the document version is still admitted (guards against concurrent edits/closes
   -- when collectDiagnostics supplied tokens directly and no later document RPC ran).
@@ -334,14 +368,18 @@ private def snapshotSource (doc : Document) (range? : Option Lsp.Range)
   let diagnostics ← match evidence? with
     | some evidence => pure evidence.diagnostics
     | none => pure ((← doc.diagnostics).map (·.diagnostics) |>.getD #[])
+  let holes := match evidence? with
+    | some evidence => evidence.holes
+    | none => .unsupported
   let tokens ← collectTokens doc docIndex options evidence? (range? := some range)
-  let projected ← projectEvidence projection tokens diagnostics options (some range)
+  let projected ← projectEvidence projection tokens diagnostics holes options (some range)
   let spans := projected.spansFor doc.uri
   let caps ← doc.client.capabilities
   let queries ← queryTokens doc caps none spans options
   let snapshot : SourceSnapshot := {
     uri := doc.uri, range, text := sliceIndex.text, languageId := doc.languageId
-    tokens := projectedTokens tokens spans, diagnostics := projected.diagnosticsFor doc.uri, queries }
+    tokens := projectedTokens tokens spans, diagnostics := projected.diagnosticsFor doc.uri, queries
+    holes := projectedHoles holes (projected.holesFor doc.uri) }
   options.checkCancelled
   EIO.ofExcept <| snapshot.validate.mapError ClientError.protocol
   return snapshot

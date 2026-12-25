@@ -391,9 +391,194 @@ private def profileSpecChecks : EIO ClientError Unit := do
       check (← failsWith (badSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
         s!"ProfileSpec.toProfile accepted invalid direct spec ({label})"
 
+open ProverProfiles in
+private def digestAndHoleChecks (server : String) : EIO ClientError Unit := do
+  -- 1. Canonical contentHash: 16 lowercase hex chars, CRLF-normalized, change-sensitive.
+  let hLf := Rosetta.contentHash "alpha\nbeta\n"
+  let hCrlf := Rosetta.contentHash "alpha\r\nbeta\r\n"
+  let hDiff := Rosetta.contentHash "alpha\ngamma\n"
+  let isLowerHex (c : Char) : Bool := ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+  check (hLf.length == 16 && hLf.all isLowerHex && hLf == hCrlf && hLf != hDiff)
+    s!"Rosetta.contentHash invariant failed: lf={hLf}, crlf={hCrlf}, diff={hDiff}"
+  let reqSnap : RequestSnapshot := {
+    key := "k", context := "c", kind := .code, text := "alpha\r\nbeta\r\n"
+    languageId := "lean4", tokens := .unsupported, diagnostics := #[], queries := #[] }
+  let srcSnap : SourceSnapshot := {
+    uri := "file:///tmp/a.lean", range := ⟨⟨0, 0⟩, ⟨2, 0⟩⟩, text := "alpha\nbeta\n"
+    languageId := "lean4", tokens := .unsupported, diagnostics := #[], queries := #[] }
+  check (reqSnap.contentHash == hLf && srcSnap.contentHash == hLf &&
+      !reqSnap.hasObservedHoles && !srcSnap.hasObservedHoles)
+    "snapshot contentHash or default hasObservedHoles mismatch"
+  -- JSON omits `.unsupported` holes and decodes absent `"holes"` as `.unsupported`.
+  check (!(toJson reqSnap).compress.contains "\"holes\"" && !(toJson srcSnap).compress.contains "\"holes\"")
+    "unsupported holes should be omitted from JSON"
+  let reqWithHole : RequestSnapshot := { reqSnap with
+    holes := .ok #[{ kind := .proofHole, range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, label := "sorry", detail := "test" }] }
+  let srcWithHole : SourceSnapshot := { srcSnap with
+    holes := .ok #[{ kind := .stub, range := ⟨⟨1, 0⟩, ⟨1, 4⟩⟩, label := "todo!", detail := "stub" }] }
+  check (reqWithHole.hasObservedHoles && srcWithHole.hasObservedHoles)
+    "hasObservedHoles returned false when holes present"
+  let bundle : Bundle := {
+    contexts := #[{
+      key := "c", languageId := "lean4", diagnosticCoverage := "test"
+      completion := .null, generatedDiagnostics := #[] }]
+    requests := #[reqWithHole]
+    excerpts := #[{ key := "ex", context := "c", target := .file "a.lean" none, snapshot := srcWithHole }] }
+  let jsonStr ← EIO.ofExcept <| bundle.toJsonString.mapError ClientError.protocol
+  let parsed ← EIO.ofExcept <| (Bundle.parseJson jsonStr).mapError ClientError.protocol
+  check (parsed.requests[0]?.any (·.hasObservedHoles) && parsed.excerpts[0]?.any (·.snapshot.hasObservedHoles))
+    "Bundle JSON round-trip lost observed holes"
+  -- Validation rejects blank label, NUL in label/detail, and out-of-bounds range.
+  for (label, badHole) in #[
+      ("blank label", ({ kind := .proofHole, range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, label := "  " } : ObservedHole)),
+      ("NUL label", ({ kind := .proofHole, range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, label := "a\x00b" } : ObservedHole)),
+      ("NUL detail", ({ kind := .proofHole, range := ⟨⟨0, 0⟩, ⟨0, 2⟩⟩, label := "sorry", detail := "x\x00y" } : ObservedHole)),
+      ("oob range", ({ kind := .proofHole, range := ⟨⟨9, 0⟩, ⟨9, 5⟩⟩, label := "sorry" } : ObservedHole))] do
+    let badSnap := { srcSnap with holes := .ok #[badHole] }
+    check (badSnap.validate matches .error _) s!"SourceSnapshot.validate accepted invalid hole ({label})"
+
+  -- 2. Language-specific hole observers (Lean 4, Rocq, Isabelle, Rust).
+  let leanSrc := String.intercalate "\n" [
+    "-- sorry axiom admit",
+    "/- nested /- sorry axiom -/ admit -/",
+    "def s := \"sorry axiom\"",
+    "def «sorry» := 1",
+    "def sorry_count := 'a'",
+    "def proj := Foo.sorry",
+    "axiom ax1 : False",
+    "theorem t1 : True := by sorry",
+    "theorem t2 : True := by admit",
+    "theorem t3 : True := by custom_macro"]
+  let macroDiag : Lsp.Diagnostic := {
+    range := ⟨⟨9, 8⟩, ⟨9, 10⟩⟩, severity? := some .warning
+    message := "declaration uses 'sorry'" }
+  let leanHoles := observeLeanHoles leanSrc #[macroDiag]
+  let leanSummary := leanHoles.map fun h => (h.kind, h.label, h.range.start.line)
+  check (leanSummary == #[(.assumption, "axiom", 6), (.proofHole, "sorry", 7),
+      (.proofHole, "admit", 8), (.proofHole, "sorry", 9)])
+    s!"observeLeanHoles mismatch: {repr leanSummary}"
+
+  let coqSrc := String.intercalate "\n" [
+    "(* Admitted. (* \"Admitted\" *) Axiom x : Prop. *)",
+    "Definition s := \"Admitted \"\"Axiom\"\" admit\".",
+    "Section S. Variable v : nat. Hypothesis h : True. End S.",
+    "Definition p := Foo.admit.",
+    "Axiom global_ax : False.",
+    "Parameter param_p : nat.",
+    "Conjecture conj_c : True.",
+    "Lemma l1 : False. Proof. admit. Admitted."]
+  let coqHoles := observeCoqHoles coqSrc
+  let coqSummary := coqHoles.map fun h => (h.kind, h.label, h.range.start.line)
+  check (coqSummary == #[(.assumption, "Axiom", 4), (.assumption, "Parameter", 5),
+      (.assumption, "Conjecture", 6), (.proofHole, "admit", 7), (.proofHole, "Admitted", 7)])
+    s!"observeCoqHoles mismatch: {repr coqSummary}"
+
+  let isaSrc := String.intercalate "\n" [
+    "(* sorry oops axiomatization *)",
+    "text \\<open> nested \\<open> sorry oops \\<close> axiomatization \\<close>",
+    "text ‹unicode ‹sorry› cartouche›",
+    "definition s where \"s = \\<sorry>\"",
+    "axiomatization where my_ax: \"False\"",
+    "lemma l1: \"False\" sorry",
+    "lemma l2: \"False\" oops"]
+  let isaHoles := observeIsabelleHoles isaSrc
+  let isaSummary := isaHoles.map fun h => (h.kind, h.label, h.range.start.line)
+  check (isaSummary == #[(.assumption, "axiomatization", 4), (.proofHole, "sorry", 5),
+      (.proofHole, "oops", 6)])
+    s!"observeIsabelleHoles mismatch: {repr isaSummary}"
+  let isaIdx := SourceIndex.ofString isaSrc
+  let pideHoles := observeIsabellePideHoles isaIdx #[⟨⟨5, 18⟩, ⟨5, 23⟩⟩, ⟨⟨6, 18⟩, ⟨6, 22⟩⟩]
+  let pideSummary := pideHoles.map fun h => (h.kind, h.label, h.range.start.line)
+  check (pideSummary == #[(.assumption, "axiomatization", 4), (.proofHole, "sorry", 5),
+      (.proofHole, "oops", 6)])
+    s!"observeIsabellePideHoles mismatch: {repr pideSummary}"
+
+  let rustSrc := String.intercalate "\n" [
+    "// todo!() unimplemented!()",
+    "/// doc comment todo!()",
+    "/* nested /* todo!() */ unimplemented!() */",
+    "const S1: &str = \"todo!()\";",
+    "const S2: &str = r#\"unimplemented!() \"#;",
+    "const B: &[u8] = b\"todo!()\";",
+    "const C: char = '!';",
+    "fn ok(todo: i32) -> bool { let r#todo = todo; r#todo != 0 }",
+    "fn f<'a, 'b>(_x: &'a str, _y: &'b str) { todo!() }",
+    "fn g() { std::unimplemented ! (); }"]
+  let rustHoles := observeRustHoles rustSrc
+  let rustSummary := rustHoles.map fun h => (h.kind, h.label, h.range.start.line)
+  check (rustSummary == #[(.stub, "todo!", 8), (.stub, "unimplemented!", 9)])
+    s!"observeRustHoles mismatch: {repr rustSummary}"
+
+  -- 3. Projection & SourceSnapshot slice clipping of DiagnosticEvidence.holes.
+  let serverPath ← IO.FS.realPath server
+  IO.FS.withTempDir fun tmp => do
+    let root ← IO.FS.realPath tmp
+    let extFile := root / "ext.rs"
+    IO.FS.writeFile extFile "fn a() { todo!() }\nfn b() {}\nfn c() { unimplemented!() }\n"
+    let holeProfile : ContextProfile := {
+      key := "hole-ctx", languageId := "rust"
+      client := {
+        command := "python3", args := #[serverPath.toString], root
+        initializationOptions := Json.mkObj [("mode", "analysis")] }
+      overlay := AnalysisOverlay.static "ext.rs"
+      collectDiagnostics := fun doc _ => do
+        let txt ← doc.text
+        return { coverage := "mock", diagnostics := #[], holes := .ok (observeRustHoles txt) } }
+    let r1 : Request := {
+      key := "r1", context := "hole-ctx", kind := .code, text := "fn clean() {}\n"
+      origins := #[⟨"a.lean", 0, 0⟩, ⟨"a.lean", 1, 0⟩] }
+    let r2 : Request := {
+      key := "r2", context := "hole-ctx", kind := .code, text := "fn wip() { todo!() }\n"
+      origins := #[⟨"a.lean", 2, 0⟩, ⟨"a.lean", 3, 0⟩] }
+    let exClean : SourceExcerptRequest := { key := "ex-b", context := "hole-ctx", target := .fileLines "ext.rs" 2 2 }
+    let exStub : SourceExcerptRequest := { key := "ex-c", context := "hole-ctx", target := .fileLines "ext.rs" 3 3 }
+    let res ← analyze #[holeProfile] #[r1, r2] { maxQueriesPerCodeBlock := 0 } #[exClean, exStub]
+    let s1 ← EIO.ofExcept <| (res.find r1).mapError ClientError.invalidInput
+    let s2 ← EIO.ofExcept <| (res.find r2).mapError ClientError.invalidInput
+    let eb ← EIO.ofExcept <| (res.findExcerpt exClean).mapError ClientError.invalidInput
+    let ec ← EIO.ofExcept <| (res.findExcerpt exStub).mapError ClientError.invalidInput
+    check ((s1.holes matches .ok #[]) && !s1.hasObservedHoles) "clean request should have .ok #[] holes"
+    check (match s2.holes with
+      | .ok #[h] => h.kind == .stub && h.label == "todo!" && h.range == ⟨⟨0, 11⟩, ⟨0, 16⟩⟩
+      | _ => false) s!"projected request hole mismatch: {(toJson s2.holes).compress}"
+    check ((eb.snapshot.holes matches .ok #[]) && !eb.snapshot.hasObservedHoles)
+      "clean excerpt slice should have .ok #[] holes"
+    check (match ec.snapshot.holes with
+      | .ok #[h] => h.kind == .stub && h.label == "unimplemented!" && h.range == ⟨⟨0, 9⟩, ⟨0, 23⟩⟩
+      | _ => false) s!"clipped excerpt hole mismatch: {(toJson ec.snapshot.holes).compress}"
+
+  -- 4. End-to-end real `lean --server` hole observation on requests and external file slices.
+  IO.FS.withTempDir fun tmp => do
+    let root ← IO.FS.realPath tmp
+    IO.FS.writeFile (root / "ExtHoles.lean")
+      "theorem extClean : True := trivial\ntheorem extHole : False := by sorry\n"
+    let lp ← leanProfile "lean-holes" {
+      client := { command := "lean", args := #["--server"], root, timeoutMs := 60000 } }
+    let okReq : Request := {
+      key := "ok", context := "lean-holes", kind := .code, text := "theorem ok : 1 = 1 := rfl\n"
+      origins := #[⟨"a.lean", 0, 0⟩, ⟨"a.lean", 1, 0⟩] }
+    let axReq : Request := {
+      key := "ax", context := "lean-holes", kind := .code, text := "axiom myAx : Nat\n"
+      origins := #[⟨"a.lean", 2, 0⟩, ⟨"a.lean", 3, 0⟩] }
+    let exHole : SourceExcerptRequest := {
+      key := "ex-hole", context := "lean-holes", target := .fileLines "ExtHoles.lean" 2 2 }
+    let leanRes ← analyze #[lp] #[okReq, axReq] { maxQueriesPerCodeBlock := 0 } #[exHole]
+    let okSnap ← EIO.ofExcept <| (leanRes.find okReq).mapError ClientError.invalidInput
+    let axSnap ← EIO.ofExcept <| (leanRes.find axReq).mapError ClientError.invalidInput
+    let exSnap ← EIO.ofExcept <| (leanRes.findExcerpt exHole).mapError ClientError.invalidInput
+    check ((okSnap.holes matches .ok #[]) && !okSnap.hasObservedHoles)
+      "clean Lean theorem unexpectedly reported holes"
+    check (match axSnap.holes with
+      | .ok #[h] => h.kind == .assumption && h.label == "axiom"
+      | _ => false) s!"Lean axiom hole mismatch: {(toJson axSnap.holes).compress}"
+    check (match exSnap.snapshot.holes with
+      | .ok #[h] => h.kind == .proofHole && h.label == "sorry" && h.range == ⟨⟨0, 30⟩, ⟨0, 35⟩⟩
+      | _ => false) s!"Lean excerpt sorry hole mismatch: {(toJson exSnap.snapshot.holes).compress}"
+
 public def run (server : String) : EIO ClientError Unit := do
   profileChecks
   profileSpecChecks
+  digestAndHoleChecks server
   directProfileChecks server
   clangdProfileChecks server
 

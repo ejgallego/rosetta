@@ -276,6 +276,13 @@ def main():
              "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.fileLines\n#check Rosetta.SourceTarget.validate\n"
              "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
              "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
+             "#check Rosetta.contentHash\n"
+             "#check Rosetta.HoleKind\n"
+             "#check Rosetta.ObservedHole\n"
+             "#check Rosetta.RequestSnapshot.contentHash\n"
+             "#check Rosetta.RequestSnapshot.hasObservedHoles\n"
+             "#check Rosetta.SourceSnapshot.contentHash\n"
+             "#check Rosetta.SourceSnapshot.hasObservedHoles\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
              "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n"
              "#check Rosetta.snapshotLocation\n#check Rosetta.snapshotSymbol\n"
@@ -346,6 +353,9 @@ def main():
                         "ProverKind", "ProfileSpec", "ProfileSpec.validate",
                         "ProfileSpec.toProfile", "parseProfileSpecs",
                         "loadProfiles", "loadProfilesFromFile",
+                        "observeLeanHoles", "observeCoqHoles",
+                        "observeIsabelleHoles", "observeIsabellePideHoles",
+                        "observeRustHoles",
                     )), encoding="utf-8")
                 subprocess.run(["lake", "build", "rosetta/RosettaProverProfiles"], cwd=consumer, check=True)
                 subprocess.run(["lake", "env", "lean", profile_api.name], cwd=consumer, check=True)

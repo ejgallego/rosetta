@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 module
 public import RosettaProverProfiles.Common
+public import RosettaProverProfiles.Holes
 public import RosettaProverProfiles.Rust
 public import RosettaProverProfiles.Coq
 public import RosettaProverProfiles.Clangd
