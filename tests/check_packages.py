@@ -338,6 +338,9 @@ def main():
                         "leanClientConfig", "leanDiagnostics", "leanProfile",
                         "isabelleClientConfig", "isabelleProfile",
                         "IsabelleSessionConfig", "analyzeIsabelleRequests",
+                        "ProverKind", "ProfileSpec", "ProfileSpec.validate",
+                        "ProfileSpec.toProfile", "parseProfileSpecs",
+                        "loadProfiles", "loadProfilesFromFile",
                     )), encoding="utf-8")
                 subprocess.run(["lake", "build", "rosetta/RosettaProverProfiles"], cwd=consumer, check=True)
                 subprocess.run(["lake", "env", "lean", profile_api.name], cwd=consumer, check=True)

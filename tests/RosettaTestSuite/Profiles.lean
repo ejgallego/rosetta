@@ -319,13 +319,32 @@ private def profileSpecChecks : EIO ClientError Unit := do
         p.client.args.contains "HOL-Analysis" && !p.client.args.contains "-n" &&
         p.referenceEnvelope 0 == ("term \\<open>", "\\<close>"))
       "loaded isabelle-terms profile mismatch"
-    -- Custom Lean command without explicit args does not inject `--server`.
+    -- Custom Lean command with omitted args does not inject `--server`; explicit args are preserved.
+    let customLeanNoArgsJson ← EIO.ofExcept <| (Json.parse "{\"context\": \"l-wrap\", \"kind\": \"lean\", \"root\": \"proj\", \"command\": \"my-lean-wrapper\"}").mapError ClientError.invalidInput
+    let customLeanNoArgsSpec ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) customLeanNoArgsJson).mapError ClientError.invalidInput
+    let customLeanNoArgs ← customLeanNoArgsSpec.toProfile (some dir)
+    check (customLeanNoArgs.client.command == "my-lean-wrapper" && customLeanNoArgs.client.args.isEmpty)
+      "custom lean command without args unexpectedly injected default args"
     let customLeanJson ← EIO.ofExcept <| (Json.parse "{\"context\": \"l2\", \"kind\": \"lean\", \"root\": \"proj\", \"command\": \"lake\", \"args\": [\"serve\"]}").mapError ClientError.invalidInput
     let customLeanSpec ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) customLeanJson).mapError ClientError.invalidInput
     let customLean ← customLeanSpec.toProfile (some dir)
     check (customLean.client.command == "lake" && customLean.client.args == #["serve"])
       "custom lean command/args mismatch"
-    -- 2. Strict rejection of unknown fields, mismatched fields, duplicates, missing roots.
+    -- Relative baseDir? resolves relative executable paths against IO.currentDir, not nested root.
+    let relSpec : ProfileSpec := {
+      context := "rel-lean", kind := .lean, root := "nested/proj"
+      command? := some "./bin/mock-lsp" }
+    let nestedRoot := (← IO.currentDir) / ".rosetta-rel-base-test"
+    try
+      IO.FS.createDirAll (nestedRoot / "nested" / "proj")
+      let relProfile ← relSpec.toProfile (some ".rosetta-rel-base-test")
+      let expectedCmd := ((← IO.currentDir) / ".rosetta-rel-base-test" / "./bin/mock-lsp").toString
+      check ((System.FilePath.mk relProfile.client.command).isAbsolute &&
+          relProfile.client.command == expectedCmd)
+        s!"relative baseDir? did not produce absolute executable path: {relProfile.client.command}"
+    finally
+      discard <| (IO.FS.removeDirAll nestedRoot).toBaseIO
+    -- 2. Strict rejection of unknown fields, mismatched fields, NULs, invalid imports, duplicates, missing roots.
     for (label, badJson) in #[
         ("unknown field", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"typo\": 1}"),
         ("isabelle field on rust", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"logic\": \"HOL\"}"),
@@ -334,6 +353,10 @@ private def profileSpecChecks : EIO ClientError Unit := do
         ("both command and executable", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"command\": \"a\", \"executable\": \"b\"}"),
         ("unknown kind", "{\"context\": \"x\", \"kind\": \"agda\", \"root\": \"proj\"}"),
         ("bad env value", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"env\": {\"K\": 42}}"),
+        ("NUL in config key", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"configuration\": {\"a\\u0000b\": true}}"),
+        ("NUL in preamble", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"preamble\": \"open\\u0000Nat\"}"),
+        ("empty isabelle imports", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"imports\": []}"),
+        ("quoted isabelle import", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"imports\": [\"Bad\\\"Name\"]}"),
         ("mismatched map key", "{\"a\": {\"context\": \"b\", \"kind\": \"lean\", \"root\": \"proj\"}}"),
         ("duplicate contexts", "[{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}, {\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}]")] do
       let parsed ← EIO.ofExcept <| (Json.parse badJson).mapError ClientError.invalidInput
@@ -342,9 +365,15 @@ private def profileSpecChecks : EIO ClientError Unit := do
         else
           fromJson? (α := ProfileSpec) parsed |>.map (fun _ => ())
       check (res matches .error _) s!"ProfileSpec accepted invalid JSON ({label})"
-    let missingRootSpec : ProfileSpec := { context := "l", kind := .lean, root := "does-not-exist" }
-    check (← failsWith (missingRootSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
-      "ProfileSpec.toProfile accepted missing root directory"
+    -- Direct constructor values also run shared ProfileSpec.validate during toProfile.
+    for (label, badSpec) in #[
+        ("blank command", ({ context := "l", kind := .lean, root := "proj", command? := some "  " } : ProfileSpec)),
+        ("NUL command", ({ context := "l", kind := .lean, root := "proj", command? := some "a\x00b" } : ProfileSpec)),
+        ("invalid env key", ({ context := "l", kind := .lean, root := "proj", env := #[("A=B", some "1")] } : ProfileSpec)),
+        ("NUL preamble", ({ context := "l", kind := .lean, root := "proj", preamble := "a\x00b" } : ProfileSpec)),
+        ("missing root", ({ context := "l", kind := .lean, root := "does-not-exist" } : ProfileSpec))] do
+      check (← failsWith (badSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
+        s!"ProfileSpec.toProfile accepted invalid direct spec ({label})"
 
 public def run (server : String) : EIO ClientError Unit := do
   profileChecks

@@ -156,7 +156,8 @@ private def parseConfigField (obj : Json) : Except String (Array (String × Json
   | .ok (.obj map) =>
     let mut out : Array (String × Json) := #[]
     for (k, v) in map.toArray do
-      if k.isEmpty then throw "configuration section key must be non-empty"
+      if k.isEmpty || k.contains '\x00' then
+        throw "configuration section key must be non-empty without NUL"
       out := out.push (k, v)
     return out
   | .ok _ => throw "field 'configuration' must be a JSON object"
@@ -166,6 +167,63 @@ private def parseInitOptionsField (obj : Json) : Except String Json := do
   | .error _ | .ok .null => pure .null
   | .ok v@(.obj _) => pure v
   | .ok _ => throw "field 'initializationOptions' must be a JSON object or null"
+
+/-- Validate a `ProfileSpec` independently of JSON parsing, rejecting empty/NUL
+strings, invalid environment or configuration keys, disallowed prover fields, and
+malformed Isabelle imports. -/
+def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
+  let _ ← checkNonEmptyNoNul "context" spec.context.trimAscii.toString
+  let _ ← checkNonEmptyNoNul "root" spec.root.toString
+  if let some cmd := spec.command? then
+    let _ ← checkNonEmptyNoNul "command" cmd
+  if let some args := spec.args? then
+    if spec.kind == .isabelle then
+      throw s!"unsupported field 'args' for Rosetta 'isabelle' profile '{spec.context}'"
+    for arg in args do
+      if arg.contains '\x00' then
+        throw s!"Rosetta profile '{spec.context}' argument must not contain NUL"
+  for (k, v?) in spec.env do
+    if k.isEmpty || k.contains '\x00' || k.contains '=' then
+      throw s!"invalid environment variable name '{k}'"
+    if let some v := v? then
+      if v.contains '\x00' then
+        throw s!"environment variable '{k}' value must not contain NUL"
+  if spec.kind == .isabelle then
+    unless spec.initializationOptions == .null do
+      throw s!"unsupported field 'initializationOptions' for Rosetta 'isabelle' profile '{spec.context}'"
+    unless spec.configuration.isEmpty do
+      throw s!"unsupported field 'configuration' for Rosetta 'isabelle' profile '{spec.context}'"
+  else
+    unless spec.initializationOptions == .null || spec.initializationOptions.getObj?.isOk do
+      throw "field 'initializationOptions' must be a JSON object or null"
+    for (k, _) in spec.configuration do
+      if k.isEmpty || k.contains '\x00' then
+        throw "configuration section key must be non-empty without NUL"
+  if let some doc := spec.document? then
+    let _ ← checkNonEmptyNoNul "document" doc.toString
+  match spec.kind with
+  | .rust | .coq | .clangd =>
+    if spec.document?.isNone then
+      throw s!"Rosetta '{spec.kind}' profile '{spec.context}' requires field 'document'"
+  | .lean => pure ()
+  | .isabelle =>
+    if spec.document?.isSome then
+      throw s!"unsupported field 'document' for Rosetta 'isabelle' profile '{spec.context}'"
+  if let some lang := spec.languageId? then
+    let _ ← checkNonEmptyNoNul "languageId" lang
+    if spec.kind == .clangd && !(#["c", "cpp", "objective-c", "objective-cpp"].contains lang) then
+      throw s!"unsupported clangd language ID: {lang}"
+  if let some dir := spec.compileCommandsDir? then
+    let _ ← checkNonEmptyNoNul "compileCommandsDir" dir.toString
+  if spec.preamble.contains '\x00' then
+    throw s!"Rosetta profile '{spec.context}' preamble must not contain NUL"
+  if spec.kind == .isabelle then
+    let _ ← checkNonEmptyNoNul "logic" spec.logic
+    for dir in spec.sessionDirectories do
+      let _ ← checkNonEmptyNoNul "sessionDirectories entry" dir.toString
+    unless !spec.imports.isEmpty && spec.imports.all (fun name =>
+        !name.isEmpty && name.toList.all (fun c => c >= ' ' && c != '"' && c != '\\')) do
+      throw "expected nonempty Isabelle import names without quotes or backslashes"
 
 private def parseProfileSpecWithContext (defaultContext? : Option String) (json : Json) :
     Except String ProfileSpec := do
@@ -183,24 +241,20 @@ private def parseProfileSpecWithContext (defaultContext? : Option String) (json 
       let keyTrimmed := keyCtx.trimAscii.toString
       unless trimmed == keyTrimmed do
         throw s!"profile context '{trimmed}' does not match enclosing key '{keyTrimmed}'"
-      checkNonEmptyNoNul "context" trimmed
-    | some ctx, none => checkNonEmptyNoNul "context" ctx.trimAscii.toString
-    | none, some keyCtx => checkNonEmptyNoNul "context" keyCtx.trimAscii.toString
+      pure trimmed
+    | some ctx, none => pure ctx.trimAscii.toString
+    | none, some keyCtx => pure keyCtx.trimAscii.toString
     | none, none => throw "Rosetta profile spec missing required field 'context'"
   let rootRaw ← match ← optField? (α := String) json "root" with
-    | some r => checkNonEmptyNoNul "root" r
+    | some r => pure r
     | none => throw s!"Rosetta profile '{context}' missing required field 'root'"
   let command? ← match ← optField? (α := String) json "command", ← optField? (α := String) json "executable" with
     | some _, some _ =>
       throw s!"Rosetta profile '{context}' cannot specify both 'command' and 'executable'"
-    | some c, none => some <$> checkNonEmptyNoNul "command" c
-    | none, some e => some <$> checkNonEmptyNoNul "executable" e
+    | some c, none => pure (some c)
+    | none, some e => pure (some e)
     | none, none => pure none
   let args? ← optField? (α := Array String) json "args"
-  if let some args := args? then
-    for arg in args do
-      if arg.contains '\x00' then
-        throw s!"Rosetta profile '{context}' argument must not contain NUL"
   let env ← parseEnvField json
   let initializationOptions ← parseInitOptionsField json
   let configuration ← parseConfigField json
@@ -208,33 +262,24 @@ private def parseProfileSpecWithContext (defaultContext? : Option String) (json 
   let closeTimeoutMs? ← optField? (α := Nat) json "closeTimeoutMs"
   let readinessTimeoutMs? ← optField? (α := Nat) json "readinessTimeoutMs"
   let provenance := match json.getObjVal? "provenance" with | .ok v => v | .error _ => .null
-  let document? ← (← optField? (α := String) json "document").mapM fun d =>
-    System.FilePath.mk <$> checkNonEmptyNoNul "document" d
-  match kind with
-  | .rust | .coq | .clangd =>
-    if document?.isNone then
-      throw s!"Rosetta '{kind}' profile '{context}' requires field 'document'"
-  | .lean | .isabelle => pure ()
-  let languageId? ← (← optField? (α := String) json "languageId").mapM fun l =>
-    checkNonEmptyNoNul "languageId" l
-  let compileCommandsDir? ← (← optField? (α := String) json "compileCommandsDir").mapM fun d =>
-    System.FilePath.mk <$> checkNonEmptyNoNul "compileCommandsDir" d
+  let document? := (← optField? (α := String) json "document").map System.FilePath.mk
+  let languageId? ← optField? (α := String) json "languageId"
+  let compileCommandsDir? := (← optField? (α := String) json "compileCommandsDir").map System.FilePath.mk
   let backgroundIndex := (← optField? (α := Bool) json "backgroundIndex").getD false
   let preamble := (← optField? (α := String) json "preamble").getD ""
   let logic := (← optField? (α := String) json "logic").getD "HOL"
-  let _ ← checkNonEmptyNoNul "logic" logic
   let sessionDirectories := ((← optField? (α := Array String) json "sessionDirectories").getD #[]).map System.FilePath.mk
-  for dir in sessionDirectories do
-    let _ ← checkNonEmptyNoNul "sessionDirectories entry" dir.toString
   let imports := (← optField? (α := Array String) json "imports").getD #["Main"]
   let termReferences := (← optField? (α := Bool) json "termReferences").getD false
   let noBuild := (← optField? (α := Bool) json "noBuild").getD true
-  return {
+  let spec : ProfileSpec := {
     context, kind, root := System.FilePath.mk rootRaw
     command?, args?, env, initializationOptions, configuration
     timeoutMs, closeTimeoutMs?, readinessTimeoutMs?, provenance
     document?, languageId?, compileCommandsDir?, backgroundIndex, preamble
     logic, sessionDirectories, imports, termReferences, noBuild }
+  spec.validate
+  return spec
 
 /-- Parse a single `ProfileSpec` from JSON, strictly validating prover-specific fields. -/
 def ProfileSpec.fromJson? (json : Json) : Except String ProfileSpec :=
@@ -318,10 +363,12 @@ def parseProfileSpecs (json : Json) : Except String (Array ProfileSpec) := do
     seen := seen.insert spec.context
   return specs
 
-private def resolveBaseDir (baseDir? : Option System.FilePath) : EIO ClientError System.FilePath :=
+private def resolveBaseDir (baseDir? : Option System.FilePath) : EIO ClientError System.FilePath := do
   match baseDir? with
-  | some dir => pure dir
   | none => IO.currentDir
+  | some dir =>
+    if dir.isAbsolute then pure dir
+    else pure ((← IO.currentDir) / dir)
 
 private def resolvePathAgainst (baseDir path : System.FilePath) : System.FilePath :=
   if path.isAbsolute then path else baseDir / path
@@ -347,7 +394,8 @@ resolving relative `root` (and relative path-containing `command?`) paths agains
 (defaulting to the current working directory). -/
 def ProfileSpec.toProfile (spec : ProfileSpec) (baseDir? : Option System.FilePath := none) :
     EIO ClientError ContextProfile := do
-  let ctx ← EIO.ofExcept <| (checkNonEmptyNoNul "context" spec.context.trimAscii.toString).mapError ClientError.invalidInput
+  EIO.ofExcept <| spec.validate.mapError ClientError.invalidInput
+  let ctx := spec.context.trimAscii.toString
   let baseDir ← resolveBaseDir baseDir?
   let root ← requireRootDir ctx (resolvePathAgainst baseDir spec.root)
   let mkClient (defaultCmd : String) (defaultArgs : Array String := #[]) : ClientConfig :=
