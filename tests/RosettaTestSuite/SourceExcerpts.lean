@@ -274,6 +274,51 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
       check (← failsWith (snapshotLocation client "mock" { uri := fifoUri, range := range 0 0 0 1 } { maxQueriesPerCodeBlock := 0 })
         (fun err => match err with | .invalidInput msg => msg.contains "not a regular file" | _ => false))
         "snapshotLocation did not reject FIFO target before reading"
+      -- 6. DocumentSession.captureExcerpt: non-colliding capture preserves warm overlay;
+      -- colliding file, symlink-alias, and .definition captures release overlay cleanly.
+      client.withDocumentSession fun session => do
+        let codeReq : Request := {
+          key := "warm-code", context := "defctx", kind := .code, text := "synthetic overlay text\n"
+          origins := #[⟨"a.lean", 0, 0⟩, ⟨"a.lean", 1, 0⟩] }
+        let (_, active?) ← session.analyze defProfile #[codeReq] { maxQueriesPerCodeBlock := 0 }
+        let some active := active? | throw <| ClientError.protocol "missing ActiveAnalysis"
+        let some openUri ← session.overlayUri?
+          | throw <| ClientError.protocol "expected warm overlay URI after DocumentSession.analyze"
+        -- Non-colliding .fileLines preserves the warm overlay and keeps ActiveAnalysis readable.
+        let nonColliding : SourceExcerptRequest := {
+          key := "ds-three", context := "defctx", target := .fileLines "three.txt" 1 2 }
+        let nonCollSnap ← session.captureExcerpt defProfile nonColliding { maxQueriesPerCodeBlock := 0 }
+        check (nonCollSnap.snapshot.text == "line zero\nline one")
+          s!"DocumentSession.captureExcerpt non-colliding text mismatch: {repr nonCollSnap.snapshot.text}"
+        check ((← session.overlayUri?) == some openUri)
+          "non-colliding DocumentSession.captureExcerpt unexpectedly released warm overlay"
+        discard <| active.document.text
+        -- Colliding .file targeting the overlay file itself releases the overlay and reads disk text.
+        let collFile : SourceExcerptRequest := {
+          key := "ds-probe", context := "defctx", target := .file "probe.txt" none }
+        let collSnap ← session.captureExcerpt defProfile collFile { maxQueriesPerCodeBlock := 0 }
+        check (collSnap.snapshot.text == "disk probe content\n")
+          s!"colliding DocumentSession.captureExcerpt returned overlay text instead of disk: {repr collSnap.snapshot.text}"
+        check ((← session.overlayUri?).isNone)
+          "colliding DocumentSession.captureExcerpt did not clear overlayUri?"
+        -- Re-open warm overlay, then test colliding symlink alias and colliding .definition probe.
+        discard <| session.analyze defProfile #[codeReq] { maxQueriesPerCodeBlock := 0 }
+        check ((← session.overlayUri?).isSome) "expected warm overlay to reopen"
+        let aliasSnap ← session.captureExcerpt defProfile
+          { key := "ds-alias", context := "defctx", target := .fileLines "probe-alias.txt" 1 1 }
+          { maxQueriesPerCodeBlock := 0 }
+        check (aliasSnap.snapshot.text == "disk probe content" && (← session.overlayUri?).isNone)
+          s!"symlink-colliding DocumentSession.captureExcerpt failed: {repr aliasSnap.snapshot.text}"
+        discard <| session.analyze defProfile #[codeReq] { maxQueriesPerCodeBlock := 0 }
+        let defSnap ← session.captureExcerpt defProfile
+          { key := "ds-def", context := "defctx", target := .definition "line_zero" 0 }
+          { maxQueriesPerCodeBlock := 0 }
+        check (defSnap.snapshot.text == "line zero" && (← session.overlayUri?).isNone)
+          s!"definition-colliding DocumentSession.captureExcerpt failed: {repr defSnap.snapshot.text}"
+        -- Context mismatch rejected before touching server.
+        check (← failsWith (session.captureExcerpt defProfile { nonColliding with context := "other" })
+            (fun err => match err with | .invalidInput msg => msg.contains "must match the session profile context" | _ => false))
+          "DocumentSession.captureExcerpt accepted mismatched context"
   IO.println "Source excerpt validation and capture checks passed"
 
 public def run (server : String) : EIO ClientError Unit := do

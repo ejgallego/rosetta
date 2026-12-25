@@ -64,6 +64,9 @@ public meta def customLspRef : RoleExpanderOf CodeConfig
 public meta def customExcerpt : DirectiveExpanderOf CodeConfig
   | config, _ => do
     let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 1) config.key?
+    projectLiveSourceExcerpt ex (← Lean.getRef)
+    let _ := liveSourceExcerpt? (← Lean.getEnv) ex.key
+    let _ := liveSourceSnapshot? (← Lean.getEnv) ex.key
     ``(Block.other (Block.lspSource $(Lean.quote ex)) #[])
 
 @[directive]
@@ -253,7 +256,9 @@ def main():
              "#check Rosetta.DocumentSession\n"
              "#check Rosetta.DocumentSession.new\n"
              "#check Rosetta.DocumentSession.syncOverlay\n"
+             "#check Rosetta.DocumentSession.overlayUri?\n"
              "#check Rosetta.DocumentSession.analyze\n"
+             "#check Rosetta.DocumentSession.captureExcerpt\n"
              "#check Rosetta.DocumentSession.release\n"
              "#check Rosetta.Client.withDocumentSession\n"
              "#check Rosetta.ActiveAnalysis\n"

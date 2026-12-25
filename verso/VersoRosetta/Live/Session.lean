@@ -6,6 +6,7 @@ Author: Emilio J. Gallego Arias
 module
 
 public import Rosetta
+import Rosetta.FileUri
 public import Lean
 
 namespace VersoRosetta
@@ -101,6 +102,9 @@ initialize liveContextsExt : EnvExtension (Std.HashMap String RegisteredLiveCont
 initialize livePrefixExt : EnvExtension (Std.HashMap String LivePrefixState) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
+initialize liveSourceExcerptsExt : EnvExtension (Std.HashMap String SourceExcerptSnapshot) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
 structure ChainPartition where
   languageId : String
   provenance : String
@@ -131,10 +135,43 @@ deriving Inhabited
 
 def defaultLiveHoverTimeoutMs : Nat := 2000
 
+def maxCachedExcerpts : Nat := 256
+
+structure FileFingerprint where
+  path : System.FilePath
+  sec : Int
+  nsec : UInt32
+  byteSize : UInt64
+deriving BEq
+
+structure CachedExcerpt where
+  partition : ChainPartition
+  target : SourceTarget
+  snapshot : SourceSnapshot
+  fingerprint? : Option FileFingerprint
+
+def fileFingerprint? (uri : String) : BaseIO (Option FileFingerprint) := do
+  let some path := localFileUriPath? uri | return none
+  match ← path.metadata.toBaseIO with
+  | .ok m =>
+    if m.type == .file then
+      return some { path, sec := m.modified.sec, nsec := m.modified.nsec, byteSize := m.byteSize }
+    else return none
+  | .error _ => return none
+
+def fingerprintFresh (fp? : Option FileFingerprint) : BaseIO Bool := do
+  let some fp := fp? | return true
+  match ← fp.path.metadata.toBaseIO with
+  | .ok m =>
+    return m.type == .file &&
+      m.modified.sec == fp.sec && m.modified.nsec == fp.nsec && m.byteSize == fp.byteSize
+  | .error _ => return false
+
 structure LiveSessionState where
   registrationId : Nat
   session : DocumentSession
   chain? : Option LiveChain := none
+  excerpts : Std.HashMap String CachedExcerpt := {}
 
 structure SessionSlot where
   inUse : Std.Mutex Bool
@@ -442,7 +479,7 @@ def selectOrStartSession (slot : SessionSlot) (registrationId : Nat)
               return .cacheHit hit
           pure (some existing)
         else
-          pure (some { existing with registrationId, chain? := none })
+          pure (some { existing with registrationId, chain? := none, excerpts := {} })
       else
         pure none
     | none => pure none
@@ -507,7 +544,7 @@ def runAnalysisWithRecovery (slot : SessionSlot) (registrationId : Nat)
   | .error err =>
     let alive ← state.session.client.isAlive
     if alive && (err matches .staleDocument ..) then
-      let clearedState : LiveSessionState := { state with chain? := none }
+      let clearedState : LiveSessionState := { state with chain? := none, excerpts := {} }
       slot.activeRef.set none
       slot.stateRef.set (some clearedState)
       match ← clearedState.session.release.toBaseIO with
@@ -588,6 +625,202 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     | .error err => return .failed err none none
   return .failed (ClientError.protocol "unreachable live session loop") none none
 
+inductive LiveExcerptOutcome where
+  | ok (excerpt : SourceExcerptSnapshot) (languageId : String) (overlayReleased : Bool)
+  | latched
+  | profileRejected (msg : String)
+  | cancelled
+  | failed (err : ClientError) (failedCmd? : Option String) (languageId? : Option String)
+      (overlayReleased : Bool)
+
+private structure ExcerptError where
+  err : ClientError
+  failedCmd? : Option String := none
+  overlayReleased : Bool := false
+
+private def ExcerptError.ofPost (e : PostAdmissionError) (overlayReleased : Bool := false) :
+    ExcerptError :=
+  { err := e.err, failedCmd? := e.failedCmd?, overlayReleased }
+
+private def ExcerptError.ofClient (err : ClientError) (overlayReleased : Bool := false) :
+    ExcerptError :=
+  { err, overlayReleased }
+
+private def captureExcerptOnce (slot : SessionSlot) (state : LiveSessionState)
+    (profile : ContextProfile) (excerpt : SourceExcerptRequest) (runOptions : AnalysisOptions) :
+    EIO ExcerptError (SourceExcerptSnapshot × LiveSessionState × Bool) := do
+  let hadOverlay ← (← state.session.overlayUri?).isSome |> pure
+  match ← (state.session.captureExcerpt profile excerpt runOptions).toBaseIO with
+  | .ok captured =>
+    let released := hadOverlay && (← state.session.overlayUri?).isNone
+    if released then
+      slot.activeRef.set none
+      let updated := { state with chain? := none }
+      slot.stateRef.set (some updated)
+      return (captured, updated, true)
+    return (captured, state, false)
+  | .error err =>
+    let released := hadOverlay && (← state.session.overlayUri?).isNone
+    if released then
+      slot.activeRef.set none
+      slot.stateRef.set (some { state with chain? := none })
+    throw (ExcerptError.ofClient err released)
+
+private def recoverExcerptTransportFailure (slot : SessionSlot) (registrationId : Nat)
+    (state : LiveSessionState) (profile : ContextProfile) (excerpt : SourceExcerptRequest)
+    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
+    (cancel? : Option Std.CancellationToken) (err : ClientError) (hadOverlay : Bool) :
+    EIO ExcerptError (SourceExcerptSnapshot × LiveSessionState × Bool) := do
+  (closeSlotState slot state (some err)).adapt (ExcerptError.ofClient · hadOverlay)
+  unless isTransportRestartError err || (err matches .staleDocument ..) do
+    throw (ExcerptError.ofClient err hadOverlay)
+  checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op) hadOverlay) coreCancels
+  let restarted ← (startFreshState registrationId profile cancel?).adapt (ExcerptError.ofPost · hadOverlay)
+  slot.stateRef.set (some restarted)
+  match ← (captureExcerptOnce slot restarted profile excerpt runOptions).toBaseIO with
+  | .ok (captured, activeState, _) => return (captured, activeState, hadOverlay)
+  | .error retryErr =>
+    if !(← restarted.session.client.isAlive) then
+      (closeSlotState slot restarted (some retryErr.err)).adapt (ExcerptError.ofClient · hadOverlay)
+    throw { retryErr with overlayReleased := hadOverlay || retryErr.overlayReleased }
+
+private def runExcerptWithRecovery (slot : SessionSlot) (registrationId : Nat)
+    (state : LiveSessionState) (profile : ContextProfile) (excerpt : SourceExcerptRequest)
+    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
+    (cancel? : Option Std.CancellationToken) :
+    EIO ExcerptError (SourceExcerptSnapshot × LiveSessionState × Bool) := do
+  let hadOverlay ← (← state.session.overlayUri?).isSome |> pure
+  match ← (captureExcerptOnce slot state profile excerpt runOptions).toBaseIO with
+  | .ok res => return res
+  | .error firstErr =>
+    let err := firstErr.err
+    let released := hadOverlay || firstErr.overlayReleased
+    let alive ← state.session.client.isAlive
+    if alive && (err matches .staleDocument ..) then
+      let clearedState : LiveSessionState := { state with chain? := none, excerpts := {} }
+      slot.activeRef.set none
+      slot.stateRef.set (some clearedState)
+      match ← clearedState.session.release.toBaseIO with
+      | .ok () | .error (.staleDocument ..) => pure ()
+      | .error relErr =>
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
+          return ← recoverExcerptTransportFailure slot registrationId clearedState profile excerpt
+            runOptions coreCancels cancel? relErr released
+        throw (ExcerptError.ofClient relErr released)
+      checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op) released) coreCancels
+      match ← (captureExcerptOnce slot clearedState profile excerpt runOptions).toBaseIO with
+      | .ok (captured, activeState, _) => return (captured, activeState, released)
+      | .error retryErr =>
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr.err then
+          return ← recoverExcerptTransportFailure slot registrationId clearedState profile excerpt
+            runOptions coreCancels cancel? retryErr.err released
+        throw { retryErr with overlayReleased := released || retryErr.overlayReleased }
+    else if !alive || isTransportRestartError err then
+      recoverExcerptTransportFailure slot registrationId state profile excerpt
+        runOptions coreCancels cancel? err released
+    else
+      throw firstErr
+
+def analyzeLiveExcerpt (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (excerpt : SourceExcerptRequest)
+    (coreCancels : Array IO.CancelToken)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) :
+    BaseIO LiveExcerptOutcome := do
+  let options := registered.config.options
+  repeat
+    if ← isAnyCancelled coreCancels then
+      return .cancelled
+    let slot ← getOrCreateSlot context
+    let outcome ← (withSlotLock slot coreCancels do
+      if ← slot.retired.get then
+        return none
+      checkCancelled ClientError.cancelled coreCancels
+      EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
+      let profile ← registered.config.profile
+      checkCancelled ClientError.cancelled coreCancels
+      unless profile.key == context do
+        throw <| ClientError.invalidInput
+          s!"live profile key '{profile.key}' does not match registered context '{context}'"
+      if let some checkProfile := checkProfile? then
+        match checkProfile profile with
+        | .ok () => checkCancelled ClientError.cancelled coreCancels
+        | .error msg =>
+          checkCancelled ClientError.cancelled coreCancels
+          return some (.profileRejected msg)
+      checkCancelled ClientError.cancelled coreCancels
+      let languageChanged := prevState.languageId?.any (· != profile.languageId)
+      if prevState.startupFailed && !languageChanged then
+        return some .latched
+      let partition : ChainPartition := {
+        languageId := profile.languageId
+        provenance := profile.provenance.compress }
+      let cacheKey := (toJson excerpt.target).compress
+      let postAdmission : EIO ExcerptError (SourceExcerptSnapshot × Bool) := do
+        let existing? ← slot.stateRef.get
+        let reusable? ← match existing? with
+          | some existing =>
+            let matchesCfg ← (existing.session.client.matchesConfig profile.client).adapt ExcerptError.ofClient
+            if (← existing.session.client.isAlive) && matchesCfg then
+              if existing.registrationId == registered.registrationId then
+                checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op)) coreCancels
+                if let some cached := existing.excerpts[cacheKey]? then
+                  if cached.partition == partition && cached.target == excerpt.target then
+                    if ← fingerprintFresh cached.fingerprint? then
+                      let hit : SourceExcerptSnapshot := {
+                        key := excerpt.key, context := excerpt.context
+                        target := excerpt.target, snapshot := cached.snapshot }
+                      return (hit, false)
+                pure (some existing)
+              else
+                pure (some { existing with
+                  registrationId := registered.registrationId, chain? := none, excerpts := {} })
+            else
+              pure none
+          | none => pure none
+        checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op)) coreCancels
+        let cancel? ← bridgeCoreCancels coreCancels
+        let (state, restartedHadOverlay) ← match reusable? with
+          | some state => pure (state, false)
+          | none =>
+            let prevHadOverlay ← match existing? with
+              | some existing =>
+                let had ← (← existing.session.overlayUri?).isSome |> pure
+                checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op) had) coreCancels
+                (closeSlotState slot existing).adapt (ExcerptError.ofClient · had)
+                pure had
+              | none => pure false
+            checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op) prevHadOverlay) coreCancels
+            let fresh ← (startFreshState registered.registrationId profile cancel?).adapt
+              (ExcerptError.ofPost · prevHadOverlay)
+            pure (fresh, prevHadOverlay)
+        slot.stateRef.set (some state)
+        let runOptions := options.toAnalysisOptions cancel?
+        let (captured, activeState, released) ←
+          runExcerptWithRecovery slot registered.registrationId state profile excerpt
+            runOptions coreCancels cancel?
+        let totalReleased := restartedHadOverlay || released
+        checkCancelled (fun op => ExcerptError.ofClient (ClientError.cancelled op) totalReleased) coreCancels
+        let fingerprint? ← fileFingerprint? captured.snapshot.uri
+        let baseExcerpts :=
+          if activeState.excerpts.size ≥ maxCachedExcerpts && !activeState.excerpts.contains cacheKey then
+            {}
+          else activeState.excerpts
+        let entry : CachedExcerpt := {
+          partition, target := excerpt.target, snapshot := captured.snapshot, fingerprint? }
+        slot.stateRef.set (some { activeState with excerpts := baseExcerpts.insert cacheKey entry })
+        return (captured, totalReleased)
+      match ← postAdmission.toBaseIO with
+      | .ok (captured, released) => return some (.ok captured profile.languageId released)
+      | .error { err := .cancelled _, .. } => return some .cancelled
+      | .error { err, failedCmd?, overlayReleased } =>
+        return some (.failed err failedCmd? (some profile.languageId) overlayReleased)).toBaseIO
+    match outcome with
+    | .ok (some result) => return result
+    | .ok none => continue
+    | .error (.cancelled _) => return .cancelled
+    | .error err => return .failed err none none false
+  return .failed (ClientError.protocol "unreachable live excerpt loop") none none false
+
 end SessionPrivate
 
 public section
@@ -605,11 +838,29 @@ def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
   modifyEnv fun env =>
     let env := SessionPrivate.liveContextsExt.setState env <|
       (SessionPrivate.liveContextsExt.getState env).insert context { registrationId, config }
+    let excerpts := SessionPrivate.liveSourceExcerptsExt.getState env
+    let env :=
+      if excerpts.isEmpty then env
+      else SessionPrivate.liveSourceExcerptsExt.setState env <|
+        excerpts.filter fun _ entry => entry.context != context
     match (SessionPrivate.livePrefixExt.getState env)[context]? with
     | some st =>
       SessionPrivate.livePrefixExt.setState env <| (SessionPrivate.livePrefixExt.getState env).insert context
         { st with registrationId, analysisId? := none, startupFailed := false }
     | none => env
+
+/-- Look up the most recent live `SourceExcerptSnapshot` captured for `key` in
+`env` during editor elaboration (non-persistent; never written to `.olean`
+files). Intended for read-only editor and Infoview consumers (such as widget
+previews) that degrade safely when live mode is off or no snapshot is
+available yet. -/
+def liveSourceExcerpt? (env : Environment) (key : String) : Option SourceExcerptSnapshot :=
+  (SessionPrivate.liveSourceExcerptsExt.getState env)[key]?
+
+/-- Look up the most recent live `SourceSnapshot` captured for `key` in `env`
+during editor elaboration (non-persistent; never written to `.olean` files). -/
+def liveSourceSnapshot? (env : Environment) (key : String) : Option SourceSnapshot :=
+  (liveSourceExcerpt? env key).map (·.snapshot)
 
 /-- Convenience wrapper over `registerLiveContext` for prover profiles:
 passes `context` to `mkProfile` lazily so the context key is written only once. -/
@@ -659,6 +910,12 @@ def liveSessionCacheSize (context : String) : BaseIO Nat := do
   let some slot ← SessionPrivate.getSlot? context | return 0
   let some state ← slot.stateRef.get | return 0
   return state.chain?.map SessionPrivate.LiveChain.cachedSnapshotCount |>.getD 0
+
+/-- Read-only test probe returning the current cached source-excerpt count for `context`. -/
+def liveSessionExcerptCacheSize (context : String) : BaseIO Nat := do
+  let some slot ← SessionPrivate.getSlot? context | return 0
+  let some state ← slot.stateRef.get | return 0
+  return state.excerpts.size
 
 /-- Read-only test probe returning the `AnalysisId` of the published `ActiveOverlay`, if any. -/
 def liveActiveAnalysisId? (context : String) : BaseIO (Option Nat) := do
