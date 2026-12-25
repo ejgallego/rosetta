@@ -232,8 +232,168 @@ private def clangdProfileChecks (server : String) : EIO ClientError Unit := do
             "clangd did not compose distinct indexed reference wrappers in a fresh overlay"
       check ((← allocated.get) == 2) "analysis did not allocate a fresh overlay exactly once per run"
 
+open ProverProfiles in
+private def profileSpecChecks : EIO ClientError Unit := do
+  IO.FS.withTempDir fun dir => do
+    let sub := dir / "proj"
+    IO.FS.createDir sub
+    let realSub ← IO.FS.realPath sub
+    -- 1. Context-keyed object JSON across all 5 built-in provers + ToJson/FromJson round-trip.
+    let objJsonStr := "{
+      \"rust\": {
+        \"kind\": \"rust\",
+        \"root\": \"proj\",
+        \"document\": \"src/lib.rs\",
+        \"env\": { \"RUST_LOG\": \"warn\", \"DROP_ME\": null },
+        \"configuration\": { \"rust-analyzer\": { \"check\": false } },
+        \"timeoutMs\": 45000,
+        \"closeTimeoutMs\": 1200,
+        \"provenance\": { \"owner\": \"test\" }
+      },
+      \"rocq\": {
+        \"kind\": \"rocq\",
+        \"root\": \"proj\",
+        \"document\": \"Probe.v\"
+      },
+      \"c-demo\": {
+        \"kind\": \"clangd\",
+        \"root\": \"proj\",
+        \"document\": \"demo.c\",
+        \"languageId\": \"c\",
+        \"compileCommandsDir\": \"build\",
+        \"backgroundIndex\": true,
+        \"preamble\": \"#include <stdint.h>\"
+      },
+      \"lean\": {
+        \"kind\": \"lean4\",
+        \"root\": \"proj\",
+        \"document\": \"_Live.lean\",
+        \"preamble\": \"open Nat\"
+      },
+      \"isabelle-terms\": {
+        \"kind\": \"isabelle\",
+        \"root\": \"proj\",
+        \"executable\": \"./fake-isabelle\",
+        \"logic\": \"HOL-Analysis\",
+        \"sessionDirectories\": [\"sessions\"],
+        \"imports\": [\"HOL-Analysis.Analysis\"],
+        \"termReferences\": true,
+        \"noBuild\": false,
+        \"closeTimeoutMs\": 8000
+      }
+    }"
+    let parsedJson ← EIO.ofExcept <| (Json.parse objJsonStr).mapError ClientError.invalidInput
+    let specs ← EIO.ofExcept <| (parseProfileSpecs parsedJson).mapError ClientError.invalidInput
+    check (specs.size == 5) s!"expected 5 parsed specs, got {specs.size}"
+    for spec in specs do
+      let rt ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) (toJson spec)).mapError ClientError.invalidInput
+      check (rt == spec) s!"ProfileSpec JSON round-trip mismatch for {spec.context}"
+    let cfgFile := dir / "rosetta-profiles.json"
+    IO.FS.writeFile cfgFile (toJson specs).pretty
+    let profiles ← loadProfilesFromFile cfgFile
+    check (profiles.size == 5) s!"expected 5 loaded profiles, got {profiles.size}"
+    let byKey (k : String) : Option ContextProfile := profiles.find? (·.key == k)
+    check ((byKey "rust").any fun p =>
+        p.languageId == "rust" && p.client.command == "rust-analyzer" &&
+        p.client.root == realSub && p.client.timeoutMs == 45000 &&
+        p.client.closeTimeoutMs == 1200 && p.provenance == Json.mkObj [("owner", toJson "test")] &&
+        p.client.env.contains ("RUST_LOG", some "warn") && p.client.env.contains ("DROP_ME", none))
+      "loaded rust profile mismatch"
+    check ((byKey "rocq").any fun p =>
+        p.languageId == "coq" && p.client.command == "coq-lsp" && p.client.root == realSub)
+      "loaded rocq profile mismatch"
+    check ((byKey "c-demo").any fun p =>
+        p.languageId == "c" && p.client.command == "clangd" &&
+        p.client.args.contains "--background-index" &&
+        p.client.args.contains s!"--compile-commands-dir={realSub / "build"}")
+      "loaded clangd profile mismatch"
+    check ((byKey "lean").any fun p =>
+        p.languageId == "lean4" && p.client.command == "lean" &&
+        p.client.args == #["--server"] && p.client.root == realSub)
+      "loaded lean profile mismatch"
+    let realDir ← IO.FS.realPath dir
+    check ((byKey "isabelle-terms").any fun p =>
+        p.languageId == "isabelle" &&
+        p.client.command == (realDir / "./fake-isabelle").toString &&
+        p.client.closeTimeoutMs == 8000 &&
+        p.client.args.contains "HOL-Analysis" && !p.client.args.contains "-n" &&
+        p.referenceEnvelope 0 == ("term \\<open>", "\\<close>"))
+      "loaded isabelle-terms profile mismatch"
+    -- Custom Lean command with omitted args does not inject `--server`; explicit args are preserved.
+    let customLeanNoArgsJson ← EIO.ofExcept <| (Json.parse "{\"context\": \"l-wrap\", \"kind\": \"lean\", \"root\": \"proj\", \"command\": \"my-lean-wrapper\"}").mapError ClientError.invalidInput
+    let customLeanNoArgsSpec ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) customLeanNoArgsJson).mapError ClientError.invalidInput
+    let customLeanNoArgs ← customLeanNoArgsSpec.toProfile (some dir)
+    check (customLeanNoArgs.client.command == "my-lean-wrapper" && customLeanNoArgs.client.args.isEmpty)
+      "custom lean command without args unexpectedly injected default args"
+    let customLeanJson ← EIO.ofExcept <| (Json.parse "{\"context\": \"l2\", \"kind\": \"lean\", \"root\": \"proj\", \"command\": \"lake\", \"args\": [\"serve\"]}").mapError ClientError.invalidInput
+    let customLeanSpec ← EIO.ofExcept <| (fromJson? (α := ProfileSpec) customLeanJson).mapError ClientError.invalidInput
+    let customLean ← customLeanSpec.toProfile (some dir)
+    check (customLean.client.command == "lake" && customLean.client.args == #["serve"])
+      "custom lean command/args mismatch"
+    -- Relative baseDir? resolves relative executable paths against IO.currentDir, not nested root.
+    let relBase : System.FilePath ← do
+      let cwd ← IO.FS.realPath (← IO.currentDir)
+      let rec dropCommon : List String → List String → List String × List String
+        | a :: as, b :: bs => if a == b then dropCommon as bs else (a :: as, b :: bs)
+        | as, bs => (as, bs)
+      let (remCwd, remDir) := dropCommon cwd.components dir.components
+      let parts := remCwd.map (fun _ => "..") ++ remDir
+      pure <| match parts with
+        | [] => System.FilePath.mk "."
+        | p :: ps => ps.foldl (fun acc seg => acc / System.FilePath.mk seg) (System.FilePath.mk p)
+    check (!relBase.isAbsolute) s!"expected relative baseDir for test, got: {relBase}"
+    let relSpec : ProfileSpec := {
+      context := "rel-lean", kind := .lean, root := "nested/proj"
+      command? := some "./bin/mock-lsp" }
+    IO.FS.createDirAll (dir / "nested" / "proj")
+    let relProfile ← relSpec.toProfile (some relBase)
+    let expectedCmd := ((← IO.currentDir) / relBase / "./bin/mock-lsp").toString
+    check ((System.FilePath.mk relProfile.client.command).isAbsolute &&
+        relProfile.client.command == expectedCmd)
+      s!"relative baseDir? did not produce absolute executable path: {relProfile.client.command}"
+    -- 2. Strict rejection of unknown fields, mismatched fields, NULs, invalid imports, duplicates, missing roots.
+    for (label, badJson) in #[
+        ("unknown field", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"typo\": 1}"),
+        ("isabelle field on rust", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"logic\": \"HOL\"}"),
+        ("document on isabelle", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"document\": \"A.thy\"}"),
+        ("missing document on rust", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\"}"),
+        ("both command and executable", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"command\": \"a\", \"executable\": \"b\"}"),
+        ("unknown kind", "{\"context\": \"x\", \"kind\": \"agda\", \"root\": \"proj\"}"),
+        ("bad env value", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"env\": {\"K\": 42}}"),
+        ("NUL in config key", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"configuration\": {\"a\\u0000b\": true}}"),
+        ("NUL in preamble", "{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\", \"preamble\": \"open\\u0000Nat\"}"),
+        ("empty isabelle imports", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"imports\": []}"),
+        ("quoted isabelle import", "{\"context\": \"i\", \"kind\": \"isabelle\", \"root\": \"proj\", \"imports\": [\"Bad\\\"Name\"]}"),
+        ("mismatched map key", "{\"a\": {\"context\": \"b\", \"kind\": \"lean\", \"root\": \"proj\"}}"),
+        ("duplicate contexts", "[{\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}, {\"context\": \"l\", \"kind\": \"lean\", \"root\": \"proj\"}]")] do
+      let parsed ← EIO.ofExcept <| (Json.parse badJson).mapError ClientError.invalidInput
+      let res := if badJson.startsWith "[" || label == "mismatched map key" then
+          parseProfileSpecs parsed |>.map (fun _ => ())
+        else
+          fromJson? (α := ProfileSpec) parsed |>.map (fun _ => ())
+      check (res matches .error _) s!"ProfileSpec accepted invalid JSON ({label})"
+    -- Direct constructor values also run shared ProfileSpec.validate during toProfile.
+    for (label, badSpec) in #[
+        ("blank command", ({ context := "l", kind := .lean, root := "proj", command? := some "  " } : ProfileSpec)),
+        ("NUL command", ({ context := "l", kind := .lean, root := "proj", command? := some "a\x00b" } : ProfileSpec)),
+        ("invalid env key", ({ context := "l", kind := .lean, root := "proj", env := #[("A=B", some "1")] } : ProfileSpec)),
+        ("duplicate env key", ({ context := "l", kind := .lean, root := "proj", env := #[("A", some "1"), ("A", some "2")] } : ProfileSpec)),
+        ("duplicate config key", ({ context := "l", kind := .lean, root := "proj", configuration := #[("s", toJson true), ("s", toJson false)] } : ProfileSpec)),
+        ("NUL preamble", ({ context := "l", kind := .lean, root := "proj", preamble := "a\x00b" } : ProfileSpec)),
+        ("lean with clangd languageId", ({ context := "l", kind := .lean, root := "proj", languageId? := some "cpp" } : ProfileSpec)),
+        ("lean with clangd compileCommandsDir", ({ context := "l", kind := .lean, root := "proj", compileCommandsDir? := some "build" } : ProfileSpec)),
+        ("lean with clangd backgroundIndex", ({ context := "l", kind := .lean, root := "proj", backgroundIndex := true } : ProfileSpec)),
+        ("lean with isabelle logic", ({ context := "l", kind := .lean, root := "proj", logic := "ZF" } : ProfileSpec)),
+        ("lean with isabelle imports", ({ context := "l", kind := .lean, root := "proj", imports := #["Complex_Main"] } : ProfileSpec)),
+        ("lean with isabelle noBuild=false", ({ context := "l", kind := .lean, root := "proj", noBuild := false } : ProfileSpec)),
+        ("rust with preamble", ({ context := "r", kind := .rust, root := "proj", document? := some "a.rs", preamble := "use std::fmt;" } : ProfileSpec)),
+        ("missing root", ({ context := "l", kind := .lean, root := "does-not-exist" } : ProfileSpec))] do
+      check (← failsWith (badSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
+        s!"ProfileSpec.toProfile accepted invalid direct spec ({label})"
+
 public def run (server : String) : EIO ClientError Unit := do
   profileChecks
+  profileSpecChecks
   directProfileChecks server
   clangdProfileChecks server
 
