@@ -331,19 +331,26 @@ private def profileSpecChecks : EIO ClientError Unit := do
     check (customLean.client.command == "lake" && customLean.client.args == #["serve"])
       "custom lean command/args mismatch"
     -- Relative baseDir? resolves relative executable paths against IO.currentDir, not nested root.
+    let relBase : System.FilePath ← do
+      let cwd ← IO.FS.realPath (← IO.currentDir)
+      let rec dropCommon : List String → List String → List String × List String
+        | a :: as, b :: bs => if a == b then dropCommon as bs else (a :: as, b :: bs)
+        | as, bs => (as, bs)
+      let (remCwd, remDir) := dropCommon cwd.components dir.components
+      let parts := remCwd.map (fun _ => "..") ++ remDir
+      pure <| match parts with
+        | [] => System.FilePath.mk "."
+        | p :: ps => ps.foldl (fun acc seg => acc / System.FilePath.mk seg) (System.FilePath.mk p)
+    check (!relBase.isAbsolute) s!"expected relative baseDir for test, got: {relBase}"
     let relSpec : ProfileSpec := {
       context := "rel-lean", kind := .lean, root := "nested/proj"
       command? := some "./bin/mock-lsp" }
-    let nestedRoot := (← IO.currentDir) / ".rosetta-rel-base-test"
-    try
-      IO.FS.createDirAll (nestedRoot / "nested" / "proj")
-      let relProfile ← relSpec.toProfile (some ".rosetta-rel-base-test")
-      let expectedCmd := ((← IO.currentDir) / ".rosetta-rel-base-test" / "./bin/mock-lsp").toString
-      check ((System.FilePath.mk relProfile.client.command).isAbsolute &&
-          relProfile.client.command == expectedCmd)
-        s!"relative baseDir? did not produce absolute executable path: {relProfile.client.command}"
-    finally
-      discard <| (IO.FS.removeDirAll nestedRoot).toBaseIO
+    IO.FS.createDirAll (dir / "nested" / "proj")
+    let relProfile ← relSpec.toProfile (some relBase)
+    let expectedCmd := ((← IO.currentDir) / relBase / "./bin/mock-lsp").toString
+    check ((System.FilePath.mk relProfile.client.command).isAbsolute &&
+        relProfile.client.command == expectedCmd)
+      s!"relative baseDir? did not produce absolute executable path: {relProfile.client.command}"
     -- 2. Strict rejection of unknown fields, mismatched fields, NULs, invalid imports, duplicates, missing roots.
     for (label, badJson) in #[
         ("unknown field", "{\"context\": \"r\", \"kind\": \"rust\", \"root\": \"proj\", \"document\": \"a.rs\", \"typo\": 1}"),
@@ -370,7 +377,16 @@ private def profileSpecChecks : EIO ClientError Unit := do
         ("blank command", ({ context := "l", kind := .lean, root := "proj", command? := some "  " } : ProfileSpec)),
         ("NUL command", ({ context := "l", kind := .lean, root := "proj", command? := some "a\x00b" } : ProfileSpec)),
         ("invalid env key", ({ context := "l", kind := .lean, root := "proj", env := #[("A=B", some "1")] } : ProfileSpec)),
+        ("duplicate env key", ({ context := "l", kind := .lean, root := "proj", env := #[("A", some "1"), ("A", some "2")] } : ProfileSpec)),
+        ("duplicate config key", ({ context := "l", kind := .lean, root := "proj", configuration := #[("s", toJson true), ("s", toJson false)] } : ProfileSpec)),
         ("NUL preamble", ({ context := "l", kind := .lean, root := "proj", preamble := "a\x00b" } : ProfileSpec)),
+        ("lean with clangd languageId", ({ context := "l", kind := .lean, root := "proj", languageId? := some "cpp" } : ProfileSpec)),
+        ("lean with clangd compileCommandsDir", ({ context := "l", kind := .lean, root := "proj", compileCommandsDir? := some "build" } : ProfileSpec)),
+        ("lean with clangd backgroundIndex", ({ context := "l", kind := .lean, root := "proj", backgroundIndex := true } : ProfileSpec)),
+        ("lean with isabelle logic", ({ context := "l", kind := .lean, root := "proj", logic := "ZF" } : ProfileSpec)),
+        ("lean with isabelle imports", ({ context := "l", kind := .lean, root := "proj", imports := #["Complex_Main"] } : ProfileSpec)),
+        ("lean with isabelle noBuild=false", ({ context := "l", kind := .lean, root := "proj", noBuild := false } : ProfileSpec)),
+        ("rust with preamble", ({ context := "r", kind := .rust, root := "proj", document? := some "a.rs", preamble := "use std::fmt;" } : ProfileSpec)),
         ("missing root", ({ context := "l", kind := .lean, root := "does-not-exist" } : ProfileSpec))] do
       check (← failsWith (badSpec.toProfile (some dir)) (fun err => err matches .invalidInput _))
         s!"ProfileSpec.toProfile accepted invalid direct spec ({label})"

@@ -169,8 +169,8 @@ private def parseInitOptionsField (obj : Json) : Except String Json := do
   | .ok _ => throw "field 'initializationOptions' must be a JSON object or null"
 
 /-- Validate a `ProfileSpec` independently of JSON parsing, rejecting empty/NUL
-strings, invalid environment or configuration keys, disallowed prover fields, and
-malformed Isabelle imports. -/
+strings, duplicate or invalid environment/configuration keys, disallowed
+prover-specific fields, and malformed Isabelle imports. -/
 def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
   let _ ← checkNonEmptyNoNul "context" spec.context.trimAscii.toString
   let _ ← checkNonEmptyNoNul "root" spec.root.toString
@@ -182,9 +182,13 @@ def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
     for arg in args do
       if arg.contains '\x00' then
         throw s!"Rosetta profile '{spec.context}' argument must not contain NUL"
+  let mut seenEnv : Std.HashSet String := {}
   for (k, v?) in spec.env do
     if k.isEmpty || k.contains '\x00' || k.contains '=' then
       throw s!"invalid environment variable name '{k}'"
+    if seenEnv.contains k then
+      throw s!"duplicate environment variable '{k}' in Rosetta profile '{spec.context}'"
+    seenEnv := seenEnv.insert k
     if let some v := v? then
       if v.contains '\x00' then
         throw s!"environment variable '{k}' value must not contain NUL"
@@ -196,9 +200,13 @@ def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
   else
     unless spec.initializationOptions == .null || spec.initializationOptions.getObj?.isOk do
       throw "field 'initializationOptions' must be a JSON object or null"
+    let mut seenCfg : Std.HashSet String := {}
     for (k, _) in spec.configuration do
       if k.isEmpty || k.contains '\x00' then
         throw "configuration section key must be non-empty without NUL"
+      if seenCfg.contains k then
+        throw s!"duplicate configuration section '{k}' in Rosetta profile '{spec.context}'"
+      seenCfg := seenCfg.insert k
   if let some doc := spec.document? then
     let _ ← checkNonEmptyNoNul "document" doc.toString
   match spec.kind with
@@ -210,11 +218,19 @@ def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
     if spec.document?.isSome then
       throw s!"unsupported field 'document' for Rosetta 'isabelle' profile '{spec.context}'"
   if let some lang := spec.languageId? then
+    if spec.kind != .clangd then
+      throw s!"unsupported field 'languageId' for Rosetta '{spec.kind}' profile '{spec.context}'"
     let _ ← checkNonEmptyNoNul "languageId" lang
-    if spec.kind == .clangd && !(#["c", "cpp", "objective-c", "objective-cpp"].contains lang) then
+    if !(#["c", "cpp", "objective-c", "objective-cpp"].contains lang) then
       throw s!"unsupported clangd language ID: {lang}"
   if let some dir := spec.compileCommandsDir? then
+    if spec.kind != .clangd then
+      throw s!"unsupported field 'compileCommandsDir' for Rosetta '{spec.kind}' profile '{spec.context}'"
     let _ ← checkNonEmptyNoNul "compileCommandsDir" dir.toString
+  if spec.backgroundIndex && spec.kind != .clangd then
+    throw s!"unsupported field 'backgroundIndex' for Rosetta '{spec.kind}' profile '{spec.context}'"
+  if !spec.preamble.isEmpty && spec.kind != .clangd && spec.kind != .lean then
+    throw s!"unsupported field 'preamble' for Rosetta '{spec.kind}' profile '{spec.context}'"
   if spec.preamble.contains '\x00' then
     throw s!"Rosetta profile '{spec.context}' preamble must not contain NUL"
   if spec.kind == .isabelle then
@@ -224,6 +240,17 @@ def ProfileSpec.validate (spec : ProfileSpec) : Except String Unit := do
     unless !spec.imports.isEmpty && spec.imports.all (fun name =>
         !name.isEmpty && name.toList.all (fun c => c >= ' ' && c != '"' && c != '\\')) do
       throw "expected nonempty Isabelle import names without quotes or backslashes"
+  else
+    unless spec.logic == "HOL" do
+      throw s!"unsupported field 'logic' for Rosetta '{spec.kind}' profile '{spec.context}'"
+    unless spec.sessionDirectories.isEmpty do
+      throw s!"unsupported field 'sessionDirectories' for Rosetta '{spec.kind}' profile '{spec.context}'"
+    unless spec.imports == #["Main"] do
+      throw s!"unsupported field 'imports' for Rosetta '{spec.kind}' profile '{spec.context}'"
+    if spec.termReferences then
+      throw s!"unsupported field 'termReferences' for Rosetta '{spec.kind}' profile '{spec.context}'"
+    unless spec.noBuild do
+      throw s!"unsupported field 'noBuild' for Rosetta '{spec.kind}' profile '{spec.context}'"
 
 private def parseProfileSpecWithContext (defaultContext? : Option String) (json : Json) :
     Except String ProfileSpec := do
