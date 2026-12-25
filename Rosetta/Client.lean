@@ -437,6 +437,10 @@ structure DocumentSession where
 def DocumentSession.new (client : Client) : BaseIO DocumentSession := do
   return { client, ownedRef := ← IO.mkRef none }
 
+/-- Return the URI of the warm overlay currently held by this session, if any. -/
+def DocumentSession.overlayUri? (session : DocumentSession) : BaseIO (Option String) := do
+  return (← session.ownedRef.get).map (·.uri)
+
 private def DocumentSession.releaseImpl (session : DocumentSession) (allowRetry : Bool) :
     EIO ClientError Unit := do
   let some existing ← session.ownedRef.get | return ()
