@@ -63,6 +63,10 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   pairs the read-only versioned `Document` handle with the composed `Projection`
   (exposing `ActiveAnalysis.hover requestKey position` via
   `Projection.projectPosition?`, never `OwnedDocument` mutation ownership).
+  `DocumentSession.captureExcerpt profile excerpt options` captures a single
+  `SourceExcerptRequest` against the session's warm `Client`, releasing the
+  session's held overlay (`DocumentSession.overlayUri?`) only if it would
+  collide with the target or definition-probe URI (including symlink aliases).
   `DocumentSession.release` closes the overlay without closing `Client`,
   retaining the owned overlay only across retryable `ClientError.queueFull`
   errors and clearing it on success or any other error (including
@@ -385,8 +389,19 @@ hovers and diagnostics use the display heuristic.
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
-    `.error msg`). Transactional directive expanders can wrap body elaboration
-    in `withDeferredLiveProjections (action : m (Option α))` (requiring
+    `.error msg`). For `Block.lspSource` / `SourceExcerptRequest` directives,
+    call `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex?
+    checkProfile? addHover` (which captures via
+    `DocumentSession.captureExcerpt`, caches workspace-relative `.file` /
+    `.fileLines` snapshots in the warm session with canonical-path and
+    `(mtime, byteSize)` freshness checks while re-querying server-resolved
+    `.symbol` / `.definition` targets directly against the warm session,
+    records captured `SourceExcerptSnapshot`s in a non-persistent `EnvExtension`
+    readable via `liveSourceExcerpt? env key` / `liveSourceSnapshot? env key`
+    for read-only Infoview widgets, and projects sanitized diagnostics and an
+    optional excerpt hover preview via `projectSourceSnapshotToEditor`).
+    Transactional directive expanders can wrap body elaboration in
+    `withDeferredLiveProjections (action : m (Option α))` (requiring
     `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are
     enabled) so nested `lspCode`, `lspRef`, and custom
     `projectLivePendingRequest` calls skip unregistered contexts, capture the

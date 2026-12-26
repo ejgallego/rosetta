@@ -437,18 +437,32 @@ private def resolveWorkspaceExcerptUri (client : Client) (relPath : String) :
   | .error err => throw <| ClientError.io err
   return (System.Uri.pathToUri canonical : String)
 
-private def captureExcerpt (client : Client) (profile : ContextProfile)
-    (excerpt : SourceExcerptRequest) (options : AnalysisOptions) :
+private def captureExcerptImpl (client : Client) (profile : ContextProfile)
+    (excerpt : SourceExcerptRequest) (options : AnalysisOptions)
+    (beforeOpenUri? : Option (String → EIO ClientError Bool) := none) :
     EIO ClientError SourceExcerptSnapshot := do
   options.checkCancelled
   EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
   let collect := profile.collectDiagnostics
+  let prepareUri (uri : String) : EIO ClientError Bool := do
+    options.checkCancelled
+    match beforeOpenUri? with
+    | some beforeOpen => beforeOpen uri
+    | none => pure false
   let snapshot ← match excerpt.target with
     | .symbol name container? =>
-      let (_, snap) ← snapshotSymbol client profile.languageId name container? options (some collect)
-      pure snap
+      let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
+      let symbol ← client.lookupSymbol name container? timeoutMs options.cancel?
+      let symbol ← if ← prepareUri symbol.uri then do
+          options.checkCancelled
+          client.lookupSymbol name container? timeoutMs options.cancel?
+        else pure symbol
+      options.checkCancelled
+      snapshotLocation client profile.languageId symbol options (some collect)
     | .file relPath range? =>
       let uri ← resolveWorkspaceExcerptUri client relPath
+      discard <| prepareUri uri
+      options.checkCancelled
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled
         let evidence ← collect doc options.cancel?
@@ -457,6 +471,8 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
         | none => snapshotDocument doc options (some evidence)
     | .fileLines relPath startLine endLine =>
       let uri ← resolveWorkspaceExcerptUri client relPath
+      discard <| prepareUri uri
+      options.checkCancelled
       client.withSourceDocument uri profile.languageId fun doc => do
         options.checkCancelled
         let docIndex := SourceIndex.ofString (← doc.text)
@@ -475,32 +491,43 @@ private def captureExcerpt (client : Client) (profile : ContextProfile)
       let probeReq : Request := {
         key := "__rosetta_def_probe__", context := profile.key, kind := .reference
         text := reference, origins := #[⟨"", 0, 0⟩] }
-      let prepared ← prepareContext profile #[probeReq]
-      let some (position, _) := prepared.placements[0]?.bind (·.reference?)
-        | throw <| ClientError.protocol "internal error: missing definition probe placement"
-      let path := if prepared.document.isAbsolute then prepared.document
-        else client.config.root / prepared.document
-      let probeUri := (System.Uri.pathToUri path : String)
-      let target ← client.withDocument probeUri profile.languageId prepared.projection.text fun doc => do
+      let resolveDefinition : EIO ClientError DefinitionTarget := do
         options.checkCancelled
-        discard <| prepared.collectDiagnostics doc options.cancel?
-        let caps ← client.capabilities
-        unless supports caps "definitionProvider" do
-          throw <| ClientError.unsupported "textDocument/definition"
-        let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
-        let targets ← doc.definitions position timeoutMs options.cancel?
-        let #[target] := targets
-          | throw <| ClientError.invalidInput
-              s!"expected unique definition for '{reference}', got {targets.size}"
-        let isOverlaySelf ← if sameDocumentUri target.uri doc.uri then
-            pure true
-          else do
-            let targetDoc? ← client.document? target.uri
-            pure (targetDoc?.any fun d => d.uri == doc.uri && d.version == doc.version)
-        if isOverlaySelf then
-          throw <| ClientError.invalidInput
-            s!"definition for '{reference}' resolved to analysis overlay"
-        return target
+        let prepared ← prepareContext profile #[probeReq]
+        options.checkCancelled
+        let some (position, _) := prepared.placements[0]?.bind (·.reference?)
+          | throw <| ClientError.protocol "internal error: missing definition probe placement"
+        let path := if prepared.document.isAbsolute then prepared.document
+          else client.config.root / prepared.document
+        let probeUri := (System.Uri.pathToUri path : String)
+        discard <| prepareUri probeUri
+        options.checkCancelled
+        client.withDocument probeUri profile.languageId prepared.projection.text fun doc => do
+          options.checkCancelled
+          discard <| prepared.collectDiagnostics doc options.cancel?
+          let caps ← client.capabilities
+          unless supports caps "definitionProvider" do
+            throw <| ClientError.unsupported "textDocument/definition"
+          let timeoutMs := options.requestTimeoutMs?.getD client.config.timeoutMs
+          let targets ← doc.definitions position timeoutMs options.cancel?
+          let #[target] := targets
+            | throw <| ClientError.invalidInput
+                s!"expected unique definition for '{reference}', got {targets.size}"
+          let isOverlaySelf ← if sameDocumentUri target.uri doc.uri then
+              pure true
+            else do
+              let targetDoc? ← client.document? target.uri
+              pure (targetDoc?.any fun d => d.uri == doc.uri && d.version == doc.version)
+          if isOverlaySelf then
+            throw <| ClientError.invalidInput
+              s!"definition for '{reference}' resolved to analysis overlay"
+          return target
+      let target ← resolveDefinition
+      let target ← if ← prepareUri target.uri then do
+          options.checkCancelled
+          resolveDefinition
+        else pure target
+      options.checkCancelled
       client.withSourceDocument target.uri profile.languageId fun doc => do
         options.checkCancelled
         let docIndex := SourceIndex.ofString (← doc.text)
@@ -560,7 +587,7 @@ private def runContextPlan (client : Client) (plan : ContextPlan) (options : Ana
         provenance := plan.profile.provenance, generatedDiagnostics := #[] })
   let mut captured := Array.mkEmpty plan.excerpts.size
   for excerpt in plan.excerpts do
-    captured := captured.push (← captureExcerpt client plan.profile excerpt options)
+    captured := captured.push (← captureExcerptImpl client plan.profile excerpt options)
   return (snapshots, observation, captured)
 
 private def checkedBundle (bundle : Bundle) (options : AnalysisOptions) : EIO ClientError Bundle := do
@@ -660,6 +687,36 @@ def DocumentSession.analyze (session : DocumentSession) (profile : ContextProfil
   let (snapshots, observation) ← analyzePreparedDocument session.client document prepared options focusKey?
   let bundle ← checkedBundle { requests := snapshots, contexts := #[observation] } options
   return (bundle, some { document, projection })
+
+/-- Capture one `SourceExcerptRequest` using this session's warm `Client`.
+Validates the profile configuration, context key, and target before touching the
+server, releases the session's held overlay only if it would collide with the
+target or definition-probe URI (including symlink aliases), and returns the
+validated `SourceExcerptSnapshot`. -/
+def DocumentSession.captureExcerpt (session : DocumentSession) (profile : ContextProfile)
+    (excerpt : SourceExcerptRequest) (options : AnalysisOptions := {}) :
+    EIO ClientError SourceExcerptSnapshot := do
+  options.checkCancelled
+  unless ← session.client.matchesConfig profile.client do
+    throw <| ClientError.invalidInput "analysis profile does not match the initialized client configuration"
+  unless excerpt.context == profile.key do
+    throw <| ClientError.invalidInput "source excerpt must match the session profile context"
+  EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
+  validateExcerptsForProfile profile #[excerpt]
+  let releaseIfColliding (uri : String) : EIO ClientError Bool := do
+    options.checkCancelled
+    if let some openUri ← session.overlayUri? then
+      let aliasesOpen ← if sameDocumentUri uri openUri then
+          pure true
+        else do
+          let openDoc? ← session.client.document? uri
+          pure (openDoc?.any (·.uri == openUri))
+      if aliasesOpen then
+        options.checkCancelled
+        session.release
+        return true
+    return false
+  captureExcerptImpl session.client profile excerpt options (beforeOpenUri? := some releaseIfColliding)
 
 private def runAnalysis (profiles : Array ContextProfile) (requests : Array Request)
     (options : AnalysisOptions) (excerpts : Array SourceExcerptRequest) (sharedSession : Bool) :
