@@ -467,7 +467,8 @@ while True:
         elif query == "Needle" and options.get("overlayAwareSymbol"):
             target_uri = options["overlayAwareSymbol"]
             target_path = Path(unquote(urlsplit(target_uri).path))
-            src_text = documents.get(target_uri)
+            active_docs = analysis_peer.documents if analysis_peer is not None else documents
+            src_text = active_docs.get(target_uri)
             if src_text is None:
                 src_text = target_path.read_text(encoding="utf-8")
             matches = []
@@ -578,7 +579,7 @@ while True:
                 diagnostics(document["uri"], document["version"] - 1, "stale diagnostic")
                 diagnostics(document["uri"], document["version"], prover + " diagnostic")
             continue
-        if mode in ("incremental", "scope") or options.get("overlayAwareSymbol"):
+        if mode in ("incremental", "scope"):
             assert document["uri"] not in documents
             documents[document["uri"]] = document["text"]
         if mode == "isabelle":
@@ -606,7 +607,7 @@ while True:
             documents[uri] = text
         diagnostics(document["uri"], 1, "stale after edit")
         diagnostics(document["uri"], document["version"], "current warning")
-    elif method == "textDocument/didClose" and (mode in ("incremental", "scope") or options.get("overlayAwareSymbol")):
+    elif method == "textDocument/didClose" and mode in ("incremental", "scope"):
         del documents[params["textDocument"]["uri"]]
     elif method == "test/scope-state":
         reply(request_id, {"pid": os.getpid(), "documents": documents})

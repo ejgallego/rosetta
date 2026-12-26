@@ -238,9 +238,11 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
 registered for `excerpt.context`, capture `excerpt` against the persistent warm
-Rosetta session (reusing a cached snapshot when the external source file's
-timestamp and size are unchanged), record the captured `SourceExcerptSnapshot`
-in `env` for read-only editor/Infoview consumers (`liveSourceExcerpt?` /
+Rosetta session (reusing a cached snapshot for workspace-relative `.file` /
+`.fileLines` targets when the canonical file path, timestamp, and size are
+unchanged; server-resolved `.symbol` / `.definition` targets always re-query
+the warm session), record the captured `SourceExcerptSnapshot` in `env` for
+read-only editor/Infoview consumers (`liveSourceExcerpt?` /
 `liveSourceSnapshot?`), and project its sanitized diagnostics and optional
 excerpt hover preview onto `fallbackRef`. Inside `withDeferredLiveProjections`,
 enqueues the excerpt in authored order alongside `projectLiveRequest` calls and

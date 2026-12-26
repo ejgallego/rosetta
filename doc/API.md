@@ -392,8 +392,10 @@ hovers and diagnostics use the display heuristic.
     `.error msg`). For `Block.lspSource` / `SourceExcerptRequest` directives,
     call `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex?
     checkProfile? addHover` (which captures via
-    `DocumentSession.captureExcerpt`, caches per-target snapshots in the warm
-    session with automatic local-file `(mtime, byteSize)` freshness checks,
+    `DocumentSession.captureExcerpt`, caches workspace-relative `.file` /
+    `.fileLines` snapshots in the warm session with canonical-path and
+    `(mtime, byteSize)` freshness checks while re-querying server-resolved
+    `.symbol` / `.definition` targets directly against the warm session,
     records captured `SourceExcerptSnapshot`s in a non-persistent `EnvExtension`
     readable via `liveSourceExcerpt? env key` / `liveSourceSnapshot? env key`
     for read-only Infoview widgets, and projects sanitized diagnostics and an

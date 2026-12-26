@@ -1293,6 +1293,44 @@ run_cmd do
           (← symCollects.get) == 2 do
         Lean.throwError m!"retargeted symlink returned stale cached excerpt (collects={← symCollects.get}, text={repr ((VersoRosetta.liveSourceSnapshot? stSym2.env symEx.key).map (·.text))})"
 
+      -- (i1b) Server-resolved `.definition` targets are NOT cached across disk edits or retargeted symlinks.
+      let defScopeMock ← IO.FS.realPath "../tests/lsp/mock_server.py"
+      let defLink := exDir / "def_link.mock"
+      let defFileA := exDir / "def_a.mock"
+      let defFileB := exDir / "def_b.mock"
+      IO.FS.writeFile defFileA "Needle\n"
+      IO.FS.writeFile defFileB "Needle := new\n"
+      let lnDefA ← IO.Process.output { cmd := "ln", args := #["-sf", defFileA.toString, defLink.toString] }
+      unless lnDefA.exitCode == 0 do Lean.throwError "failed to create def symlink A"
+      let defLinkUri := (System.Uri.pathToUri defLink : String)
+      let defTargets := Lean.Json.mkObj [
+        ("Needle", Lean.toJson #[Lean.Json.mkObj [
+          ("uri", Lean.toJson defLinkUri),
+          ("range", Lean.toJson ({ start := ⟨0, 0⟩, «end» := ⟨0, 6⟩ } : Lean.Lsp.Range))]])]
+      let mkDefProf : EIO Rosetta.ClientError Rosetta.ContextProfile := pure {
+        key := "ex-def-uncached", languageId := "mock"
+        client := {
+          command := "python3", args := #[defScopeMock.toString], root := exDir
+          initializationOptions := Lean.Json.mkObj [
+            ("mode", Lean.toJson "analysis"), ("definitionTargets", defTargets)] }
+        overlay := Rosetta.AnalysisOverlay.static "probe_def.mock"
+        collectDiagnostics := fun _ _ => pure { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
+      let defEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-def-k", context := "ex-def-uncached", target := .definition "Needle" 0 }
+      let stDefReg ← runExCmd env none do
+        VersoRosetta.registerLiveContext "ex-def-uncached" { profile := mkDefProf }
+      let stDef1 ← runExCmd stDefReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt defEx spanStx
+      unless (VersoRosetta.liveSourceSnapshot? stDef1.env defEx.key).any (·.text == "Needle") &&
+          (← VersoRosetta.Internal.liveSessionExcerptCacheSize "ex-def-uncached") == 0 do
+        Lean.throwError "expected uncached .definition capture 'Needle'"
+      let lnDefB ← IO.Process.output { cmd := "ln", args := #["-sf", defFileB.toString, defLink.toString] }
+      unless lnDefB.exitCode == 0 do Lean.throwError "failed to retarget def symlink B"
+      let stDef2 ← runExCmd stDef1.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt defEx spanStx
+      unless (VersoRosetta.liveSourceSnapshot? stDef2.env defEx.key).any (·.text == "Needle := new") do
+        Lean.throwError m!"retargeted .definition returned stale excerpt: {repr ((VersoRosetta.liveSourceSnapshot? stDef2.env defEx.key).map (·.text))}"
+
       -- (i2) File modified OR deleted during collectDiagnostics must never poison the cache.
       let raceFile := exDir / "race.mock"
       let delRaceFile := exDir / "del_race.mock"
@@ -1338,6 +1376,7 @@ run_cmd do
       IO.FS.writeFile satFile "sat ok\n"
       let satOnce ← IO.mkRef true
       let satWrites ← IO.mkRef (#[] : Array (Task (Except Rosetta.ClientError Lean.Json)))
+      let resumeTaskRef ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
       let mkSatProf : EIO Rosetta.ClientError Rosetta.ContextProfile := do
         return {
           key := "ex-sat", languageId := "mock"
@@ -1345,7 +1384,7 @@ run_cmd do
             command := "python3", args := #[scopeMock.toString], root := exDir
             initializationOptions := Lean.Json.mkObj [("mode", Lean.toJson "scope")]
             retainedNotificationMethods := #["test/scope-write-started"]
-            maxQueuedMessages := 1, timeoutMs := 600, closeTimeoutMs := 2000 }
+            maxQueuedMessages := 1, timeoutMs := 400, closeTimeoutMs := 3000 }
           overlay := Rosetta.AnalysisOverlay.static "sat.mock"
           collectDiagnostics := fun doc _ => do
             if ← satOnce.get then
@@ -1358,18 +1397,20 @@ run_cmd do
               let f2 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
               satWrites.set #[blocked, f1, f2]
               discard <| IO.waitAny [f1, f2]
+              -- Resume peer after scoped close timeout (400ms) has expired, before session closeTimeoutMs (3000ms).
+              let rt ← IO.asTask (prio := .dedicated) do
+                IO.sleep 900
+                IO.FS.writeFile (exDir / "resume") ""
+              resumeTaskRef.set (some rt)
             return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
       let satEx : Rosetta.SourceExcerptRequest := {
         key := "ex-sat-k", context := "ex-sat", target := .fileLines "sat.mock" 1 1 }
       let stSatReg ← runExCmd env none do
         VersoRosetta.registerLiveContext "ex-sat" { profile := mkSatProf }
-      -- Let the writer resume slightly after the scoped close timeout expires (~900ms).
-      let resumeTask ← IO.asTask (prio := .dedicated) do
-        IO.sleep 900
-        IO.FS.writeFile (exDir / "resume") ""
       let stSat1 ← runExCmd stSatReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt satEx spanStx
-      discard <| IO.wait resumeTask
+      if let some rt ← resumeTaskRef.get then
+        discard <| IO.wait rt
       for t in ← satWrites.get do
         discard <| IO.wait t
       let sat1Msgs ← stSat1.messages.toList.mapM (·.data.toString)
@@ -1409,7 +1450,7 @@ run_cmd do
           crHoversWith.size == 1 && crHoversWithout.size == 1 do
         Lean.throwError m!"projectSourceSnapshotToEditor bare-CR boundary mismatch (with={stCrWith.messages.toList.length}/{crHoversWith.size}, without={stCrWithout.messages.toList.length}/{crHoversWithout.size})"
 
-      for ctxName in #["ex-retarget", "ex-race", "ex-sat"] do
+      for ctxName in #["ex-retarget", "ex-def-uncached", "ex-race", "ex-sat"] do
         let rep? ← VersoRosetta.closeLiveSession ctxName
         unless rep?.all (·.complete) do
           Lean.throwError m!"session {ctxName} did not close cleanly"
