@@ -17,8 +17,8 @@ promised between revisions.
 
 The bridge references the core through `..`, so both packages share one source
 checkout. Core-only consumers do not fetch Verso. Neither package depends on
-Blueprint. Both packages use Lean v4.37.0-rc2. The bridge pins the matching
-Verso release.
+Blueprint. Both packages use Lean v4.37.1. The bridge pins the matching
+Verso v4.37.0 release.
 
 ## Build and test
 
