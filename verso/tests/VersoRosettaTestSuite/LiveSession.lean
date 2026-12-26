@@ -1384,7 +1384,7 @@ run_cmd do
             command := "python3", args := #[scopeMock.toString], root := exDir
             initializationOptions := Lean.Json.mkObj [("mode", Lean.toJson "scope")]
             retainedNotificationMethods := #["test/scope-write-started"]
-            maxQueuedMessages := 1, timeoutMs := 400, closeTimeoutMs := 3000 }
+            maxQueuedMessages := 3, timeoutMs := 2000, closeTimeoutMs := 5000 }
           overlay := Rosetta.AnalysisOverlay.static "sat.mock"
           collectDiagnostics := fun doc _ => do
             if ← satOnce.get then
@@ -1393,13 +1393,16 @@ run_cmd do
               let payload := String.ofList (List.replicate (2 * 1024 * 1024) 'x')
               let blocked ← EIO.asTask (doc.client.request "test/scope-ping" (Lean.toJson payload) 15000) .dedicated
               discard <| doc.client.waitForNotification "test/scope-write-started" (fun _ => true) 5000
+              -- 3 fillers saturate `maxQueuedMessages := 3`; the 4th guarantees `.queueFull`.
               let f1 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
               let f2 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
-              satWrites.set #[blocked, f1, f2]
-              discard <| IO.waitAny [f1, f2]
-              -- Resume peer after scoped close timeout (400ms) has expired, before session closeTimeoutMs (3000ms).
+              let f3 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
+              let f4 ← EIO.asTask (doc.client.request "test/scope-ping" Lean.Json.null 15000) .dedicated
+              satWrites.set #[blocked, f1, f2, f3, f4]
+              discard <| IO.waitAny [f1, f2, f3, f4]
+              -- Resume peer after scoped close timeout (2000ms) has expired, before session closeTimeoutMs (5000ms).
               let rt ← IO.asTask (prio := .dedicated) do
-                IO.sleep 900
+                IO.sleep 3000
                 IO.FS.writeFile (exDir / "resume") ""
               resumeTaskRef.set (some rt)
             return { coverage := "mock", diagnostics := #[], tokens? := some .unsupported } }
