@@ -248,11 +248,19 @@ private def sanitizationChecks : IO Unit := do
     queries := #[{
       range := extent
       hover := .ok (some ⟨"markdown", "defined in `/home/alice/proj/sample.rs:1`"⟩)
-      definitions := .failed "lookup failed in file:///home/alice/proj/sample.rs" }] }
+      definitions := .failed "lookup failed in file:///home/alice/proj/sample.rs" }]
+    holes := .ok #[{
+      kind := .stub, range := extent, label := "todo!"
+      detail := "stub at /home/alice/proj/sample.rs:1" }] }
+  check (sourceContentHash "a\r\nb\n" == Rosetta.contentHash "a\nb\n")
+    "sourceContentHash diverged from Rosetta.contentHash"
   let cleaned := sanitizeSourceSnapshot source
   check (cleaned.uri == source.uri) "sanitizeSourceSnapshot should preserve structured URI"
   check (cleaned.tokens matches .failed "failed at sample.rs:1") "sanitizeSourceSnapshot missed token failure"
   check (cleaned.diagnostics[0]?.any (·.message == "error in sample.rs:1:2")) "sanitizeSourceSnapshot missed diagnostic"
+  check (match cleaned.holes with
+    | .ok #[h] => h.kind == .stub && h.label == "todo!" && h.detail == "stub at sample.rs:1"
+    | _ => false) "sanitizeSourceSnapshot missed observed hole detail"
   check (cleaned.queries[0]?.any fun q => match q.hover, q.definitions with
     | .ok (some h), .failed defErr => h.format == "plaintext" && h.text == "defined in sample.rs:1" && defErr == "lookup failed in sample.rs"
     | _, _ => false) "sanitizeSourceSnapshot missed query hover or definition error"

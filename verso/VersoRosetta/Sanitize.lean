@@ -135,20 +135,25 @@ private def sanitizeQuery (query : QuerySnapshot) : QuerySnapshot :=
     hover := sanitizeOutcome (·.map sanitizeHover) query.hover
     definitions := sanitizeOutcome id query.definitions }
 
+private def sanitizeHole (hole : ObservedHole) : ObservedHole :=
+  { hole with detail := sanitizeDiagnosticText hole.detail }
+
 /-- Shorten paths in messages and convert Markdown hovers to visible plaintext.
 Preserve request identity and structured locations. -/
 public def sanitizeSnapshot (snapshot : RequestSnapshot) : RequestSnapshot :=
   { snapshot with
     tokens := sanitizeOutcome id snapshot.tokens
     diagnostics := snapshot.diagnostics.map sanitizeDiagnostic
-    queries := snapshot.queries.map sanitizeQuery }
+    queries := snapshot.queries.map sanitizeQuery
+    holes := sanitizeOutcome (·.map sanitizeHole) snapshot.holes }
 
 /-- Apply the same display policy to a source snapshot, retaining its source and URI. -/
 public def sanitizeSourceSnapshot (snapshot : SourceSnapshot) : SourceSnapshot :=
   { snapshot with
     tokens := sanitizeOutcome id snapshot.tokens
     diagnostics := snapshot.diagnostics.map sanitizeDiagnostic
-    queries := snapshot.queries.map sanitizeQuery }
+    queries := snapshot.queries.map sanitizeQuery
+    holes := sanitizeOutcome (·.map sanitizeHole) snapshot.holes }
 
 /-- Shorten paths in coverage text and generated diagnostics, including related messages. -/
 public def sanitizeContextObservation (context : ContextObservation) : ContextObservation :=

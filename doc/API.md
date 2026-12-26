@@ -250,9 +250,18 @@ Lean 4's `module` system:
 
 - **Portable bundles**: Bundle revision 3 stores `RequestSnapshot` records
   (`key`, `context`, `kind`, `text`, `languageId`, `tokens`, `diagnostics`,
-  `queries`) with no authored `origins`, projecting diagnostics (including
-  Lean's `fullRange?` when representable inside one request) and clamping
-  oversized line columns. `SourceRange` shares an immutable `SourceIndex` across
+  `queries`, and optional `holes : Outcome (Array ObservedHole)`) with no
+  authored `origins`, projecting diagnostics (including Lean's `fullRange?` when
+  representable inside one request) and clamping oversized line columns.
+  `Rosetta.contentHash` (`RequestSnapshot.contentHash`,
+  `SourceSnapshot.contentHash`, shared with `VersoRosetta.sourceContentHash`)
+  computes the canonical 64-bit lowercase hex digest over CRLF-normalized text
+  for staleness/change detection. `holes` (`HoleKind`: `.proofHole`,
+  `.assumption`, `.stub`; `.unsupported` omitted in JSON and restored on parse;
+  checked via `hasObservedHoles`) records prover-observed hole evidence
+  separately from generic LSP diagnostics (`.ok #[]` reports that the profile's
+  hole observer found no holes, not a kernel proof certificate).
+  `SourceRange` shares an immutable `SourceIndex` across
   slices (`CR`, `LF`, `CRLF` each count as one line break). Validate/serialize
   with `Bundle.validate`, `Bundle.parseJson`, `Bundle.toJsonString`, and match
   live requests via `RequestSnapshot.matchesRequest` / `Bundle.find`.
@@ -444,6 +453,26 @@ Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
   `$/lean/fileProgress`, rejects bare CR, waits on
   `textDocument/waitForDiagnostics`, wraps references in `#check …`, and queries
   the final identifier of dot-qualified names.
+- **Completeness / hole observers (`RosettaProverProfiles.Holes`)**:
+  Built-in profiles populate `DiagnosticEvidence.holes` (projected onto each
+  `RequestSnapshot` and `SourceSnapshot`) with prover-observed evidence:
+  - `observeLeanHoles`: Lean 4 `sorry`/`admit` (`.proofHole`) and `axiom`
+    (`.assumption`), skipping comments/strings/`«…»`, augmented by
+    `"declaration uses 'sorry'"` diagnostics (catching macro-expanded `sorry`).
+  - `observeCoqHoles`: Rocq `Admitted`/`admit` (`.proofHole`) and global
+    `Axiom`/`Parameter`/`Conjecture` declarations (`.assumption`, excluding
+    section-local `Variable`/`Hypothesis`), skipping nested `(* … *)` comments
+    and strings.
+  - `observeIsabelleHoles` / `observeIsabellePideHoles`: Isabelle PIDE
+    `text_improper` (`sorry`/`oops`, `.proofHole`) on verified scratch theories
+    (falling back to `.failed` on trailer timeout) or lexical scanning on source
+    `.thy` excerpts, plus `axiomatization` (`.assumption`), skipping comments,
+    cartouches (`\<open>…\<close>`, `‹…›`), symbol escapes, and quoted inner
+    syntax.
+  - `observeRustHoles`: Rust `todo!`/`unimplemented!` (`.stub`), skipping `//`
+    and nested `/* … */` comments, normal/raw/byte/C strings, and char literals
+    without misclassifying lifetimes.
+  - `clangd` leaves `holes := .unsupported`.
 - **Declarative JSON profile loader (`RosettaProverProfiles.Spec`)**:
   `ProverKind` (`rust`, `coq`/`rocq`, `clangd`, `lean`/`lean4`, `isabelle`),
   `ProfileSpec` (`ToJson`/`FromJson`, strictly rejecting unknown or

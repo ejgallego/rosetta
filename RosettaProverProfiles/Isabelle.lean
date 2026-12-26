@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 module
 public import RosettaProverProfiles.Common
+public import RosettaProverProfiles.Holes
 import Rosetta.FileUri
 import all RosettaProverProfiles.Common
 public section
@@ -137,7 +138,8 @@ private def isabelleSourceEvidence (doc : Document) : EIO ClientError Diagnostic
     coverage := "Isabelle source theory without generated analysis trailer (decorations unverified)"
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson false)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
-    tokens? := some .unsupported }
+    tokens? := some .unsupported
+    holes := .ok (observeIsabelleHoles text) }
 
 private def isabelleScratchEvidence (doc : Document) (expectedUri theory : String) (timeoutMs : Nat)
     (cancel? : Option Std.CancellationToken) : EIO ClientError DiagnosticEvidence := do
@@ -150,15 +152,23 @@ private def isabelleScratchEvidence (doc : Document) (expectedUri theory : Strin
     return ← isabelleSourceEvidence doc
   let start := source.text.utf8ByteSize - trailer.utf8ByteSize + "term \"".utf8ByteSize
   let stop := start + (isabelleMarker theory).utf8ByteSize
-  let (complete, tokens) ← try
+  let (complete, tokens, holes) ← try
     let state ← waitForIsabelle doc source start stop timeoutMs cancel?
     let spans ← EIO.ofExcept <| (isabelleSpans source state).mapError ClientError.protocol
-    pure (true, Outcome.ok spans)
+    let mut improperRanges : Array Lsp.Range := #[]
+    for item in state["text_improper"]?.getD #[] do
+      let r ← EIO.ofExcept <| (decorationRange item).mapError ClientError.protocol
+      unless (source.byteRange? r).isSome do
+        throw (.protocol "invalid Isabelle decoration range")
+      improperRanges := improperRanges.push r
+    let observed := observeIsabellePideHoles source improperRanges
+    pure (true, Outcome.ok spans, Outcome.ok observed)
   catch
     | error@(.deadline _) =>
       -- A header or parser error can prevent execution of the trailer.
       if (← doc.diagnostics).any (fun snapshot => !snapshot.diagnostics.isEmpty) then
-        pure (false, Outcome.failed "Isabelle did not reach the analysis trailer")
+        pure (false, Outcome.failed "Isabelle did not reach the analysis trailer",
+          Outcome.failed "Isabelle did not reach the analysis trailer")
       else throw error
     | error => throw error
   return {
@@ -166,7 +176,8 @@ private def isabelleScratchEvidence (doc : Document) (expectedUri theory : Strin
       else "Isabelle diagnostics before the analysis trailer"
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson complete)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
-    tokens? := some tokens }
+    tokens? := some tokens
+    holes }
 
 private def isabelleOverlay (root : System.FilePath) (imports : String) (readinessTimeoutMs : Nat) :
     EIO ClientError AnalysisOverlay := do
