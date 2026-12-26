@@ -355,6 +355,10 @@ private def sourceExcerptChecks (server : String) : EIO ClientError Unit := do
           key := "synth-needle", context := "symctx", kind := .code, text := "Needle\nWRONG\n"
           origins := #[⟨"a.lean", 0, 0⟩, ⟨"a.lean", 1, 0⟩, ⟨"a.lean", 2, 0⟩] }
         discard <| session.analyze symProfile #[synthReq] { maxQueriesPerCodeBlock := 0 }
+        -- Confirm the mock actually serves line 0 from the open synthetic overlay before release.
+        let initialSym ← client.lookupSymbol "Needle" none 5000
+        check (initialSym.range == range 0 0 0 6)
+          s!"expected pre-release workspace/symbol to see synthetic overlay line 0, got: {repr initialSym.range}"
         let captured ← session.captureExcerpt symProfile
           { key := "sym-needle", context := "symctx", target := .symbol "Needle" none }
           { maxQueriesPerCodeBlock := 0 }

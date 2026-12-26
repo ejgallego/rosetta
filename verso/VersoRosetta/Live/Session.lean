@@ -174,32 +174,31 @@ def cachedExcerptFresh (root : System.FilePath) (target : SourceTarget)
   | .file relPath _ | .fileLines relPath _ _ =>
     let some currentPath ← resolveWorkspaceFile? root relPath | return false
     unless currentPath == cached.fingerprint.path do return false
-  | .symbol .. | .definition .. => pure ()
-  match ← fileFingerprintOfPath? cached.fingerprint.path with
-  | some current => return current == cached.fingerprint
-  | none => return false
+    match ← fileFingerprintOfPath? cached.fingerprint.path with
+    | some current => return current == cached.fingerprint
+    | none => return false
+  | .symbol .. | .definition .. => return false
 
-/-- Compute a verified `FileFingerprint` for `snapshot`, refusing to cache if
-the URI is non-local, a workspace target retargeted/escaped, the file changed
-between `beforeFp?` and capture completion, or the on-disk slice at
-`snapshot.range` no longer matches `snapshot.text`. -/
+/-- Compute a verified `FileFingerprint` for workspace-relative `.file` /
+`.fileLines` snapshots, refusing to cache server-resolved `.symbol` /
+`.definition` targets (which depend on workspace indexing), non-local URIs,
+retargeted/escaping symlinks, in-flight edits, or snapshots whose on-disk slice
+no longer matches `snapshot.text`. -/
 def verifiedExcerptFingerprint? (root : System.FilePath) (target : SourceTarget)
     (beforeFp? : Option FileFingerprint) (snapshot : SourceSnapshot) :
     BaseIO (Option FileFingerprint) := do
+  let relPath ← match target with
+    | .file relPath _ | .fileLines relPath _ _ => pure relPath
+    | .symbol .. | .definition .. => return none
+  let some beforeFp := beforeFp? | return none
   let some rawPath := localFileUriPath? snapshot.uri | return none
   let canonical ← match ← (IO.FS.realPath rawPath).toBaseIO with
     | .ok p => pure p
     | .error _ => return none
-  match target with
-  | .file relPath _ | .fileLines relPath _ _ =>
-    let some currentPath ← resolveWorkspaceFile? root relPath | return none
-    unless currentPath == canonical do return none
-    let some beforeFp := beforeFp? | return none
-    unless beforeFp.path == canonical do return none
-  | .symbol .. | .definition .. => pure ()
+  let some currentPath ← resolveWorkspaceFile? root relPath | return none
+  unless currentPath == canonical && beforeFp.path == canonical do return none
   let some fp1 ← fileFingerprintOfPath? canonical | return none
-  if let some beforeFp := beforeFp? then
-    unless beforeFp == fp1 do return none
+  unless beforeFp == fp1 do return none
   let diskText ← match ← (IO.FS.readFile canonical).toBaseIO with
     | .ok t => pure t
     | .error _ => return none
