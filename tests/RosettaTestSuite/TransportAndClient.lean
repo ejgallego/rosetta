@@ -592,6 +592,20 @@ private def mockChecks (server : String) : EIO ClientError Unit := do
     | _ => false
   let startupDetail := match startup with | .error error => toString error | .ok _ => "unexpected success"
   check startupTyped s!"process startup failure escaped the typed interface: {startupDetail}"
+  -- Configurable closeTimeoutMs controls shutdown/exit grace before forced kill.
+  let slowCloseOpts := Json.mkObj [("shutdownDelayMs", toJson (250 : Nat)), ("exitDelayMs", toJson (250 : Nat))]
+  let tightClose ← Client.start {
+    command := "python3", args := #[server], root := "."
+    initializationOptions := slowCloseOpts, closeTimeoutMs := 80 }
+  let tightReport ← tightClose.close
+  check (tightReport.reaped && tightReport.forced)
+    s!"tight closeTimeoutMs did not force-terminate slow server: {repr tightReport}"
+  let generousClose ← Client.start {
+    command := "python3", args := #[server], root := "."
+    initializationOptions := slowCloseOpts, closeTimeoutMs := 2000 }
+  let generousReport ← generousClose.close
+  check (generousReport.complete && !generousReport.forced && generousReport.reaped)
+    s!"generous closeTimeoutMs did not let slow server shut down cleanly: {repr generousReport}"
   cleanupFailureChecks server
   IO.println <| (Json.mkObj [("mock", "passed"), ("chattyDeadlineMs", toJson chattyElapsed),
     ("blockedWriteDeadlineMs", toJson blockedElapsed), ("activeWriteDeadlineMs", toJson activeElapsed),

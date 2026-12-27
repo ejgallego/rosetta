@@ -95,6 +95,8 @@ held_feature = None
 hover_override = None
 cancelled_requests = []
 mode = None
+shutdown_delay_ms = 0
+exit_delay_ms = 0
 config_overflow = False
 shutdown_seen = False
 source_uri = None
@@ -352,6 +354,8 @@ while True:
     if method == "initialize":
         options = params.get("initializationOptions") or {}
         mode = options.get("mode")
+        shutdown_delay_ms = int(options.get("shutdownDelayMs", 0))
+        exit_delay_ms = int(options.get("exitDelayMs", 0))
         config_overflow = bool(options.get("configOverflow", False))
         source_uri = options.get("sourceUri")
         target_uri = options.get("targetUri")
@@ -710,6 +714,8 @@ while True:
         sys.stderr.flush()
         sys.exit(7)
     elif method == "shutdown":
+        if shutdown_delay_ms > 0:
+            time.sleep(shutdown_delay_ms / 1000.0)
         if mode == "strict-shutdown":
             assert not shutdown_seen and "params" not in message and request_id is not None, message
             shutdown_seen = True
@@ -717,6 +723,8 @@ while True:
         if mode not in ("ignore-shutdown", "ignore-term"):
             reply(request_id, None)
     elif method == "exit":
+        if exit_delay_ms > 0:
+            time.sleep(exit_delay_ms / 1000.0)
         if mode == "strict-shutdown":
             assert shutdown_seen and "params" not in message and "id" not in message, message
             print("exit", file=sys.stderr, flush=True)

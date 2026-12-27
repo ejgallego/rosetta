@@ -27,6 +27,9 @@ public structure ClientConfig where
   Configure before startup to include notifications sent during initialization. -/
   retainedNotificationMethods : Array String := #[]
   timeoutMs : Nat := 5000
+  /-- Per-stage shutdown grace timeout in milliseconds used by `Client.close`
+  for LSP `shutdown`, child exit wait, and pipe drain. -/
+  closeTimeoutMs : Nat := 500
   maxQueuedMessages : Nat := 128
   maxQueuedBytes : Nat := 8 * 1024 * 1024
   maxPendingRequests : Nat := 128

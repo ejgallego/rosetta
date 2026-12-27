@@ -545,9 +545,10 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
     wakePending s
     set { s with pending := {}, documents := {} }
     return s.documents.toList.map (·.1)
+  let graceMs := client.config.closeTimeoutMs
   for uri in uris do
     discard <| (client.notifyCore "textDocument/didClose" (some (didCloseParams uri)) true).toBaseIO
-  discard <| (client.requestCore "shutdown" none 500 none none true).toBaseIO
+  discard <| (client.requestCore "shutdown" none graceMs none none true).toBaseIO
   discard <| (client.notifyCore "exit" none true).toBaseIO
   client.state.atomically do
     let s ← get
@@ -567,16 +568,16 @@ private def Client.closeCore (client : Client) : IO CloseReport := do
       pure (watchdogForced, watchdogErrors)
     else
       let (closeForced, closeErrors) ← forceTerminate client.child do
-        let leaderExited ← waitForChildExit client.child 500
+        let leaderExited ← waitForChildExit client.child graceMs
         pure !leaderExited
       pure (watchdogForced || closeForced, watchdogErrors ++ closeErrors)
   let mut errors := errors
-  let reaped ← match ← (waitForChildExit client.child 500).toBaseIO with
+  let reaped ← match ← (waitForChildExit client.child graceMs).toBaseIO with
     | .ok reaped => pure reaped
     | .error error =>
       errors := errors.push s!"could not confirm child exit: {error}"
       pure false
-  discard <| waitFor 500 client.pipesStopped
+  discard <| waitFor graceMs client.pipesStopped
   let workers ← client.workerStatus
   let watchdogSignaled ← client.state.atomically do return (← get).terminationSignaled
   let forced := forced || watchdogSignaled
