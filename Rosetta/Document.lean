@@ -80,6 +80,9 @@ structure SourceSnapshot where
   range : Lsp.Range
   text : String
   languageId : String
+  /-- A known document-wide limit on analysis, independent of slice diagnostics.
+  Older snapshots and collectors without a status omit it. -/
+  incompleteReason? : Option String := none
   tokens : Outcome (Array SemanticSpan)
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot
@@ -278,6 +281,9 @@ private def validateEvidence (sourceIndex : SourceIndex) (tokens : Outcome (Arra
 A standalone slice has no request keys for local targets. -/
 def SourceSnapshot.validate (snapshot : SourceSnapshot) : Except String Unit := do
   if snapshot.uri.isEmpty then throw "empty source snapshot URI"
+  if let some reason := snapshot.incompleteReason? then
+    if reason.trimAscii.isEmpty || reason.contains '\x00' then
+      throw "invalid source snapshot incompleteReason"
   if compare snapshot.range.start snapshot.range.end == .gt then throw "reversed source snapshot range"
   let sourceIndex := SourceIndex.ofString snapshot.text
   let start := snapshot.range.start

@@ -237,11 +237,13 @@ block_extension Block.lspSource (request : SourceExcerptRequest) via withHighlig
     | .ok (.pending _) => pure Verso.Output.TeX.empty
     | .ok (.analyzed _ snapshot _) =>
       let code := verbatimTeXBlock snapshot.text
-      let diagnostics ← if snapshot.diagnostics.isEmpty then pure Verso.Output.TeX.empty
-        else go (.para #[.text <| String.intercalate "\n" <|
-          snapshot.diagnostics.toList.map fun diagnostic =>
-            s!"{sanitizeDiagnosticText diagnostic.message} (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"])
-      return code ++ diagnostics
+      let messages := snapshot.diagnostics.toList.map fun diagnostic =>
+        s!"{sanitizeDiagnosticText diagnostic.message} (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"
+      let messages := match snapshot.incompleteReason? with
+        | some reason => s!"Analysis incomplete. {sanitizeDiagnosticText reason}" :: messages
+        | none => messages
+      if messages.isEmpty then return code
+      return code ++ (← go (.para #[.text (String.intercalate "\n" messages)]))
 
 section
 variable [Monad m] [MonadInfoTree m] [MonadResolveName m] [MonadEnv m] [MonadError m]

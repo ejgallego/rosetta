@@ -135,6 +135,7 @@ private def isabelleSourceEvidence (doc : Document) : EIO ClientError Diagnostic
   EIO.ofExcept <| (validateIsabelleSource text).mapError ClientError.invalidInput
   return {
     coverage := "Isabelle source theory without generated analysis trailer (decorations unverified)"
+    incompleteReason? := some "Isabelle readiness could not be verified for this source theory"
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson false)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some .unsupported }
@@ -164,6 +165,7 @@ private def isabelleScratchEvidence (doc : Document) (expectedUri theory : Strin
   return {
     coverage := if complete then "Isabelle PIDE through the generated trailer"
       else "Isabelle diagnostics before the analysis trailer"
+    incompleteReason? := if complete then none else some "Isabelle did not reach the analysis trailer"
     completion := Json.mkObj [("uri", toJson doc.uri), ("complete", toJson complete)]
     diagnostics := (← doc.diagnostics).map (·.diagnostics) |>.getD #[]
     tokens? := some tokens }

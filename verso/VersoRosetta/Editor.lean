@@ -62,8 +62,12 @@ private def toLeanSeverity : Option Lsp.DiagnosticSeverity → MessageSeverity
   | some .warning => .warning
   | some .information | some .hint | none => .information
 
-private def formatEditorDiagnostic (context : String) (diagnostic : Lsp.Diagnostic) : String :=
-  let base := s!"[rosetta:{context}] {sanitizeDiagnosticText diagnostic.message}"
+private def formatEditorDiagnostic (context : String) (diagnostic : Lsp.Diagnostic)
+    (location? : Option String := none) : String :=
+  let locPrefix := match location? with
+    | some loc => s!"{loc}: "
+    | none => ""
+  let base := s!"[rosetta:{context}] {locPrefix}{sanitizeDiagnosticText diagnostic.message}"
   let notes := match diagnostic.relatedInformation? with
     | none => []
     | some infos =>
@@ -73,6 +77,44 @@ private def formatEditorDiagnostic (context : String) (diagnostic : Lsp.Diagnost
         else some s!"Note: {msg}"
   if notes.isEmpty then base
   else base ++ "\n" ++ String.intercalate "\n" notes
+
+private def formatInlineCodeSpan (text : String) : String :=
+  let maxTicks := Id.run do
+    let mut best := 0
+    let mut cur := 0
+    for c in text do
+      if c == '`' then
+        cur := cur + 1
+        if cur > best then best := cur
+      else cur := 0
+    return best
+  let delim := String.ofList (List.replicate (maxTicks + 1) '`')
+  let needsSpace := text.isEmpty || text.startsWith "`" || text.endsWith "`" ||
+    (text.startsWith " " && text.endsWith " ")
+  if needsSpace then s!"{delim} {text} {delim}" else s!"{delim}{text}{delim}"
+
+private def truncateHoverExcerpt (text : String) (maxLines : Nat := 40) (maxBytes : Nat := 4096) : String := Id.run do
+  let normalized := text.replace "\r\n" "\n" |>.replace "\r" "\n"
+  let body := if normalized.endsWith "\n" then (normalized.dropEnd 1).copy else normalized
+  let mut p : String.Pos.Raw := 0
+  let mut lines := 1
+  while !p.atEnd body do
+    let nextP := p.next body
+    if nextP.byteIdx > maxBytes then
+      return String.Pos.Raw.extract body 0 p ++ "\n…"
+    if p.get body == '\n' then
+      if lines ≥ maxLines then
+        return String.Pos.Raw.extract body 0 p ++ "\n…"
+      lines := lines + 1
+    p := nextP
+  return body
+
+private def sourceSnapshotHoverMarkdown (context : String) (snapshot : SourceSnapshot) : String :=
+  let label := (formatUriLocation? snapshot.uri snapshot.range.start.line).getD context
+  let header := formatInlineCodeSpan label
+  let body := truncateHoverExcerpt snapshot.text
+  if body.trimAscii.isEmpty then header
+  else header ++ "\n\n" ++ Internal.formatFencedCodeBlock body
 
 private def syntheticSpanStx (startByte stopByte : Nat) : Syntax :=
   Syntax.atom (.synthetic ⟨startByte⟩ ⟨stopByte⟩ true) ""
@@ -185,13 +227,18 @@ private def lineUtf16Length (text : FileMap) (line : Nat) : Nat := Id.run do
     p := p.next text.source
   return utf16
 
-/-- Return `true` if a bare `'\r'` byte appears in `text` at or before `limitByte`. -/
-def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool := Id.run do
+/-- Return `true` if a bare `'\r'` byte appears in `text` before (or at, when
+`inclusive` is `true`) `limitByte`. -/
+private def hasCRInPrefix (text : String) (limitByte : Nat) (inclusive : Bool) : Bool := Id.run do
   let mut p : String.Pos.Raw := 0
-  while !p.atEnd text && p.byteIdx ≤ limitByte do
+  while !p.atEnd text && (if inclusive then p.byteIdx ≤ limitByte else p.byteIdx < limitByte) do
     if p.get text == '\r' then return true
     p := p.next text
   return false
+
+/-- Return `true` if a bare `'\r'` byte appears in `text` at or before `limitByte`. -/
+def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool :=
+  hasCRInPrefix text limitByte true
 
 /-- Resolve an exact authored LSP position to its UTF-8 byte offset in `text`,
 rejecting out-of-bounds lines, columns beyond the line's UTF-16 length, and
@@ -388,6 +435,58 @@ def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadEnv m] [MonadFil
         modifyEnv fun env =>
           let cur := editorSemanticTokensExt.getState env
           editorSemanticTokensExt.setState env (projectedTokens.foldl PersistentArray.push cur)
+
+/-- Default maximum number of individual diagnostics projected onto Lean's
+`MessageLog` per `projectSourceSnapshotToEditor` call before emitting an
+omitted-count summary message. -/
+def defaultMaxExcerptDiagnostics : Nat := 16
+
+-- Traverse in stable severity order without copying the diagnostics. The first
+-- entry past the limit determines the severity of the entire omitted suffix.
+private def logExcerptDiagnostics {m : Type → Type} [Monad m] [MonadLog m] [AddMessageContext m]
+    [MonadOptions m] [MonadFileMap m] [MonadLiftT BaseIO m]
+    (context : String) (snapshot : SourceSnapshot) (ref : Syntax) (limit : Nat) : m Unit := do
+  let mut shown := 0
+  for severity in [MessageSeverity.error, .warning, .information] do
+    for d in snapshot.diagnostics do
+      unless toLeanSeverity d.severity? == severity do continue
+      if shown == limit then
+        let summary := s!"[rosetta:{context}] ... and {snapshot.diagnostics.size - shown} more diagnostic(s) omitted"
+        return ← Lean.logAt ref (MessageData.ofFormat (.text summary)) severity
+      let loc? := formatUriLocation? snapshot.uri (snapshot.range.start.line + d.range.start.line)
+      let text := formatEditorDiagnostic context d loc?
+      Lean.logAt ref (MessageData.ofFormat (.text text)) severity
+      shown := shown + 1
+
+/-- Project a captured `SourceSnapshot`'s sanitized diagnostics (bounded to at
+most `maxDiagnostics` individual entries, prioritizing errors before warnings
+and informational messages stably within each severity, plus an omitted-count
+summary when truncated), any document-wide warning, and an optional excerpt hover onto Lean's
+`MessageLog` and Verso's `CustomHover` `InfoTree` at `fallbackRef`. Suppresses
+projection if `fallbackRef` lies at or after a surviving bare CR in
+`FileMap.source`. Pass a reusable `EditorSourceIndex` when projecting multiple
+directives in the same buffer to avoid rescanning `FileMap.source`. -/
+@[nospecialize]
+def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
+    [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
+    (context : String) (snapshot : SourceSnapshot) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex := none)
+    (addHover : Bool := true)
+    (maxDiagnostics : Nat := defaultMaxExcerptDiagnostics) : m Unit := do
+  let afterCR ← match sourceIndex? with
+    | some idx =>
+      let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD idx.index.text.utf8ByteSize
+      pure (isAfterCR idx.firstCR? fallbackStop)
+    | none =>
+      let fileMap ← getFileMap
+      let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD fileMap.source.utf8ByteSize
+      pure (hasCRInPrefix fileMap.source fallbackStop false)
+  if afterCR then return ()
+  if let some reason := snapshot.incompleteReason? then
+    Lean.logWarningAt fallbackRef s!"[rosetta:{context}] Analysis incomplete. {sanitizeDiagnosticText reason}"
+  logExcerptDiagnostics context snapshot fallbackRef maxDiagnostics
+  if addHover && fallbackRef.getRange?.isSome then
+    Verso.Hover.addCustomHover fallbackRef (.markdown (sourceSnapshotHoverMarkdown context snapshot))
 
 private def handleSemanticTokensFull (_ : Lsp.SemanticTokensParams)
     (prev : Server.LspResponse Lsp.SemanticTokens)

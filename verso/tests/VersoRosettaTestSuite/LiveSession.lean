@@ -1039,7 +1039,6 @@ run_cmd do
         discard <| VersoRosetta.closeLiveSession "overlay-cancel"
         unless (← prepRef.get) == 2 && analyzed.size == 1 && (docTextRes matches .ok _) do
           Lean.throwError m!"overlay-cancel iter {iter}: cancelled second overlay mutated warm document (preps={← prepRef.get}, analyzed={repr analyzed}, firstDoc={repr docTextRes})"
-
   finally
     let reports ← VersoRosetta.closeLiveSessions
     for (ctxName, report) in reports do

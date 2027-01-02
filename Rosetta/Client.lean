@@ -425,9 +425,10 @@ def Client.withDocument (client : Client) (uri languageId text : String)
 /-- Persistent single-overlay session borrowing an initialized `Client` and
 owning at most one warm `OwnedDocument` across incremental edits. Callers must
 serialize mutating operations (`syncOverlay`, `DocumentSession.analyze`,
-`release`) against a given `DocumentSession`; read-only queries on returned
-`Document` / `ActiveAnalysis` handles remain lock-free against `Client`. Use
-`Client.withSession` to own the underlying language server process. -/
+`DocumentSession.captureExcerpt`, `release`) against a given `DocumentSession`;
+read-only queries on returned `Document` / `ActiveAnalysis` handles remain
+lock-free against `Client`. Use `Client.withSession` to own the underlying
+language server process. -/
 structure DocumentSession where
   private mk ::
   client : Client
@@ -436,6 +437,10 @@ structure DocumentSession where
 /-- Create a persistent overlay session borrowing an initialized `Client`. -/
 def DocumentSession.new (client : Client) : BaseIO DocumentSession := do
   return { client, ownedRef := ← IO.mkRef none }
+
+/-- Return the URI of the warm overlay currently held by this session, if any. -/
+def DocumentSession.overlayUri? (session : DocumentSession) : BaseIO (Option String) := do
+  return (← session.ownedRef.get).map (·.uri)
 
 private def DocumentSession.releaseImpl (session : DocumentSession) (allowRetry : Bool) :
     EIO ClientError Unit := do

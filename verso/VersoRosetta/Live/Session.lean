@@ -101,6 +101,13 @@ initialize liveContextsExt : EnvExtension (Std.HashMap String RegisteredLiveCont
 initialize livePrefixExt : EnvExtension (Std.HashMap String LivePrefixState) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
+structure LiveExcerptEntry where
+  request : SourceExcerptRequest
+  snapshot? : Option SourceExcerptSnapshot := none
+
+initialize liveSourceExcerptsExt : EnvExtension (Std.HashMap String LiveExcerptEntry) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
 structure ChainPartition where
   languageId : String
   provenance : String
@@ -376,13 +383,13 @@ inductive AdmissionResult where
   | early (outcome : LiveRunOutcome)
   | admitted (info : AdmittedPrefix)
 
-/-- Resolve `registered.config.profile` once, validate context key and optional
-`checkProfile?`, compute language-isolated prefix admission, and apply startup
-failure latching. -/
-def admitPrefix (context : String) (registered : RegisteredLiveContext)
-    (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
+/-- Shared profile resolution, context-key validation, optional `checkProfile?`
+guard, and language-change detection for both live prefix and live excerpt runs.
+Returns `.error msg` on `checkProfile?` rejection, or `.ok (profile, languageChanged)`. -/
+private def resolveRegisteredProfile (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (coreCancels : Array IO.CancelToken)
     (checkProfile? : Option (ContextProfile → Except String Unit)) :
-    EIO ClientError AdmissionResult := do
+    EIO ClientError (Except String (ContextProfile × Bool)) := do
   checkCancelled ClientError.cancelled coreCancels
   let profile ← registered.config.profile
   checkCancelled ClientError.cancelled coreCancels
@@ -394,9 +401,21 @@ def admitPrefix (context : String) (registered : RegisteredLiveContext)
     | .ok () => checkCancelled ClientError.cancelled coreCancels
     | .error msg =>
       checkCancelled ClientError.cancelled coreCancels
-      return .early (.profileRejected msg)
+      return .error msg
   checkCancelled ClientError.cancelled coreCancels
   let languageChanged := prevState.languageId?.any (· != profile.languageId)
+  return .ok (profile, languageChanged)
+
+/-- Resolve `registered.config.profile` once, validate context key and optional
+`checkProfile?`, compute language-isolated prefix admission, and apply startup
+failure latching. -/
+def admitPrefix (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
+    (checkProfile? : Option (ContextProfile → Except String Unit)) :
+    EIO ClientError AdmissionResult := do
+  let (profile, languageChanged) ← match ← resolveRegisteredProfile context registered prevState coreCancels checkProfile? with
+    | .error msg => return .early (.profileRejected msg)
+    | .ok res => pure res
   let basePrefix := if languageChanged then #[] else prevState.requests
   let (requests, isDuplicate) ← match basePrefix.find? (·.key == request.key) with
     | some prev =>
@@ -419,45 +438,126 @@ def admitPrefix (context : String) (registered : RegisteredLiveContext)
     provenance := profile.provenance.compress }
   return .admitted { profile, prefixMeta, items, partition }
 
-inductive SessionSelection where
-  | cacheHit (entry : CachedPrefix)
-  | ready (state : LiveSessionState) (cancel? : Option Std.CancellationToken)
+/-- Check whether `slot` currently holds a healthy, config-matching session for
+`profile`. Returns the existing state (and whether its `registrationId` matches)
+without mutating `slot`. -/
+private def reusableSession? (slot : SessionSlot) (profile : ContextProfile) :
+    EIO PostAdmissionError (Option LiveSessionState) := do
+  let some existing ← slot.stateRef.get | return none
+  if (← existing.session.client.isAlive) &&
+      (← liftClient <| existing.session.client.matchesConfig profile.client) then
+    return some existing
+  return none
 
-/-- Reuse a healthy, config-matching session (serving `LiveChain` hits without
-modifying `activeRef`), or retire any incompatible session and start fresh. -/
-def selectOrStartSession (slot : SessionSlot) (registrationId : Nat)
-    (admitted : AdmittedPrefix) (requestKey : String)
-    (coreCancels : Array IO.CancelToken) : EIO PostAdmissionError SessionSelection := do
-  let existing? ← slot.stateRef.get
-  let reusable? ← match existing? with
-    | some existing =>
-      if (← existing.session.client.isAlive) &&
-          (← liftClient <| existing.session.client.matchesConfig admitted.profile.client) then
-        if existing.registrationId == registrationId then
-          checkCancelledPost coreCancels
-          if let some chain := existing.chain? then
-            if let some hit := chain.lookup? admitted.partition admitted.items requestKey then
-              -- Never establish active overlay identity from a cache hit alone:
-              -- `slot.activeRef` retains the last actually analyzed overlay.
-              return .cacheHit hit
-          pure (some existing)
-        else
-          pure (some { existing with registrationId, chain? := none })
-      else
-        pure none
-    | none => pure none
+/-- Acquire a ready warm session for `profile`, reusing a healthy matching
+client (clearing `chain?` on re-registration) or retiring any incompatible
+session and starting fresh. -/
+private def ensureWarmSession (slot : SessionSlot) (registrationId : Nat)
+    (profile : ContextProfile) (coreCancels : Array IO.CancelToken)
+    (reusable? : Option LiveSessionState) :
+    EIO PostAdmissionError (LiveSessionState × Option Std.CancellationToken) := do
   checkCancelledPost coreCancels
   let cancel? ← bridgeCoreCancels coreCancels
   let state ← match reusable? with
-    | some state => pure state
+    | some existing =>
+      if existing.registrationId == registrationId then
+        pure existing
+      else
+        pure { existing with registrationId, chain? := none }
     | none =>
-      if let some existing := existing? then
+      if let some existing ← slot.stateRef.get then
         checkCancelledPost coreCancels
         liftClient <| closeSlotState slot existing
       checkCancelledPost coreCancels
-      startFreshState registrationId admitted.profile cancel?
+      startFreshState registrationId profile cancel?
   slot.stateRef.set (some state)
-  return .ready state cancel?
+  return (state, cancel?)
+
+/-- Recover an exhausted scoped `.documentCleanup` failure (produced by
+`Client.withDocument` during source excerpt capture) by retrying
+`retryDocumentClose` once on an alive client or retiring the wedged session,
+while always preserving the cleanup failure for the caller so subsequent
+operations never remain stuck on `.awaitingClose`. -/
+private def recoverDocumentCleanup (slot : SessionSlot) (state : LiveSessionState)
+    (err : ClientError) : EIO PostAdmissionError Unit := do
+  match err with
+  | .documentCleanup uri version _ _ =>
+    if ← state.session.client.isAlive then
+      match ← (state.session.client.retryDocumentClose uri version).toBaseIO with
+      | .ok () => throw <| PostAdmissionError.ofClientError err
+      | .error _ =>
+        liftClient <| closeSlotState slot state (some err)
+        throw <| PostAdmissionError.ofClientError err
+    else
+      liftClient <| closeSlotState slot state (some err)
+      throw <| PostAdmissionError.ofClientError err
+  | _ => pure ()
+
+private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId : Nat)
+    (profile : ContextProfile) (state : LiveSessionState)
+    (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
+    (err : ClientError)
+    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
+    EIO PostAdmissionError (α × LiveSessionState) := do
+  liftClient <| closeSlotState slot state (some err)
+  -- Callers invoke `recoverSessionTransportFailure` only when the transport is already dead
+  -- or returned `.disconnected`/`.closed`, so `.staleDocument` reaching here means
+  -- transport death coincided with stale-document reporting and warrants one restart.
+  unless isTransportRestartError err || (err matches .staleDocument ..) do
+    throw <| PostAdmissionError.ofClientError err
+  checkCancelledPost coreCancels
+  let restarted ← startFreshState registrationId profile cancel?
+  slot.stateRef.set (some restarted)
+  match ← (runOnce restarted).toBaseIO with
+  | .ok res => return res
+  | .error retryErr =>
+    recoverDocumentCleanup slot restarted retryErr
+    if !(← restarted.session.client.isAlive) then
+      liftClient <| closeSlotState slot restarted (some retryErr)
+    throw <| PostAdmissionError.ofClientError retryErr
+
+/-- Run an operation on `state` with shared recovery policy:
+1. A scoped `.documentCleanup` failure retries `retryDocumentClose` or
+   retires the wedged session while preserving the cleanup error.
+2. `.staleDocument` on an alive client resets the `DocumentSession` locally and
+   retries once without cold-restarting the LSP server.
+3. Terminal transport death (`!alive` or `.disconnected`/`.closed`) restarts
+   the server once. -/
+def runOnSessionWithRecovery (slot : SessionSlot) (registrationId : Nat)
+    (profile : ContextProfile) (state : LiveSessionState)
+    (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
+    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
+    EIO PostAdmissionError (α × LiveSessionState) := do
+  match ← (runOnce state).toBaseIO with
+  | .ok res => return res
+  | .error err =>
+    recoverDocumentCleanup slot state err
+    let alive ← state.session.client.isAlive
+    if alive && (err matches .staleDocument ..) then
+      let clearedState : LiveSessionState := { state with chain? := none }
+      slot.activeRef.set none
+      slot.stateRef.set (some clearedState)
+      match ← clearedState.session.release.toBaseIO with
+      | .ok () | .error (.staleDocument ..) => pure ()
+      | .error relErr =>
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
+          return ← recoverSessionTransportFailure slot registrationId profile clearedState
+            coreCancels cancel? relErr runOnce
+        throw <| PostAdmissionError.ofClientError relErr
+      checkCancelledPost coreCancels
+      match ← (runOnce clearedState).toBaseIO with
+      | .ok res => return res
+      | .error retryErr =>
+        recoverDocumentCleanup slot clearedState retryErr
+        if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr then
+          return ← recoverSessionTransportFailure slot registrationId profile clearedState
+            coreCancels cancel? retryErr runOnce
+        throw <| PostAdmissionError.ofClientError retryErr
+    else if !alive || isTransportRestartError err then
+      recoverSessionTransportFailure slot registrationId profile state
+        coreCancels cancel? err runOnce
+    else
+      throw <| PostAdmissionError.ofClientError err
 
 def runOnceOnState (slot : SessionSlot) (state : LiveSessionState) (admitted : AdmittedPrefix)
     (requestKey : String) (runOptions : AnalysisOptions) :
@@ -472,64 +572,6 @@ def runOnceOnState (slot : SessionSlot) (state : LiveSessionState) (admitted : A
   let res ← trimmed.session.analyze admitted.profile admitted.prefixMeta.requests runOptions
     (focusKey? := some requestKey)
   return (res, trimmed)
-
-def recoverTransportFailure (slot : SessionSlot) (registrationId : Nat)
-    (state : LiveSessionState) (admitted : AdmittedPrefix) (requestKey : String)
-    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
-    (cancel? : Option Std.CancellationToken) (err : ClientError) :
-    EIO PostAdmissionError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
-  liftClient <| closeSlotState slot state (some err)
-  -- Callers invoke `recoverTransportFailure` only when the transport is already dead
-  -- or returned `.disconnected`/`.closed`, so `.staleDocument` reaching here means
-  -- transport death coincided with stale-document reporting and warrants one restart.
-  unless isTransportRestartError err || (err matches .staleDocument ..) do
-    throw <| PostAdmissionError.ofClientError err
-  checkCancelledPost coreCancels
-  let restarted ← startFreshState registrationId admitted.profile cancel?
-  slot.stateRef.set (some restarted)
-  match ← (runOnceOnState slot restarted admitted requestKey runOptions).toBaseIO with
-  | .ok res => return res
-  | .error retryErr =>
-    if !(← restarted.session.client.isAlive) then
-      liftClient <| closeSlotState slot restarted (some retryErr)
-    throw <| PostAdmissionError.ofClientError retryErr
-
-/-- Run analysis on `state`, recovering `.staleDocument` locally on a healthy
-client (resetting the document session without cold-restarting the LSP server)
-and reserving full server restarts for terminal transport failures. -/
-def runAnalysisWithRecovery (slot : SessionSlot) (registrationId : Nat)
-    (state : LiveSessionState) (admitted : AdmittedPrefix) (requestKey : String)
-    (runOptions : AnalysisOptions) (coreCancels : Array IO.CancelToken)
-    (cancel? : Option Std.CancellationToken) :
-    EIO PostAdmissionError ((Bundle × Option ActiveAnalysis) × LiveSessionState) := do
-  match ← (runOnceOnState slot state admitted requestKey runOptions).toBaseIO with
-  | .ok res => return res
-  | .error err =>
-    let alive ← state.session.client.isAlive
-    if alive && (err matches .staleDocument ..) then
-      let clearedState : LiveSessionState := { state with chain? := none }
-      slot.activeRef.set none
-      slot.stateRef.set (some clearedState)
-      match ← clearedState.session.release.toBaseIO with
-      | .ok () | .error (.staleDocument ..) => pure ()
-      | .error relErr =>
-        if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
-          return ← recoverTransportFailure slot registrationId clearedState admitted requestKey
-            runOptions coreCancels cancel? relErr
-        throw <| PostAdmissionError.ofClientError relErr
-      checkCancelledPost coreCancels
-      match ← (runOnceOnState slot clearedState admitted requestKey runOptions).toBaseIO with
-      | .ok res => return res
-      | .error retryErr =>
-        if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr then
-          return ← recoverTransportFailure slot registrationId clearedState admitted requestKey
-            runOptions coreCancels cancel? retryErr
-        throw <| PostAdmissionError.ofClientError retryErr
-    else if !alive || isTransportRestartError err then
-      recoverTransportFailure slot registrationId state admitted requestKey
-        runOptions coreCancels cancel? err
-    else
-      throw <| PostAdmissionError.ofClientError err
 
 def publishAnalysisResult (slot : SessionSlot) (activeState : LiveSessionState)
     (admitted : AdmittedPrefix) (requestKey : String) (options : LiveAnalysisOptions)
@@ -568,15 +610,21 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
       | .early res => return some res
       | .admitted admitted =>
         let postAdmission : EIO PostAdmissionError CachedPrefix := do
-          match ← selectOrStartSession slot registered.registrationId admitted request.key coreCancels with
-          | .cacheHit entry => return entry
-          | .ready state cancel? =>
-            let runOptions := options.toAnalysisOptions cancel?
-            let ((bundle, active?), activeState) ←
-              runAnalysisWithRecovery slot registered.registrationId state admitted request.key
-                runOptions coreCancels cancel?
-            checkCancelledPost coreCancels
-            publishAnalysisResult slot activeState admitted request.key options bundle active?
+          let reusable? ← reusableSession? slot admitted.profile
+          if let some existing := reusable? then
+            if existing.registrationId == registered.registrationId then
+              checkCancelledPost coreCancels
+              -- Never establish active overlay identity from a cache hit alone:
+              -- `slot.activeRef` retains the last actually analyzed overlay.
+              if let some hit := existing.chain?.bind (·.lookup? admitted.partition admitted.items request.key) then
+                return hit
+          let (state, cancel?) ← ensureWarmSession slot registered.registrationId admitted.profile coreCancels reusable?
+          let runOptions := options.toAnalysisOptions cancel?
+          let ((bundle, active?), activeState) ←
+            runOnSessionWithRecovery slot registered.registrationId admitted.profile state
+              coreCancels cancel? (fun st => runOnceOnState slot st admitted request.key runOptions)
+          checkCancelledPost coreCancels
+          publishAnalysisResult slot activeState admitted request.key options bundle active?
         match ← postAdmission.toBaseIO with
         | .ok entry => return some (.ok entry admitted.prefixMeta)
         | .error { err := .cancelled _, .. } => return some .cancelled
@@ -587,6 +635,91 @@ def analyzeLivePrefix (context : String) (registered : RegisteredLiveContext)
     | .error (.cancelled _) => return .cancelled
     | .error err => return .failed err none none
   return .failed (ClientError.protocol "unreachable live session loop") none none
+
+inductive LiveExcerptOutcome where
+  | ok (excerpt : SourceExcerptSnapshot) (languageId : String) (overlayReleased : Bool)
+  | latched
+  | profileRejected (msg : String)
+  | cancelled
+  | failed (err : ClientError) (failedCmd? : Option String) (languageId? : Option String)
+      (overlayReleased : Bool)
+
+/-- Run `action` under `slot` while tracking in one scoped operation whether
+any previously held warm overlay was released or invalidated across success,
+failure, recovery, restart, or cancellation. Clears `slot.activeRef` and
+`state.chain?` whenever the previously held overlay URI is no longer open,
+preserving all errors (including `.documentCleanup` and `.cleanup`). -/
+private def withOverlayInvalidationTracking (slot : SessionSlot)
+    (action : EIO PostAdmissionError α) :
+    BaseIO (Except PostAdmissionError α × Bool) := do
+  let activeBefore := (← slot.activeRef.get).map (·.analysisId)
+  let overlayUriBefore ← match ← slot.stateRef.get with
+    | some st => st.session.overlayUri?
+    | none => pure none
+  let res ← action.toBaseIO
+  let currentState? ← slot.stateRef.get
+  let overlayUriAfter ← match currentState? with
+    | some st => st.session.overlayUri?
+    | none => pure none
+  let overlayLost := match overlayUriBefore with
+    | some before => overlayUriAfter.all (· != before)
+    | none => false
+  if overlayLost then
+    slot.activeRef.set none
+    if let some st := currentState? then
+      if st.chain?.isSome then
+        slot.stateRef.set (some { st with chain? := none })
+  let activeAfter := (← slot.activeRef.get).map (·.analysisId)
+  let overlayInvalidated := overlayLost || (activeBefore.isSome && activeAfter != activeBefore)
+  return (res, overlayInvalidated)
+
+/-- Re-capture `excerpt` directly against the warm session for `context`
+(freshness is defined as the last capture; no persistent excerpt cache is kept),
+reusing the healthy matching `Client` and tracking overlay invalidation in one
+scoped operation. -/
+def analyzeLiveExcerpt (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (excerpt : SourceExcerptRequest)
+    (coreCancels : Array IO.CancelToken)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none) :
+    BaseIO LiveExcerptOutcome := do
+  let options := registered.config.options
+  repeat
+    if ← isAnyCancelled coreCancels then
+      return .cancelled
+    let slot ← getOrCreateSlot context
+    let outcome ← (withSlotLock slot coreCancels do
+      if ← slot.retired.get then
+        return none
+      checkCancelled ClientError.cancelled coreCancels
+      EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
+      let (profile, languageChanged) ←
+        match ← resolveRegisteredProfile context registered prevState coreCancels checkProfile? with
+        | .error msg => return some (.profileRejected msg)
+        | .ok res => pure res
+      if prevState.startupFailed && !languageChanged then
+        return some .latched
+      let (res, overlayReleased) ← withOverlayInvalidationTracking slot do
+        let reusable? ← reusableSession? slot profile
+        let (state, cancel?) ← ensureWarmSession slot registered.registrationId profile coreCancels reusable?
+        let runOptions := options.toAnalysisOptions cancel?
+        let (captured, _) ←
+          runOnSessionWithRecovery slot registered.registrationId profile state
+            coreCancels cancel?
+            (fun st => do return (← st.session.captureExcerpt profile excerpt runOptions, st))
+        checkCancelledPost coreCancels
+        return captured
+      match res with
+      | .ok captured =>
+        return some (.ok captured profile.languageId overlayReleased)
+      | .error { err := .cancelled _, .. } => return some .cancelled
+      | .error { err, failedCmd? } =>
+        return some (.failed err failedCmd? (some profile.languageId) overlayReleased)).toBaseIO
+    match outcome with
+    | .ok (some result) => return result
+    | .ok none => continue
+    | .error (.cancelled _) => return .cancelled
+    | .error err => return .failed err none none false
+  return .failed (ClientError.protocol "unreachable live excerpt loop") none none false
 
 end SessionPrivate
 
@@ -605,11 +738,30 @@ def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
   modifyEnv fun env =>
     let env := SessionPrivate.liveContextsExt.setState env <|
       (SessionPrivate.liveContextsExt.getState env).insert context { registrationId, config }
+    let excerpts := SessionPrivate.liveSourceExcerptsExt.getState env
+    let env :=
+      if excerpts.isEmpty then env
+      else SessionPrivate.liveSourceExcerptsExt.setState env <|
+        excerpts.filter fun _ entry => entry.request.context != context
     match (SessionPrivate.livePrefixExt.getState env)[context]? with
     | some st =>
       SessionPrivate.livePrefixExt.setState env <| (SessionPrivate.livePrefixExt.getState env).insert context
         { st with registrationId, analysisId? := none, startupFailed := false }
     | none => env
+
+/-- Look up the most recent live `SourceExcerptSnapshot` captured for `request`
+in `env` during editor elaboration (non-persistent; never written to `.olean`
+files). Verifies `SourceExcerptSnapshot.matchesRequest request` so a read-only
+editor or Infoview consumer can never display a snapshot captured for a
+different context or target. This reads the last capture even if live mode has
+since been disabled. A deferred projection becomes visible only after the outer
+commit. Returns `none` when no matching snapshot is available. -/
+def liveSourceExcerpt? (env : Environment) (request : SourceExcerptRequest) :
+    Option SourceExcerptSnapshot := do
+  let entry ← (SessionPrivate.liveSourceExcerptsExt.getState env)[request.key]?
+  let snap ← entry.snapshot?
+  guard (snap.matchesRequest request)
+  return snap
 
 /-- Convenience wrapper over `registerLiveContext` for prover profiles:
 passes `context` to `mkProfile` lazily so the context key is written only once. -/

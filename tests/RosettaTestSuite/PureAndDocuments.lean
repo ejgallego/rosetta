@@ -221,7 +221,16 @@ private def sourceSnapshotChecks : IO Unit := do
   let json ← IO.ofExcept snapshot.toJsonString
   let saved ← IO.ofExcept (SourceSnapshot.parseJson json)
   check (toJson snapshot == toJson saved) "source snapshot JSON changed the evidence"
+  check (saved.incompleteReason?.isNone && ((toJson saved).getObjVal? "incompleteReason").isOk == false)
+    "ordinary snapshots must keep the original rev-3 shape"
+  let partialSnap := { snapshot with incompleteReason? := some "missing import", diagnostics := #[] }
+  let replay ← IO.ofExcept (partialSnap.toJsonString >>= SourceSnapshot.parseJson)
+  check (replay.incompleteReason? == some "missing import" && replay.diagnostics.isEmpty)
+    "source snapshot replay lost a document-wide failure or invented a slice diagnostic"
   for invalid in #[{ snapshot with uri := "" }, { snapshot with range := range 5 0 4 1 },
+      { snapshot with incompleteReason? := some "" },
+      { snapshot with incompleteReason? := some "   " },
+      { snapshot with incompleteReason? := some "a\x00b" },
       { snapshot with tokens := .ok #[{ range := range 0 1 0 5, tokenType := "function", modifiers := #[] }] },
       { snapshot with queries := #[{ query with range := range 0 0 0 6 }] },
       { snapshot with queries := #[{ query with localTargets := #["other"] }] },

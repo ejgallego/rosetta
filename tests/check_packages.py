@@ -64,6 +64,8 @@ public meta def customLspRef : RoleExpanderOf CodeConfig
 public meta def customExcerpt : DirectiveExpanderOf CodeConfig
   | config, _ => do
     let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 1) config.key?
+    projectLiveSourceExcerpt ex (← Lean.getRef)
+    let _ := liveSourceExcerpt? (← Lean.getEnv) ex
     ``(Block.other (Block.lspSource $(Lean.quote ex)) #[])
 
 @[directive]
@@ -136,6 +138,8 @@ open VersoRosetta
 #check VersoRosetta.EditorSourceIndex
 #check VersoRosetta.EditorSourceIndex.ofString
 #check VersoRosetta.projectSnapshotToEditor
+#check VersoRosetta.defaultMaxExcerptDiagnostics
+#check VersoRosetta.projectSourceSnapshotToEditor
 #check VersoRosetta.LiveAnalysisOptions
 #check VersoRosetta.LiveAnalysisOptions.toAnalysisOptions
 #check VersoRosetta.LiveContextConfig
@@ -143,6 +147,8 @@ open VersoRosetta
 #check VersoRosetta.registerLiveContext
 #check VersoRosetta.registerLiveProfile
 #check VersoRosetta.projectLiveRequest
+#check VersoRosetta.projectLiveSourceExcerpt
+#check VersoRosetta.liveSourceExcerpt?
 #check VersoRosetta.withDeferredLiveProjections
 #check VersoRosetta.closeLiveSession
 #check VersoRosetta.closeLiveSessions
@@ -253,7 +259,9 @@ def main():
              "#check Rosetta.DocumentSession\n"
              "#check Rosetta.DocumentSession.new\n"
              "#check Rosetta.DocumentSession.syncOverlay\n"
+             "#check Rosetta.DocumentSession.overlayUri?\n"
              "#check Rosetta.DocumentSession.analyze\n"
+             "#check Rosetta.DocumentSession.captureExcerpt\n"
              "#check Rosetta.DocumentSession.release\n"
              "#check Rosetta.Client.withDocumentSession\n"
              "#check Rosetta.ActiveAnalysis\n"
@@ -271,6 +279,8 @@ def main():
              "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.fileLines\n#check Rosetta.SourceTarget.validate\n"
              "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
              "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
+             "#check Rosetta.DiagnosticEvidence.incompleteReason?\n"
+             "#check Rosetta.SourceSnapshot.incompleteReason?\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
              "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n"
              "#check Rosetta.snapshotLocation\n#check Rosetta.snapshotSymbol\n"

@@ -35,6 +35,7 @@ def coqDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
   unless status == #["Yes"] || status == #["Failed"] do
     throw <| ClientError.protocol s!"expected terminal coq-lsp completion status: {repr status}"
   return {
+    incompleteReason? := if status == #["Failed"] then some "coq-lsp reported failed document checking" else none
     coverage := "coq-lsp final current-version push diagnostics and getDocument", completion
     diagnostics := snapshot.diagnostics }
 

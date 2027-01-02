@@ -414,7 +414,7 @@ while True:
         reply(request_id, {"kind": "full", "items": []})
     elif method == "coq/getDocument" and mode == "profile":
         assert options["prover"] == "coq"
-        reply(request_id, {"completed": {"status": ["Yes"]},
+        reply(request_id, {"completed": {"status": [options.get("coqStatus", "Yes")]},
                            "version": params["textDocument"]["version"]})
     elif method == "workspace/symbol":
         query = params["query"]
@@ -464,6 +464,29 @@ while True:
             field = "uri" if query == "bad-uri" else "range"
             symbol["location"][field] = 1
             reply(request_id, [symbol])
+        elif query == "Needle" and options.get("overlayAwareSymbol"):
+            target_uri = options["overlayAwareSymbol"]
+            target_path = Path(unquote(urlsplit(target_uri).path))
+            active_docs = analysis_peer.documents if analysis_peer is not None else documents
+            src_text = active_docs.get(target_uri)
+            if src_text is None:
+                src_text = target_path.read_text(encoding="utf-8")
+            matches = []
+            for line_no, line in enumerate(src_text.splitlines()):
+                col = line.find("Needle")
+                if col != -1:
+                    matches.append({
+                        "name": "Needle", "kind": 12,
+                        "location": {
+                            "uri": target_uri,
+                            "range": {
+                                "start": {"line": line_no, "character": col},
+                                "end": {"line": line_no, "character": col + len("Needle")}
+                            }
+                        }
+                    })
+                    break
+            reply(request_id, matches)
         else:
             reply(request_id, [])
     elif method == "workspaceSymbol/resolve":

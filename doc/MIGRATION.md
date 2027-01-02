@@ -42,6 +42,10 @@ Regenerate saved analysis bundles (revisions 1 and 2 are rejected):
 - Diagnostic projection and validation preserve Lean's optional
   `Lsp.Diagnostic.fullRange?` in request/slice coordinates (clearing it when it
   spans generated text or multiple requests).
+- `SourceSnapshot.incompleteReason?` carries a profile's report of incomplete
+  document analysis even when the selected lines have no diagnostics. This
+  optional rev-3 field is absent from older snapshots. Treat absence as
+  unknown. Live previews, HTML and TeX show the reason alongside the source.
 
 ## Uniform process teardown
 
@@ -167,6 +171,19 @@ and `kill`), with no Linux `/proc` scanning:
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,
     or prefix recording.
+  - For live external source excerpts (`Block.lspSource`), use
+    `DocumentSession.overlayUri?`, `DocumentSession.captureExcerpt`,
+    `projectSourceSnapshotToEditor` (bounded to `defaultMaxExcerptDiagnostics`
+    diagnostics per directive—prioritizing errors stably before warnings and
+    informational messages—with an omitted-count summary),
+    `projectLiveSourceExcerpt` (re-capturing directly against the warm session
+    on every projection with no persistent excerpt cache; external edits alone
+    do not trigger re-elaboration; conflicting keys warn without overwriting or
+    erasing earlier entries; colliding static overlays—including `.definition`
+    probes on static profiles—release cleanly so code hovers safely fall back
+    until the next `projectLiveRequest`, or use separate contexts for
+    continuous hovers), and `liveSourceExcerpt? env request` (matching via
+    `SourceExcerptSnapshot.matchesRequest`) for read-only Infoview lookup.
 - **Hover display and paths.** Render the original rev-3 bundle for rich HTML
   and faithful replay. Existing bundles need no migration. `sanitizeBundle`,
   `sanitizeSnapshot` and `sanitizeSourceSnapshot` now produce `plaintext`

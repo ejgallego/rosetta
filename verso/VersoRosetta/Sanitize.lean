@@ -146,6 +146,7 @@ public def sanitizeSnapshot (snapshot : RequestSnapshot) : RequestSnapshot :=
 /-- Apply the same display policy to a source snapshot, retaining its source and URI. -/
 public def sanitizeSourceSnapshot (snapshot : SourceSnapshot) : SourceSnapshot :=
   { snapshot with
+    incompleteReason? := snapshot.incompleteReason?.map sanitizeDiagnosticText
     tokens := sanitizeOutcome id snapshot.tokens
     diagnostics := snapshot.diagnostics.map sanitizeDiagnostic
     queries := snapshot.queries.map sanitizeQuery }

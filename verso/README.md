@@ -41,6 +41,12 @@ next code edit). Live mode requires both
 never spawns a prover). Complete each foreign command within a single `lspCode`
 block.
 
+For an external source directive, call `projectLiveSourceExcerpt` with its
+request and syntax. The preview shows the last capture. Re-elaborate the
+directive after editing the external file. A missing import can prevent the
+prover from checking the selected lines, so the preview can report incomplete
+analysis even when those lines have no diagnostics.
+
 ## A complete runnable workflow
 
 From this directory, run:

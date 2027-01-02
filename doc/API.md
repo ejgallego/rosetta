@@ -63,6 +63,10 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   pairs the read-only versioned `Document` handle with the composed `Projection`
   (exposing `ActiveAnalysis.hover requestKey position` via
   `Projection.projectPosition?`, never `OwnedDocument` mutation ownership).
+  `DocumentSession.captureExcerpt profile excerpt options` captures a single
+  `SourceExcerptRequest` against the session's warm `Client`, releasing the
+  session's held overlay (`DocumentSession.overlayUri?`) only if it would
+  collide with the target or definition-probe URI (including symlink aliases).
   `DocumentSession.release` closes the overlay without closing `Client`,
   retaining the owned overlay only across retryable `ClientError.queueFull`
   errors and clearing it on success or any other error (including
@@ -171,6 +175,15 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   clamping oversized UTF-16 columns and clipping tokens/diagnostics to
   slice-relative coordinates. Validate/serialize via `SourceSnapshot.validate`,
   `parseJson`, and `toJsonString`.
+
+A profile can set `DiagnosticEvidence.incompleteReason?` when it knows the
+document could not be fully checked. `SourceSnapshot.incompleteReason?`
+preserves this information even when the cause lies outside the selection.
+For example, a failed import on line 1 can prevent Lean from checking a
+declaration on line 20. The preview still shows line 20 and reports the
+document-wide limitation separately. Ordinary diagnostics elsewhere in the
+file stay outside the excerpt. Absence of a reason or diagnostics gives no
+guarantee that checking completed.
 
 ### Persisting excerpts in bundles
 
@@ -385,11 +398,33 @@ hovers and diagnostics use the display heuristic.
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
-    `.error msg`). Transactional directive expanders can wrap body elaboration
-    in `withDeferredLiveProjections (action : m (Option α))` (requiring
+    `.error msg`).
+  - **Live source excerpts.** For a `Block.lspSource` directive, call
+    `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex? checkProfile? addHover`.
+    Each projection captures the target again through the warm session.
+    Editing an external file alone does not trigger re-elaboration.
+    Pass a reusable `EditorSourceIndex` for several directives in one buffer.
+    `projectSourceSnapshotToEditor` shows an optional preview and up to
+    `defaultMaxExcerptDiagnostics` (16) sanitized diagnostics, errors first
+    and stable within each severity. It summarizes omitted messages at their
+    highest severity. A document-wide incomplete-analysis warning is separate
+    from that limit.
+  - **Infoview lookup.** `liveSourceExcerpt? env request` reads the last capture
+    in the local environment, even if live mode has since been disabled. A
+    deferred projection becomes visible only after the outer commit. Lookup
+    checks the key, context and target. Conflicting uses of a key warn and
+    leave the first entry intact. Identical placements are allowed.
+  - **Overlay collisions.** Capturing a target that shares the warm overlay URI
+    releases that overlay. Every `.definition` probe on a static profile reuses
+    the overlay URI, even for an external definition. On-demand code hovers
+    fall back until the next `projectLiveRequest`. Use separate contexts if
+    code hovers must remain available alongside definition excerpts.
+  - **Deferred projections.**
+    Transactional directive expanders can wrap body elaboration in
+    `withDeferredLiveProjections (action : m (Option α))` (requiring
     `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are
-    enabled) so nested `lspCode`, `lspRef`, and custom
-    `projectLivePendingRequest` calls skip unregistered contexts, capture the
+    enabled) so nested `lspCode`, `lspRef`, `projectLiveSourceExcerpt`
+    and custom `projectLivePendingRequest` calls skip unregistered contexts, capture the
     active registration revision and originating `Core.Context.cancelTk?`,
     enqueue in authored order, flush only when the outermost scope commits
     (`some _`)—discarding still-queued entries superseded by an in-scope
@@ -428,9 +463,10 @@ Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
 - **Lean 4**: `LeanConfig` accepts optional `document?` (`none` = fresh virtual
   scratch `.lean` overlay; e.g. `some "_RosettaLive.lean"` for live `didChange`
   reuse) and optional `preamble`. Forces `hasWidgets := false`, retains
-  `$/lean/fileProgress`, rejects bare CR, waits on
-  `textDocument/waitForDiagnostics`, wraps references in `#check …`, and queries
-  the final identifier of dot-qualified names.
+  `$/lean/fileProgress`, rejects bare CR (including `\r\r\n`) on both generated
+  overlays and external/borrowed Lean documents before collecting evidence,
+  waits on `textDocument/waitForDiagnostics`, wraps references in `#check …`,
+  and queries the final identifier of dot-qualified names.
 
 ## Isabelle profile
 

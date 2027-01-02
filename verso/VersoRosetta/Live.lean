@@ -19,8 +19,16 @@ private def projectGeneratedErrors {m : Type → Type} [Monad m] [MonadLog m] [A
     let msg := sanitizeDiagnosticText diagnostic.message
     Lean.logAt fallbackRef (MessageData.ofFormat (.text s!"[rosetta:{context}] {msg}")) .error
 
+private inductive DeferredLiveItem where
+  | request (request : Request)
+  | excerpt (excerpt : SourceExcerptRequest) (addHover : Bool)
+
+private def DeferredLiveItem.context : DeferredLiveItem → String
+  | .request r => r.context
+  | .excerpt e _ => e.context
+
 private structure DeferredLiveProjection where
-  request : Request
+  item : DeferredLiveItem
   fallbackRef : Syntax
   sourceIndex? : Option EditorSourceIndex
   checkProfile? : Option (ContextProfile → Except String Unit)
@@ -36,6 +44,118 @@ private def collectCoreCancels (origin? current? : Option IO.CancelToken) : Arra
   | some tk, none | none, some tk => #[tk]
   | some origin, some current => #[origin, current]
 
+/-- Record `excerpt`'s identity with no live snapshot (clearing any stale
+snapshot for the exact same `SourceExcerptRequest`) while never erasing an entry
+belonging to a different conflicting request. -/
+private def clearLiveSourceExcerptSnapshot {m : Type → Type} [Monad m] [MonadEnv m]
+    (excerpt : SourceExcerptRequest) : m Unit :=
+  modifyEnv fun env =>
+    let map := SessionPrivate.liveSourceExcerptsExt.getState env
+    match map[excerpt.key]? with
+    | some existing =>
+      if existing.request == excerpt then
+        SessionPrivate.liveSourceExcerptsExt.setState env
+          (map.insert excerpt.key { request := excerpt, snapshot? := none })
+      else env
+    | none =>
+      SessionPrivate.liveSourceExcerptsExt.setState env
+        (map.insert excerpt.key { request := excerpt, snapshot? := none })
+
+private def transitionExcerptPrefixState (registrationId : Nat)
+    (prevState : SessionPrivate.LivePrefixState) (langId? : Option String)
+    (overlayReleased failedStartup : Bool) : SessionPrivate.LivePrefixState :=
+  let langChanged := match langId? with
+    | some lang => prevState.languageId?.any (· != lang)
+    | none => false
+  { registrationId
+    languageId? := langId? <|> prevState.languageId?
+    analysisId? := if failedStartup || overlayReleased || langChanged then none else prevState.analysisId?
+    requests := if langChanged then #[] else prevState.requests
+    generatedErrors := if langChanged then #[] else prevState.generatedErrors
+    startupFailed := failedStartup }
+
+private def prevPrefixState (env : Environment) (context : String)
+    (registered : SessionPrivate.RegisteredLiveContext) : SessionPrivate.LivePrefixState :=
+  match (SessionPrivate.livePrefixExt.getState env)[context]? with
+  | some st =>
+    if st.registrationId == registered.registrationId then st
+    else { registrationId := registered.registrationId }
+  | none => { registrationId := registered.registrationId }
+
+private def tryEnqueueDeferred {m : Type → Type} [Monad m] [MonadEnv m]
+    [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
+    (item : DeferredLiveItem) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex)
+    (checkProfile? : Option (ContextProfile → Except String Unit)) : m Bool := do
+  let env ← getEnv
+  match deferredLiveExt.getState env with
+  | top :: tail =>
+    let some registered := (SessionPrivate.liveContextsExt.getState env)[item.context]? | return true
+    let originCancelTk? := (← readThe Core.Context).cancelTk?
+    if ← SessionPrivate.isAnyCancelled (collectCoreCancels originCancelTk? none) then return true
+    let entry : DeferredLiveProjection := {
+      item, fallbackRef, sourceIndex?, checkProfile?
+      registrationId := registered.registrationId
+      originCancelTk? }
+    modifyEnv fun env =>
+      deferredLiveExt.setState env (top.push entry :: tail)
+    return true
+  | [] => return false
+
+private def projectLiveSourceExcerptNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
+    [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
+    [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
+    (excerpt : SourceExcerptRequest) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex := none)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none)
+    (addHover : Bool := true)
+    (originCancelTk? : Option IO.CancelToken := none) : m Unit := do
+  let env ← getEnv
+  let some registered := (SessionPrivate.liveContextsExt.getState env)[excerpt.context]? | return ()
+  let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
+  let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels
+  if ← isCancelledNow then return ()
+  if let some existing := (SessionPrivate.liveSourceExcerptsExt.getState env)[excerpt.key]? then
+    if existing.request != excerpt then
+      Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] conflicting source excerpt identity: {excerpt.key}"
+      return ()
+  let prevState := prevPrefixState env excerpt.context registered
+  match ← (SessionPrivate.analyzeLiveExcerpt excerpt.context registered prevState excerpt coreCancels checkProfile? : BaseIO _) with
+  | .cancelled => return ()
+  | .latched =>
+    if ← isCancelledNow then return ()
+    clearLiveSourceExcerptSnapshot excerpt
+  | .profileRejected msg =>
+    if ← isCancelledNow then return ()
+    clearLiveSourceExcerptSnapshot excerpt
+    Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] {msg}"
+  | .failed err failedCmd? langId? overlayReleased =>
+    let cancelled ← isCancelledNow
+    let failedStartup := failedCmd?.isSome
+    if !cancelled then
+      clearLiveSourceExcerptSnapshot excerpt
+      if failedStartup || overlayReleased then
+        let updated := transitionExcerptPrefixState registered.registrationId prevState
+          langId? overlayReleased failedStartup
+        modifyEnv fun env =>
+          SessionPrivate.livePrefixExt.setState env ((SessionPrivate.livePrefixExt.getState env).insert excerpt.context updated)
+    if !cancelled || err matches .cleanup .. then
+      let detail := match failedCmd? with
+        | some cmd => s!"could not start '{cmd}': {err}"
+        | none => s!"{err}"
+      Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] live source excerpt failed: {detail}"
+  | .ok captured langId overlayReleased =>
+    if ← isCancelledNow then return ()
+    let updated := transitionExcerptPrefixState registered.registrationId prevState
+      (some langId) overlayReleased false
+    modifyEnv fun env =>
+      let env := SessionPrivate.livePrefixExt.setState env
+        ((SessionPrivate.livePrefixExt.getState env).insert excerpt.context updated)
+      SessionPrivate.liveSourceExcerptsExt.setState env
+        ((SessionPrivate.liveSourceExcerptsExt.getState env).insert captured.key
+          { request := excerpt, snapshot? := some captured })
+    projectSourceSnapshotToEditor excerpt.context captured.snapshot fallbackRef sourceIndex? addHover
+
 private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
@@ -48,10 +168,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
   let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels
   if ← isCancelledNow then return ()
-  let prevState : SessionPrivate.LivePrefixState :=
-    match (SessionPrivate.livePrefixExt.getState env)[request.context]? with
-    | some st => if st.registrationId == registered.registrationId then st else { registrationId := registered.registrationId }
-    | none => { registrationId := registered.registrationId }
+  let prevState := prevPrefixState env request.context registered
   match ← (SessionPrivate.analyzeLivePrefix request.context registered prevState request coreCancels checkProfile? : BaseIO _) with
   | .cancelled => return ()
   | .failed err failedCmd? prefixMeta? =>
@@ -107,12 +224,12 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
 
 public section
 
-/-- Enable live Rosetta analysis of `lspCode` and `lspRef` blocks against
+/-- Enable live Rosetta analysis of `lspCode`, `lspRef` and source excerpts against
 registered prover sessions while editing inside the Lean LSP server
 (`Elab.inServer = true`). Always inert during batch builds (`lake build`). -/
 register_option rosetta.live : Bool := {
   defValue := false
-  descr := "Analyze lspCode and lspRef blocks live against registered Rosetta prover sessions while editing in the Lean server."
+  descr := "Analyze lspCode, lspRef and source excerpts with registered Rosetta prover sessions while editing in the Lean server."
 }
 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
@@ -139,39 +256,66 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
-  let env ← getEnv
-  match deferredLiveExt.getState env with
-  | top :: tail =>
-    let some registered := (SessionPrivate.liveContextsExt.getState env)[request.context]? | return ()
-    let originCancelTk? := (← readThe Core.Context).cancelTk?
-    if ← SessionPrivate.isAnyCancelled (collectCoreCancels originCancelTk? none) then return ()
-    let item : DeferredLiveProjection := {
-      request, fallbackRef, sourceIndex?, checkProfile?
-      registrationId := registered.registrationId
-      originCancelTk? }
-    modifyEnv fun env =>
-      deferredLiveExt.setState env (top.push item :: tail)
-    return ()
-  | [] =>
-    projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
+  if ← tryEnqueueDeferred (.request request) fallbackRef sourceIndex? checkProfile? then return ()
+  projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
+
+/-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
+registered for `excerpt.context`, re-capture `excerpt` directly against the
+persistent warm Rosetta session (freshness is the last capture; no persistent
+excerpt cache is maintained across projections, and editing external files alone
+does not trigger Lean re-elaboration—re-elaboration or explicit reprojection is
+required to refresh). Records the captured `SourceExcerptSnapshot` in `env` for
+read-only editor/Infoview consumers (`liveSourceExcerpt? env excerpt`) and
+projects its bounded sanitized diagnostics (errors prioritized stably before
+warnings and informational messages) and optional excerpt hover preview onto
+`fallbackRef`. Pass a reusable `EditorSourceIndex` when projecting multiple
+directives in the same buffer.
+
+Conflicting requests sharing `excerpt.key` with a different context or target
+emit a warning without running the prover or overwriting/erasing the earlier
+entry; repeated identical placements are allowed. If the excerpt target (or a
+`.definition` probe on a static-overlay profile, which reuses the profile's
+overlay URI even when the resolved definition is external) collides with the
+warm overlay for `excerpt.context`, the held overlay is released so on-demand
+code-block hovers safely fall back until a subsequent `projectLiveRequest`
+re-establishes the overlay (register separate contexts when continuous code
+hovers alongside `.definition` excerpts are important). Inside
+`withDeferredLiveProjections`, enqueues the excerpt in authored order alongside
+`projectLiveRequest` calls and flushes only on outermost commit. Never fails
+document elaboration: cancellations return silently and other errors clear any
+stale snapshot for the exact same `excerpt` and emit a warning at
+`fallbackRef`. -/
+@[nospecialize]
+def projectLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
+    [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
+    [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
+    (excerpt : SourceExcerptRequest) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex := none)
+    (checkProfile? : Option (ContextProfile → Except String Unit) := none)
+    (addHover : Bool := true) : m Unit := do
+  let opts ← getOptions
+  unless rosetta.live.get opts && Elab.inServer.get opts do return ()
+  if ← tryEnqueueDeferred (.excerpt excerpt addHover) fallbackRef sourceIndex? checkProfile? then return ()
+  projectLiveSourceExcerptNow excerpt fallbackRef sourceIndex? checkProfile? addHover
 
 /-- Run `action` inside a transactional live-projection scope. Inert (no-op
 wrapper) unless both `rosetta.live` and `Elab.inServer` are enabled. While
-active, calls to `projectLiveRequest` (including `lspCode`, `lspRef`, and
-`projectLivePendingRequest`) skip unregistered or already-cancelled contexts and
-otherwise enqueue projections in authored order — capturing the active
-registration revision and originating `Core.Context.cancelTk?` — without
-touching `livePrefixExt` or starting a prover. Scopes nest cleanly: committing
-(`some _`) an inner scope appends its queued entries to the outer scope, and
-only committing the outermost scope flushes queued projections in exact authored
-order (honoring both originating and flush-time cancellation tokens).
-Re-registering a context via `registerLiveContext` inside a deferred scope
-discards earlier still-queued entries for that context (even if same-language),
-while preserving already-analyzed same-language prefixes from before the scope.
-Rolling back (`none`) or exiting `action` via any exception (including `CoreM`
-resource limits and interrupts) restores any outer queue via `try`/`finally` and
-discards the scope's queued entries with zero prover work (once outer flushing
-begins, earlier flushed LSP writes cannot roll back). Callers restoring an
+active, calls to `projectLiveRequest` and `projectLiveSourceExcerpt` (including
+`lspCode`, `lspRef`, and `projectLivePendingRequest`) skip unregistered or
+already-cancelled contexts and otherwise enqueue projections in authored order —
+capturing the active registration revision and originating
+`Core.Context.cancelTk?` — without touching `livePrefixExt` or starting a
+prover. Scopes nest cleanly: committing (`some _`) an inner scope appends its
+queued entries to the outer scope, and only committing the outermost scope
+flushes queued projections in exact authored order (honoring both originating
+and flush-time cancellation tokens). Re-registering a context via
+`registerLiveContext` inside a deferred scope discards earlier still-queued
+entries for that context (even if same-language), while preserving
+already-analyzed same-language prefixes from before the scope. Rolling back
+(`none`) or exiting `action` via any exception (including `CoreM` resource
+limits and interrupts) restores any outer queue via `try`/`finally` and discards
+the scope's queued entries with zero prover work (once outer flushing begins,
+earlier flushed LSP writes cannot roll back). Callers restoring an
 `Environment` savepoint inside `action` must capture it within the active scope
 and must not restore an inner savepoint after `withDeferredLiveProjections`
 returns (violating this contract fails silently by leaving subsequent
@@ -200,12 +344,17 @@ def withDeferredLiveProjections
       modifyEnv fun env =>
         deferredLiveExt.setState env ((outerTop ++ queued) :: outerTail)
     | [] =>
-      for item in queued do
+      for entry in queued do
         let env ← getEnv
-        if let some registered := (SessionPrivate.liveContextsExt.getState env)[item.request.context]? then
-          if registered.registrationId == item.registrationId then
-            projectLiveRequestNow item.request item.fallbackRef item.sourceIndex? item.checkProfile?
-              item.originCancelTk?
+        if let some registered := (SessionPrivate.liveContextsExt.getState env)[entry.item.context]? then
+          if registered.registrationId == entry.registrationId then
+            match entry.item with
+            | .request request =>
+              projectLiveRequestNow request entry.fallbackRef entry.sourceIndex? entry.checkProfile?
+                entry.originCancelTk?
+            | .excerpt excerpt addHover =>
+              projectLiveSourceExcerptNow excerpt entry.fallbackRef entry.sourceIndex? entry.checkProfile?
+                addHover entry.originCancelTk?
     return some value
   | none =>
     return none
