@@ -232,9 +232,74 @@ private def clangdProfileChecks (server : String) : EIO ClientError Unit := do
             "clangd did not compose distinct indexed reference wrappers in a fresh overlay"
       check ((← allocated.get) == 2) "analysis did not allocate a fresh overlay exactly once per run"
 
+open ProverProfiles in
+private def leanExternalBareCRChecks : EIO ClientError Unit := do
+  IO.FS.withTempDir fun dir => do
+    let root ← IO.FS.realPath dir
+    let bareCrFile := root / "BareCR.lean"
+    let crCrLfFile := root / "CRCRLF.lean"
+    let lfFile := root / "LF.lean"
+    let crlfFile := root / "CRLF.lean"
+    let borrowedFile := root / "Borrowed.lean"
+    IO.FS.writeFile bareCrFile "def foo := 0\rdef exampleTest : Nat := \"wrong\"\n"
+    IO.FS.writeFile crCrLfFile "def foo := 0\r\r\ndef exampleTest : Nat := \"wrong\"\n"
+    IO.FS.writeFile lfFile "def foo := 0\ndef exampleTest : Nat := \"wrong\"\n"
+    IO.FS.writeFile crlfFile "def foo := 0\r\ndef exampleTest : Nat := \"wrong\"\r\n"
+    IO.FS.writeFile borrowedFile "def placeholder : Nat := 0\n"
+    let profile ← leanProfile "lean-cr" {
+      client := { command := "lean", args := #["--server"], root, timeoutMs := 60000 } }
+    let isBareCRErr : ClientError → Bool
+      | .invalidInput msg => msg.contains "bare CR line ending"
+      | _ => false
+    Client.withSession profile.client fun client =>
+      client.withDocumentSession fun session => do
+        -- Disk files: bare CR and CR CR LF rejected on both .fileLines and whole .file.
+        for (key, target) in #[
+            ("bare-lines", SourceTarget.fileLines "BareCR.lean" 2 2),
+            ("bare-whole", SourceTarget.file "BareCR.lean" none),
+            ("crcrlf-lines", SourceTarget.fileLines "CRCRLF.lean" 2 2),
+            ("crcrlf-whole", SourceTarget.file "CRCRLF.lean" none)] do
+          check (← failsWith (session.captureExcerpt profile
+                { key, context := "lean-cr", target } { maxQueriesPerCodeBlock := 0 }) isBareCRErr)
+            s!"Lean external excerpt accepted bare CR ({key})"
+        -- Disk files: LF and CRLF accepted and both report the Lean type mismatch on line 2.
+        for (key, path) in #[("lf", "LF.lean"), ("crlf", "CRLF.lean")] do
+          let captured ← session.captureExcerpt profile
+            { key, context := "lean-cr", target := .fileLines path 2 2 }
+            { maxQueriesPerCodeBlock := 0 }
+          check (captured.snapshot.text == "def exampleTest : Nat := \"wrong\"" &&
+              captured.snapshot.diagnostics.any fun d =>
+                d.severity? == some .error && d.message.contains "Type mismatch")
+            s!"Lean external excerpt ({key}) missed expected type mismatch: {repr (captured.snapshot.text, captured.snapshot.diagnostics.map (·.message))}"
+        -- Borrowed caller overlays: bare CR and CR CR LF rejected; CRLF accepted with diagnostics.
+        let borrowedUri := (System.Uri.pathToUri borrowedFile : String)
+        for (label, text) in #[
+            ("borrowed-bare-cr", "def foo := 0\rdef exampleTest : Nat := \"wrong\"\n"),
+            ("borrowed-crcrlf", "def foo := 0\r\r\ndef exampleTest : Nat := \"wrong\"\n")] do
+          let owned ← client.openDocument borrowedUri "lean4" text
+          try
+            check (← failsWith (session.captureExcerpt profile
+                  { key := label, context := "lean-cr", target := .fileLines "Borrowed.lean" 2 2 }
+                  { maxQueriesPerCodeBlock := 0 }) isBareCRErr)
+              s!"Lean borrowed overlay accepted bare CR ({label})"
+          finally
+            owned.close
+        let ownedCrlf ← client.openDocument borrowedUri "lean4"
+          "def foo := 0\r\ndef exampleTest : Nat := \"wrong\"\r\n"
+        try
+          let captured ← session.captureExcerpt profile
+            { key := "borrowed-crlf", context := "lean-cr", target := .fileLines "Borrowed.lean" 2 2 }
+            { maxQueriesPerCodeBlock := 0 }
+          check (captured.snapshot.diagnostics.any fun d =>
+              d.severity? == some .error && d.message.contains "Type mismatch")
+            s!"Lean borrowed CRLF overlay missed type mismatch: {repr (captured.snapshot.diagnostics.map (·.message))}"
+        finally
+          ownedCrlf.close
+
 public def run (server : String) : EIO ClientError Unit := do
   profileChecks
   directProfileChecks server
   clangdProfileChecks server
+  leanExternalBareCRChecks
 
 end RosettaTestSuite.Profiles

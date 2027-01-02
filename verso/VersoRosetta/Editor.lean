@@ -447,11 +447,20 @@ private def maxMessageSeverity (a b : MessageSeverity) : MessageSeverity :=
   | .warning, _ | _, .warning => .warning
   | .information, .information => .information
 
+private def diagnosticSeverityRank (d : Lsp.Diagnostic) : Nat :=
+  match toLeanSeverity d.severity? with
+  | .error => 0
+  | .warning => 1
+  | .information => 2
+
 /-- Project a captured `SourceSnapshot`'s sanitized diagnostics (bounded to at
-most `maxDiagnostics` individual entries plus an omitted-count summary when
-truncated) and an optional excerpt hover preview onto Lean's `MessageLog` and
-Verso's `CustomHover` `InfoTree` at `fallbackRef`. Suppresses projection if
-`fallbackRef` lies at or after a surviving bare CR in `FileMap.source`. -/
+most `maxDiagnostics` individual entries, prioritizing errors before warnings
+and informational messages stably within each severity, plus an omitted-count
+summary when truncated) and an optional excerpt hover preview onto Lean's
+`MessageLog` and Verso's `CustomHover` `InfoTree` at `fallbackRef`. Suppresses
+projection if `fallbackRef` lies at or after a surviving bare CR in
+`FileMap.source`. Pass a reusable `EditorSourceIndex` when projecting multiple
+directives in the same buffer to avoid rescanning `FileMap.source`. -/
 @[nospecialize]
 def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
@@ -468,13 +477,17 @@ def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
       let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD fileMap.source.utf8ByteSize
       pure (hasCRInPrefix fileMap.source fallbackStop false)
   if afterCR then return ()
-  let shown := snapshot.diagnostics.extract 0 maxDiagnostics
+  let prioritized :=
+    (snapshot.diagnostics.filter fun d => diagnosticSeverityRank d == 0) ++
+    (snapshot.diagnostics.filter fun d => diagnosticSeverityRank d == 1) ++
+    (snapshot.diagnostics.filter fun d => diagnosticSeverityRank d == 2)
+  let shown := prioritized.extract 0 maxDiagnostics
   for diagnostic in shown do
     let loc? := formatUriLocation? snapshot.uri (snapshot.range.start.line + diagnostic.range.start.line)
     let text := formatEditorDiagnostic context diagnostic loc?
     Lean.logAt fallbackRef (MessageData.ofFormat (.text text)) (toLeanSeverity diagnostic.severity?)
-  if snapshot.diagnostics.size > maxDiagnostics then
-    let omitted := snapshot.diagnostics.extract maxDiagnostics snapshot.diagnostics.size
+  if prioritized.size > maxDiagnostics then
+    let omitted := prioritized.extract maxDiagnostics prioritized.size
     let summarySeverity := omitted.foldl (init := MessageSeverity.information) fun acc d =>
       maxMessageSeverity acc (toLeanSeverity d.severity?)
     let summary := s!"[rosetta:{context}] ... and {omitted.size} more diagnostic(s) omitted"

@@ -393,16 +393,26 @@ hovers and diagnostics use the display heuristic.
     call `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex?
     checkProfile? addHover` (which re-captures directly against the warm
     session via `DocumentSession.captureExcerpt` on every projection—freshness
-    is the last capture, with no persistent excerpt cache, watchers, or timers—
-    records the captured `SourceExcerptSnapshot` in a non-persistent
-    `EnvExtension` readable via `liveSourceExcerpt? env key` for read-only
-    Infoview widgets, and projects bounded sanitized diagnostics—default
-    `defaultMaxExcerptDiagnostics := 16` with an omitted-count summary
-    preserving the highest omitted severity—plus an optional excerpt hover
-    preview via `projectSourceSnapshotToEditor`; if an excerpt collides with a
-    static warm overlay, the held overlay is released and on-demand code-block
-    hovers safely fall back until a subsequent `projectLiveRequest`
-    re-establishes the overlay).
+    is the last capture, with no persistent excerpt cache, watchers, or timers,
+    and external file edits alone do not trigger re-elaboration—records the
+    captured `SourceExcerptSnapshot` in a non-persistent `EnvExtension`
+    readable via `liveSourceExcerpt? env request` checking
+    `SourceExcerptSnapshot.matchesRequest`, and projects bounded sanitized
+    diagnostics—default `defaultMaxExcerptDiagnostics := 16`, showing errors
+    stably before warnings and informational messages plus an omitted-count
+    summary preserving the highest omitted severity—and an optional excerpt
+    hover preview via `projectSourceSnapshotToEditor`; pass a reusable
+    `EditorSourceIndex` when projecting multiple directives in one buffer.
+    Conflicting requests sharing a key with a different context or target warn
+    without running the prover or overwriting/erasing the earlier entry, while
+    repeated identical placements are allowed. If an excerpt target or a
+    `.definition` probe on a static-overlay profile collides with the warm
+    overlay—which happens for every `.definition` probe on a static profile
+    because the probe reuses the overlay URI—the held overlay is released and
+    on-demand code-block hovers safely fall back until a subsequent
+    `projectLiveRequest` re-establishes the overlay; register separate contexts
+    when continuous code hovers alongside `.definition` excerpts are
+    important).
     Transactional directive expanders can wrap body elaboration in
     `withDeferredLiveProjections (action : m (Option α))` (requiring
     `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are
@@ -446,9 +456,10 @@ Open `Rosetta.ProverProfiles`. Direct client/diagnostic helpers:
 - **Lean 4**: `LeanConfig` accepts optional `document?` (`none` = fresh virtual
   scratch `.lean` overlay; e.g. `some "_RosettaLive.lean"` for live `didChange`
   reuse) and optional `preamble`. Forces `hasWidgets := false`, retains
-  `$/lean/fileProgress`, rejects bare CR, waits on
-  `textDocument/waitForDiagnostics`, wraps references in `#check …`, and queries
-  the final identifier of dot-qualified names.
+  `$/lean/fileProgress`, rejects bare CR (including `\r\r\n`) on both generated
+  overlays and external/borrowed Lean documents before collecting evidence,
+  waits on `textDocument/waitForDiagnostics`, wraps references in `#check …`,
+  and queries the final identifier of dot-qualified names.
 
 ## Isabelle profile
 

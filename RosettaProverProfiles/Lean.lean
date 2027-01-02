@@ -82,11 +82,15 @@ def leanClientConfig (client : ClientConfig) : EIO ClientError ClientConfig := d
 
 /-- Wait for Lean 4's `textDocument/waitForDiagnostics` for this admitted
 document version, guaranteeing that all `textDocument/publishDiagnostics`
-notifications and command snapshots for this version have completed. -/
+notifications and command snapshots for this version have completed. Rejects
+bare CR line endings (including `\r\r\n`) on both generated overlays and
+external/borrowed Lean documents before collecting evidence, because Lean's
+server normalizes `\r\n` differently from bare `\r`. -/
 def leanDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
     (cancel? : Option Std.CancellationToken := none) : EIO ClientError DiagnosticEvidence := do
   if doc.version < 0 then
     throw <| ClientError.invalidInput s!"invalid negative Lean document version: {doc.version}"
+  EIO.ofExcept <| (validateNoBareCR "Lean" (← doc.text)).mapError ClientError.invalidInput
   let params := Json.mkObj [("uri", toJson doc.uri), ("version", toJson doc.version.toNat)]
   discard <| doc.request "textDocument/waitForDiagnostics" params timeoutMs cancel?
   let snapshot? ← doc.diagnostics

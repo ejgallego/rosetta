@@ -442,7 +442,6 @@ private def captureExcerptImpl (client : Client) (profile : ContextProfile)
     (beforeOpenUri? : Option (String → EIO ClientError Bool) := none) :
     EIO ClientError SourceExcerptSnapshot := do
   options.checkCancelled
-  EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
   let collect := profile.collectDiagnostics
   let prepareUri (uri : String) : EIO ClientError Bool := do
     options.checkCancelled

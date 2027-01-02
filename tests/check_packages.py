@@ -65,7 +65,7 @@ public meta def customExcerpt : DirectiveExpanderOf CodeConfig
   | config, _ => do
     let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 1) config.key?
     projectLiveSourceExcerpt ex (← Lean.getRef)
-    let _ := liveSourceExcerpt? (← Lean.getEnv) ex.key
+    let _ := liveSourceExcerpt? (← Lean.getEnv) ex
     ``(Block.other (Block.lspSource $(Lean.quote ex)) #[])
 
 @[directive]

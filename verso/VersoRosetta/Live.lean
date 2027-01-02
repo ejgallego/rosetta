@@ -44,12 +44,35 @@ private def collectCoreCancels (origin? current? : Option IO.CancelToken) : Arra
   | some tk, none | none, some tk => #[tk]
   | some origin, some current => #[origin, current]
 
-private def eraseLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] (key : String) : m Unit :=
+/-- Record `excerpt`'s identity with no live snapshot (clearing any stale
+snapshot for the exact same `SourceExcerptRequest`) while never erasing an entry
+belonging to a different conflicting request. -/
+private def clearLiveSourceExcerptSnapshot {m : Type → Type} [Monad m] [MonadEnv m]
+    (excerpt : SourceExcerptRequest) : m Unit :=
   modifyEnv fun env =>
     let map := SessionPrivate.liveSourceExcerptsExt.getState env
-    if map.contains key then
-      SessionPrivate.liveSourceExcerptsExt.setState env (map.erase key)
-    else env
+    match map[excerpt.key]? with
+    | some existing =>
+      if existing.request == excerpt then
+        SessionPrivate.liveSourceExcerptsExt.setState env
+          (map.insert excerpt.key { request := excerpt, snapshot? := none })
+      else env
+    | none =>
+      SessionPrivate.liveSourceExcerptsExt.setState env
+        (map.insert excerpt.key { request := excerpt, snapshot? := none })
+
+private def transitionExcerptPrefixState (registrationId : Nat)
+    (prevState : SessionPrivate.LivePrefixState) (langId? : Option String)
+    (overlayReleased failedStartup : Bool) : SessionPrivate.LivePrefixState :=
+  let langChanged := match langId? with
+    | some lang => prevState.languageId?.any (· != lang)
+    | none => false
+  { registrationId
+    languageId? := langId? <|> prevState.languageId?
+    analysisId? := if failedStartup || overlayReleased || langChanged then none else prevState.analysisId?
+    requests := if langChanged then #[] else prevState.requests
+    generatedErrors := if langChanged then #[] else prevState.generatedErrors
+    startupFailed := failedStartup }
 
 private def prevPrefixState (env : Environment) (context : String)
     (registered : SessionPrivate.RegisteredLiveContext) : SessionPrivate.LivePrefixState :=
@@ -92,32 +115,28 @@ private def projectLiveSourceExcerptNow {m : Type → Type} [Monad m] [MonadEnv 
   let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels
   if ← isCancelledNow then return ()
+  if let some existing := (SessionPrivate.liveSourceExcerptsExt.getState env)[excerpt.key]? then
+    if existing.request != excerpt then
+      Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] conflicting source excerpt identity: {excerpt.key}"
+      return ()
   let prevState := prevPrefixState env excerpt.context registered
   match ← (SessionPrivate.analyzeLiveExcerpt excerpt.context registered prevState excerpt coreCancels checkProfile? : BaseIO _) with
   | .cancelled => return ()
   | .latched =>
     if ← isCancelledNow then return ()
-    eraseLiveSourceExcerpt excerpt.key
+    clearLiveSourceExcerptSnapshot excerpt
   | .profileRejected msg =>
     if ← isCancelledNow then return ()
-    eraseLiveSourceExcerpt excerpt.key
+    clearLiveSourceExcerptSnapshot excerpt
     Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] {msg}"
   | .failed err failedCmd? langId? overlayReleased =>
     let cancelled ← isCancelledNow
     let failedStartup := failedCmd?.isSome
     if !cancelled then
-      eraseLiveSourceExcerpt excerpt.key
+      clearLiveSourceExcerptSnapshot excerpt
       if failedStartup || overlayReleased then
-        let langChanged := match langId? with
-          | some lang => prevState.languageId?.any (· != lang)
-          | none => false
-        let updated : SessionPrivate.LivePrefixState := {
-          registrationId := registered.registrationId
-          languageId? := langId? <|> prevState.languageId?
-          analysisId? := none
-          requests := if langChanged then #[] else prevState.requests
-          generatedErrors := if langChanged then #[] else prevState.generatedErrors
-          startupFailed := failedStartup }
+        let updated := transitionExcerptPrefixState registered.registrationId prevState
+          langId? overlayReleased failedStartup
         modifyEnv fun env =>
           SessionPrivate.livePrefixExt.setState env ((SessionPrivate.livePrefixExt.getState env).insert excerpt.context updated)
     if !cancelled || err matches .cleanup .. then
@@ -127,19 +146,14 @@ private def projectLiveSourceExcerptNow {m : Type → Type} [Monad m] [MonadEnv 
       Lean.logWarningAt fallbackRef s!"[rosetta:{excerpt.context}] live source excerpt failed: {detail}"
   | .ok captured langId overlayReleased =>
     if ← isCancelledNow then return ()
-    let langChanged := prevState.languageId?.any (· != langId)
-    let updated : SessionPrivate.LivePrefixState := {
-      registrationId := registered.registrationId
-      languageId? := some langId
-      analysisId? := if overlayReleased || langChanged then none else prevState.analysisId?
-      requests := if langChanged then #[] else prevState.requests
-      generatedErrors := if langChanged then #[] else prevState.generatedErrors
-      startupFailed := false }
+    let updated := transitionExcerptPrefixState registered.registrationId prevState
+      (some langId) overlayReleased false
     modifyEnv fun env =>
       let env := SessionPrivate.livePrefixExt.setState env
         ((SessionPrivate.livePrefixExt.getState env).insert excerpt.context updated)
       SessionPrivate.liveSourceExcerptsExt.setState env
-        ((SessionPrivate.liveSourceExcerptsExt.getState env).insert captured.key captured)
+        ((SessionPrivate.liveSourceExcerptsExt.getState env).insert captured.key
+          { request := excerpt, snapshot? := some captured })
     projectSourceSnapshotToEditor excerpt.context captured.snapshot fallbackRef sourceIndex? addHover
 
 private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
@@ -248,17 +262,29 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
 registered for `excerpt.context`, re-capture `excerpt` directly against the
 persistent warm Rosetta session (freshness is the last capture; no persistent
-excerpt cache is maintained across projections), record the captured
-`SourceExcerptSnapshot` in `env` for read-only editor/Infoview consumers
-(`liveSourceExcerpt?`), and project its bounded sanitized diagnostics and
-optional excerpt hover preview onto `fallbackRef`. If the excerpt target
-collides with a static warm overlay for `excerpt.context`, the held overlay is
-released so on-demand code-block hovers safely fall back until a subsequent
-`projectLiveRequest` re-establishes the overlay. Inside
+excerpt cache is maintained across projections, and editing external files alone
+does not trigger Lean re-elaboration—re-elaboration or explicit reprojection is
+required to refresh). Records the captured `SourceExcerptSnapshot` in `env` for
+read-only editor/Infoview consumers (`liveSourceExcerpt? env excerpt`) and
+projects its bounded sanitized diagnostics (errors prioritized stably before
+warnings and informational messages) and optional excerpt hover preview onto
+`fallbackRef`. Pass a reusable `EditorSourceIndex` when projecting multiple
+directives in the same buffer.
+
+Conflicting requests sharing `excerpt.key` with a different context or target
+emit a warning without running the prover or overwriting/erasing the earlier
+entry; repeated identical placements are allowed. If the excerpt target (or a
+`.definition` probe on a static-overlay profile, which reuses the profile's
+overlay URI even when the resolved definition is external) collides with the
+warm overlay for `excerpt.context`, the held overlay is released so on-demand
+code-block hovers safely fall back until a subsequent `projectLiveRequest`
+re-establishes the overlay (register separate contexts when continuous code
+hovers alongside `.definition` excerpts are important). Inside
 `withDeferredLiveProjections`, enqueues the excerpt in authored order alongside
 `projectLiveRequest` calls and flushes only on outermost commit. Never fails
 document elaboration: cancellations return silently and other errors clear any
-stale snapshot for `excerpt.key` and emit a warning at `fallbackRef`. -/
+stale snapshot for the exact same `excerpt` and emit a warning at
+`fallbackRef`. -/
 @[nospecialize]
 def projectLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]

@@ -1088,7 +1088,7 @@ run_cmd do
             VersoRosetta.projectLiveSourceExcerpt { ex1 with context := "ex-never" } spanStx
         let (_, stInert) ← (actInert.run (mkCmdCtx none)).run (Lean.Elab.Command.mkState env {} opts)
         unless stInert.messages.toList.isEmpty &&
-            (VersoRosetta.liveSourceExcerpt? stInert.env ex1.key).isNone do
+            (VersoRosetta.liveSourceExcerpt? stInert.env { ex1 with context := "ex-never" }).isNone do
           Lean.throwError "inert live source excerpt emitted messages or snapshot"
 
       -- (b) Startup failure latches across two projectLiveSourceExcerpt calls.
@@ -1107,7 +1107,7 @@ run_cmd do
         s == .warning && t.contains "[rosetta:ex-fail] live source excerpt failed:" &&
         t.contains "/nonexistent/rosetta-ex-fail"
       unless startWarns.length == 1 && !stFailStart.messages.hasErrors &&
-          (VersoRosetta.liveSourceExcerpt? stFailStart.env ex1.key).isNone do
+          (VersoRosetta.liveSourceExcerpt? stFailStart.env { ex1 with context := "ex-fail" }).isNone do
         Lean.throwError m!"expected single latched startup warning for live excerpt, got: {repr failStartList}"
 
       -- (c) Live capture, Infoview lookup, diagnostics + CustomHover, re-capture on every projection
@@ -1121,10 +1121,13 @@ run_cmd do
         VersoRosetta.registerLiveContext "ex-mock" { profile := mkExProfile }
       let stCap1 ← runExCmd stReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
-      let some got1 := VersoRosetta.liveSourceExcerpt? stCap1.env ex1.key
+      let some got1 := VersoRosetta.liveSourceExcerpt? stCap1.env ex1
         | Lean.throwError "missing liveSourceExcerpt? after capture"
       unless got1.snapshot.text == "line one\nline two ```ticks```" do
         Lean.throwError m!"unexpected live excerpt text: {repr got1.snapshot.text}"
+      -- Mismatched target lookup returns none even when key matches.
+      unless (VersoRosetta.liveSourceExcerpt? stCap1.env { ex1 with target := .fileLines "Sample.mock" 1 1 }).isNone do
+        Lean.throwError "liveSourceExcerpt? returned snapshot for mismatched target"
       let cap1Msgs ← stCap1.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
       unless cap1Msgs.any (fun (s, t) =>
           s == .warning && t.contains "[rosetta:ex-mock]" &&
@@ -1146,7 +1149,7 @@ run_cmd do
       let cap2Hovers := stCap2.infoState.trees.foldl (init := #[]) fun acc t =>
         collectHovers stCap2.infoState t acc
       unless (← collectCount.get) == 2 && cap2Hovers.isEmpty &&
-          (VersoRosetta.liveSourceExcerpt? stCap2.env ex1Alias.key).any (·.key == ex1Alias.key) do
+          (VersoRosetta.liveSourceExcerpt? stCap2.env ex1Alias).any (·.key == ex1Alias.key) do
         Lean.throwError m!"re-capture or addHover := false failed (collectCount={← collectCount.get}, hovers={cap2Hovers.size})"
 
       -- Cancelled token suppresses capture and emits nothing.
@@ -1155,7 +1158,7 @@ run_cmd do
       let stCancelled ← runExCmd stReg.env (some cancelEx) do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
       unless (← collectCount.get) == 2 && stCancelled.messages.toList.isEmpty &&
-          (VersoRosetta.liveSourceExcerpt? stCancelled.env ex1.key).isNone do
+          (VersoRosetta.liveSourceExcerpt? stCancelled.env ex1).isNone do
         Lean.throwError "cancelled live excerpt ran or projected result"
 
       -- Editing the external file on disk is reflected immediately on reprojection.
@@ -1164,17 +1167,18 @@ run_cmd do
       let stUpdated ← runExCmd stCap1.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
       unless (← collectCount.get) == 3 && stUpdated.messages.toList.isEmpty &&
-          (VersoRosetta.liveSourceExcerpt? stUpdated.env ex1.key).any
+          (VersoRosetta.liveSourceExcerpt? stUpdated.env ex1).any
             (·.snapshot.text == "updated line one!\nupdated line two!") do
         Lean.throwError m!"disk edit was not reflected on reprojection (collectCount={← collectCount.get})"
 
-      -- (c2) Bounded diagnostics per directive with omitted-count summary preserving highest omitted severity.
+      -- (c2) Bounded diagnostics per directive: errors shown first stably before warnings/info,
+      --      plus omitted-count summary preserving highest omitted severity.
       let manyDiags : Array Lean.Lsp.Diagnostic := #[
-        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .information, message := "diag-0" },
-        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .warning, message := "diag-1" },
-        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .information, message := "diag-2" },
-        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .warning, message := "diag-3" },
-        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .error, message := "diag-4-hidden-error" }]
+        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .information, message := "diag-info-0" },
+        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .warning, message := "diag-warn-1" },
+        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .error, message := "diag-err-2" },
+        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .warning, message := "diag-warn-3" },
+        { range := ⟨⟨0, 0⟩, ⟨0, 1⟩⟩, severity? := some .error, message := "diag-err-4" }]
       let manySnap : Rosetta.SourceSnapshot := {
         uri := (System.Uri.pathToUri srcFile : String)
         range := ⟨⟨0, 0⟩, ⟨0, 5⟩⟩, text := "hello", languageId := "mock"
@@ -1183,10 +1187,15 @@ run_cmd do
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectSourceSnapshotToEditor "ex-bound" manySnap spanStx none true 3
       let boundedMsgs ← stBounded.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
-      unless boundedMsgs.length == 4 &&
-          boundedMsgs.any (fun (s, t) => s == .error && t.contains "... and 2 more diagnostic(s) omitted") &&
-          !boundedMsgs.any (fun (_, t) => t.contains "diag-4-hidden-error") do
-        Lean.throwError m!"bounded excerpt diagnostics mismatch: {repr boundedMsgs}"
+      let boundedOrderOk : Bool := match boundedMsgs with
+        | [(s0, t0), (s1, t1), (s2, t2), (s3, t3)] =>
+          s0 == .error && t0.contains "diag-err-2" &&
+          s1 == .error && t1.contains "diag-err-4" &&
+          s2 == .warning && t2.contains "diag-warn-1" &&
+          s3 == .warning && t3.contains "... and 2 more diagnostic(s) omitted"
+        | _ => false
+      unless boundedOrderOk do
+        Lean.throwError m!"bounded excerpt diagnostics errors-first mismatch: {repr boundedMsgs}"
 
       -- (d) Coexistence with projectLiveRequest: non-colliding preserves warm overlay;
       --     colliding target releases overlay (hover safely falls back) and reads disk file;
@@ -1205,7 +1214,7 @@ run_cmd do
         Lean.throwError "non-colliding live excerpt unexpectedly cleared warm overlay active analysis"
       let stCollide ← runExCmd stCoexist.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt exOverlay spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stCollide.env exOverlay.key).any
+      unless (VersoRosetta.liveSourceExcerpt? stCollide.env exOverlay).any
             (·.snapshot.text == "disk overlay line 1\ndisk overlay line 2") &&
           (VersoRosetta.Internal.livePrefixAnalysisId? stCollide.env "ex-mock").isNone &&
           (← VersoRosetta.Internal.liveActiveAnalysisId? "ex-mock").isNone do
@@ -1223,8 +1232,8 @@ run_cmd do
       -- (e) Re-registering clears liveSourceExcerpt? in env.
       let stReReg ← runExCmd stRecovered.env none do
         VersoRosetta.registerLiveContext "ex-mock" { profile := mkExProfile }
-      unless (VersoRosetta.liveSourceExcerpt? stReReg.env ex1.key).isNone &&
-          (VersoRosetta.liveSourceExcerpt? stReReg.env exOverlay.key).isNone do
+      unless (VersoRosetta.liveSourceExcerpt? stReReg.env ex1).isNone &&
+          (VersoRosetta.liveSourceExcerpt? stReReg.env exOverlay).isNone do
         Lean.throwError "registerLiveContext did not clear liveSourceExcerpt? for re-registered context"
 
       -- (f) Transactional withDeferredLiveProjections: rollback skips capture; commit flushes it.
@@ -1235,34 +1244,73 @@ run_cmd do
           return (none : Option Unit)
         unless res.isNone do Lean.throwError "expected rolled-back deferred excerpt scope"
       unless (← collectCount.get) == countBeforeTx &&
-          (VersoRosetta.liveSourceExcerpt? stTxAbort.env ex1.key).isNone do
+          (VersoRosetta.liveSourceExcerpt? stTxAbort.env ex1).isNone do
         Lean.throwError "rolled-back withDeferredLiveProjections ran live excerpt"
       let stTxCommit ← runExCmd stReReg.env none do
         let res ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
           VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
-          unless (VersoRosetta.liveSourceExcerpt? (← Lean.getEnv) ex1.key).isNone do
+          unless (VersoRosetta.liveSourceExcerpt? (← Lean.getEnv) ex1).isNone do
             Lean.throwError "deferred live excerpt ran before commit"
           return some ()
         unless res.isSome do Lean.throwError "expected committed deferred excerpt scope"
       unless (← collectCount.get) == countBeforeTx + 1 &&
-          (VersoRosetta.liveSourceExcerpt? stTxCommit.env ex1.key).any
+          (VersoRosetta.liveSourceExcerpt? stTxCommit.env ex1).any
             (·.snapshot.text == "updated line one!\nupdated line two!") do
         Lean.throwError "committed withDeferredLiveProjections did not flush live excerpt"
 
-      -- (g) checkProfile? rejection and missing-file failure erase stale liveSourceExcerpt? and warn.
+      -- (f2) Live excerpt identity conflicts: two conflicting targets with the same key in one
+      --      deferred scope warn without overwriting or erasing the first; identical repeat succeeds;
+      --      failing conflicting request cannot erase the first request's snapshot.
+      let idReq1 : Rosetta.SourceExcerptRequest := {
+        key := "shared-id-key", context := "ex-mock", target := .fileLines "Sample.mock" 1 1 }
+      let idReq2 : Rosetta.SourceExcerptRequest := {
+        key := "shared-id-key", context := "ex-mock", target := .fileLines "Sample.mock" 2 2 }
+      let idReqMissing : Rosetta.SourceExcerptRequest := {
+        key := "shared-id-key", context := "ex-mock", target := .fileLines "NoSuchFile.mock" 1 1 }
+      let countBeforeId ← collectCount.get
+      let stIdConflict ← runExCmd stReReg.env none do
+        let res ← Lean.Elab.Command.liftCoreM <| VersoRosetta.withDeferredLiveProjections do
+          VersoRosetta.projectLiveSourceExcerpt idReq1 spanStx
+          VersoRosetta.projectLiveSourceExcerpt idReq2 spanStx
+          return some ()
+        unless res.isSome do Lean.throwError "expected committed identity-conflict scope"
+      let idConflictMsgs ← stIdConflict.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless (← collectCount.get) == countBeforeId + 1 &&
+          (VersoRosetta.liveSourceExcerpt? stIdConflict.env idReq1).any (·.snapshot.text == "updated line one!") &&
+          (VersoRosetta.liveSourceExcerpt? stIdConflict.env idReq2).isNone &&
+          idConflictMsgs.any (fun (s, t) => s == .warning && t.contains "conflicting source excerpt identity: shared-id-key") do
+        Lean.throwError m!"conflicting excerpt identity in deferred scope failed: count={← collectCount.get}, msgs={repr idConflictMsgs}"
+      -- Identical repeated placement is allowed and re-captures cleanly.
+      let stIdRepeat ← runExCmd stIdConflict.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt idReq1 spanStx
+      unless (← collectCount.get) == countBeforeId + 2 &&
+          stIdRepeat.messages.toList.isEmpty &&
+          (VersoRosetta.liveSourceExcerpt? stIdRepeat.env idReq1).any (·.snapshot.text == "updated line one!") do
+        Lean.throwError "identical repeated live excerpt placement failed"
+      -- Failing conflicting request (missing file or checkProfile? rejection) must NOT erase idReq1's snapshot.
+      let stIdFailConflict ← runExCmd stIdRepeat.env none do
+        Lean.Elab.Command.liftCoreM <|
+          VersoRosetta.projectLiveSourceExcerpt idReqMissing spanStx
+            (checkProfile? := some fun _ => .error "should not erase idReq1")
+      let idFailMsgs ← stIdFailConflict.messages.toList.mapM (·.data.toString)
+      unless (VersoRosetta.liveSourceExcerpt? stIdFailConflict.env idReq1).any (·.snapshot.text == "updated line one!") &&
+          idFailMsgs.any (·.contains "conflicting source excerpt identity: shared-id-key") do
+        Lean.throwError m!"failing conflicting excerpt erased idReq1 or missed conflict warning: {repr idFailMsgs}"
+
+      -- (g) checkProfile? rejection and missing-file failure erase stale liveSourceExcerpt? for the SAME request and warn.
       let stRejected ← runExCmd stTxCommit.env none do
         Lean.Elab.Command.liftCoreM <|
           VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
             (checkProfile? := some fun _ => .error "disallowed excerpt profile")
       let rejMsgs ← stRejected.messages.toList.mapM (·.data.toString)
-      unless (VersoRosetta.liveSourceExcerpt? stRejected.env ex1.key).isNone &&
+      unless (VersoRosetta.liveSourceExcerpt? stRejected.env ex1).isNone &&
           rejMsgs.any (·.contains "disallowed excerpt profile") do
         Lean.throwError m!"checkProfile? rejection did not clear stale excerpt or warn: {repr rejMsgs}"
       IO.FS.removeFile srcFile
       let stDeleted ← runExCmd stTxCommit.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt ex1 spanStx
       let delMsgs ← stDeleted.messages.toList.mapM (·.data.toString)
-      unless (VersoRosetta.liveSourceExcerpt? stDeleted.env ex1.key).isNone &&
+      unless (VersoRosetta.liveSourceExcerpt? stDeleted.env ex1).isNone &&
           delMsgs.any (·.contains "live source excerpt failed:") do
         Lean.throwError m!"deleted external file did not clear stale excerpt or warn: {repr delMsgs}"
       let closeEx? ← VersoRosetta.closeLiveSession "ex-mock"
@@ -1285,7 +1333,7 @@ run_cmd do
           VersoRosetta.projectLiveSourceExcerpt declEx spanStx
           return (none : Option Unit)
         unless res.isNone do Lean.throwError "expected rolled-back Lean excerpt scope"
-      unless (VersoRosetta.liveSourceExcerpt? stLeanAbort.env declEx.key).isNone &&
+      unless (VersoRosetta.liveSourceExcerpt? stLeanAbort.env declEx).isNone &&
           stLeanAbort.messages.toList.isEmpty do
         Lean.throwError "rolled-back Lean excerpt performed work"
       let stLeanDecl1 ← runExCmd stLeanReg.env none do
@@ -1295,7 +1343,7 @@ run_cmd do
         unless res.isSome do Lean.throwError "expected committed Lean excerpt scope"
       let decl1Hovers := stLeanDecl1.infoState.trees.foldl (init := #[]) fun acc t =>
         collectHovers stLeanDecl1.infoState t acc
-      unless (VersoRosetta.liveSourceExcerpt? stLeanDecl1.env declEx.key).any
+      unless (VersoRosetta.liveSourceExcerpt? stLeanDecl1.env declEx).any
             (·.snapshot.text == "def doubleSpec (n : Nat) : Nat := n + n") &&
           stLeanDecl1.messages.toList.isEmpty &&
           decl1Hovers.any (fun (_, md) => md.contains "DeclSpec.lean:1" && md.contains "doubleSpec") do
@@ -1304,7 +1352,7 @@ run_cmd do
       let stLeanDecl2 ← runExCmd stLeanDecl1.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt declEx spanStx
       let decl2Msgs ← stLeanDecl2.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
-      unless (VersoRosetta.liveSourceExcerpt? stLeanDecl2.env declEx.key).any
+      unless (VersoRosetta.liveSourceExcerpt? stLeanDecl2.env declEx).any
             (·.snapshot.text == "def doubleSpec (n : Nat) : Nat := \"bad\"") &&
           decl2Msgs.any (fun (s, t) =>
             s == .error && t.contains "[rosetta:ex-lean]" &&
@@ -1322,7 +1370,7 @@ run_cmd do
         key := "ex-lean-dep", context := "ex-lean", target := .fileLines "Target.lean" 1 1 }
       let stDep1 ← runExCmd stLeanDecl2.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt depEx spanStx
-      let some depSnap1 := VersoRosetta.liveSourceExcerpt? stDep1.env depEx.key
+      let some depSnap1 := VersoRosetta.liveSourceExcerpt? stDep1.env depEx
         | Lean.throwError "missing Target.lean excerpt on first projection"
       let hash1 := VersoRosetta.sourceContentHash depSnap1.snapshot.text
       unless stDep1.messages.toList.isEmpty && hash1 == "86093bf71b42514d" do
@@ -1330,7 +1378,7 @@ run_cmd do
       IO.FS.writeFile depValue "B"
       let stDep2 ← runExCmd stDep1.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt depEx spanStx
-      let some depSnap2 := VersoRosetta.liveSourceExcerpt? stDep2.env depEx.key
+      let some depSnap2 := VersoRosetta.liveSourceExcerpt? stDep2.env depEx
         | Lean.throwError "missing Target.lean excerpt on second projection"
       let hash2 := VersoRosetta.sourceContentHash depSnap2.snapshot.text
       let dep2Msgs ← stDep2.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
@@ -1338,6 +1386,68 @@ run_cmd do
           dep2Msgs.any (fun (s, t) =>
             s == .error && t.contains "[rosetta:ex-lean]" && t.contains "Target.lean:1:") do
         Lean.throwError m!"dependency-only edit (value.txt A -> B) did not surface type error on reprojection (hash1={hash1}, hash2={hash2}, msgs={repr dep2Msgs})"
+
+      --     (h3) Real `lean --server` external bare-CR and CR-CR-LF rejection + CRLF acceptance on live path.
+      let liveBareCR := exDir / "LiveBareCR.lean"
+      let liveCRCRLF := exDir / "LiveCRCRLF.lean"
+      let liveCRLF := exDir / "LiveCRLF.lean"
+      IO.FS.writeFile liveBareCR "def foo := 0\rdef exampleTest : Nat := \"wrong\"\n"
+      IO.FS.writeFile liveCRCRLF "def foo := 0\r\r\ndef exampleTest : Nat := \"wrong\"\n"
+      IO.FS.writeFile liveCRLF "def foo := 0\r\ndef exampleTest : Nat := \"wrong\"\r\n"
+      for (key, path) in #[("ex-lean-bare-cr", "LiveBareCR.lean"), ("ex-lean-crcrlf", "LiveCRCRLF.lean")] do
+        let crEx : Rosetta.SourceExcerptRequest := {
+          key, context := "ex-lean", target := .fileLines path 2 2 }
+        let stCrBad ← runExCmd stDep2.env none do
+          Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt crEx spanStx
+        let crBadMsgs ← stCrBad.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+        unless (VersoRosetta.liveSourceExcerpt? stCrBad.env crEx).isNone &&
+            crBadMsgs.any (fun (s, t) => s == .warning && t.contains "bare CR line ending") do
+          Lean.throwError m!"live Lean excerpt accepted {path} bare CR: {repr crBadMsgs}"
+      let crlfEx : Rosetta.SourceExcerptRequest := {
+        key := "ex-lean-crlf", context := "ex-lean", target := .fileLines "LiveCRLF.lean" 2 2 }
+      let stCrlfOk ← runExCmd stDep2.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt crlfEx spanStx
+      let crlfMsgs ← stCrlfOk.messages.toList.mapM fun m => return (m.severity, ← m.data.toString)
+      unless (VersoRosetta.liveSourceExcerpt? stCrlfOk.env crlfEx).any
+            (·.snapshot.text == "def exampleTest : Nat := \"wrong\"") &&
+          crlfMsgs.any (fun (s, t) =>
+            s == .error && t.contains "[rosetta:ex-lean]" && t.contains "Type mismatch") do
+        Lean.throwError m!"live Lean CRLF excerpt missed expected type mismatch: {repr crlfMsgs}"
+
+      --     (h4) Mixed `lspCode -> .definition -> lspCode` workflow on a static Lean overlay profile:
+      --          `.definition` reuses the static overlay URI (invalidating warm code hover to safe fallback)
+      --          even for an external declaration (`Nat.add`), and the following `lspCode` recovers cleanly.
+      let mixCode1 : Rosetta.Request := {
+        key := "mix-c1", context := "ex-lean", kind := .code, text := "def mixOne : Nat := 1\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let mixDefEx : Rosetta.SourceExcerptRequest := {
+        key := "mix-def-add", context := "ex-lean", target := .definition "Nat.add" 0 }
+      let mixCode2 : Rosetta.Request := {
+        key := "mix-c2", context := "ex-lean", kind := .code, text := "def mixTwo : Nat := mixOne + 1\n"
+        origins := #[⟨"authored:///<editor>", 0, 0⟩, ⟨"authored:///<editor>", 1, 0⟩] }
+      let stMix1 ← runExCmd stLeanReg.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest mixCode1 spanStx
+      let some mixId1 := VersoRosetta.Internal.livePrefixAnalysisId? stMix1.env "ex-lean"
+        | Lean.throwError "mixed workflow step 1 missing active analysisId"
+      unless (← VersoRosetta.Internal.liveActiveAnalysisId? "ex-lean") == some mixId1 &&
+          stMix1.messages.toList.isEmpty do
+        Lean.throwError "mixed workflow step 1 did not establish warm code overlay"
+      let stMix2 ← runExCmd stMix1.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt mixDefEx spanStx
+      unless (VersoRosetta.liveSourceExcerpt? stMix2.env mixDefEx).any
+            (·.snapshot.text.contains "add") &&
+          (VersoRosetta.Internal.livePrefixAnalysisId? stMix2.env "ex-lean").isNone &&
+          (← VersoRosetta.Internal.liveActiveAnalysisId? "ex-lean").isNone do
+        Lean.throwError "mixed workflow step 2 (.definition Nat.add) did not capture or invalidate warm code overlay"
+      let stMix3 ← runExCmd stMix2.env none do
+        Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveRequest mixCode2 spanStx
+      let some mixId2 := VersoRosetta.Internal.livePrefixAnalysisId? stMix3.env "ex-lean"
+        | Lean.throwError "mixed workflow step 3 did not recover active analysisId"
+      unless mixId2 != mixId1 &&
+          (← VersoRosetta.Internal.liveActiveAnalysisId? "ex-lean") == some mixId2 &&
+          stMix3.messages.toList.isEmpty do
+        Lean.throwError "mixed workflow step 3 did not recover warm code overlay cleanly"
+
       let closeLeanEx? ← VersoRosetta.closeLiveSession "ex-lean"
       unless closeLeanEx?.any (·.complete) do
         Lean.throwError "ex-lean session did not close cleanly"
@@ -1364,16 +1474,16 @@ run_cmd do
         VersoRosetta.registerLiveContext "ex-retarget" { profile := mkSymProf }
       let stSym1 ← runExCmd stSymReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt symEx spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stSym1.env symEx.key).any (·.snapshot.text == "A") &&
+      unless (VersoRosetta.liveSourceExcerpt? stSym1.env symEx).any (·.snapshot.text == "A") &&
           (← symCollects.get) == 1 do
         Lean.throwError "expected initial symlink capture 'A'"
       let lnB ← IO.Process.output { cmd := "ln", args := #["-sf", symB.toString, symLink.toString] }
       unless lnB.exitCode == 0 do Lean.throwError "failed to retarget symlink B"
       let stSym2 ← runExCmd stSym1.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt symEx spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stSym2.env symEx.key).any (·.snapshot.text == "B") &&
+      unless (VersoRosetta.liveSourceExcerpt? stSym2.env symEx).any (·.snapshot.text == "B") &&
           (← symCollects.get) == 2 do
-        Lean.throwError m!"retargeted symlink returned stale excerpt (collects={← symCollects.get}, text={repr ((VersoRosetta.liveSourceExcerpt? stSym2.env symEx.key).map (·.snapshot.text))})"
+        Lean.throwError m!"retargeted symlink returned stale excerpt (collects={← symCollects.get}, text={repr ((VersoRosetta.liveSourceExcerpt? stSym2.env symEx).map (·.snapshot.text))})"
 
       -- (i1b) Server-resolved `.definition` targets reflect retargeted symlinks immediately.
       let defScopeMock ← IO.FS.realPath "../tests/lsp/mock_server.py"
@@ -1403,14 +1513,14 @@ run_cmd do
         VersoRosetta.registerLiveContext "ex-def-uncached" { profile := mkDefProf }
       let stDef1 ← runExCmd stDefReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt defEx spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stDef1.env defEx.key).any (·.snapshot.text == "Needle") do
+      unless (VersoRosetta.liveSourceExcerpt? stDef1.env defEx).any (·.snapshot.text == "Needle") do
         Lean.throwError "expected initial .definition capture 'Needle'"
       let lnDefB ← IO.Process.output { cmd := "ln", args := #["-sf", defFileB.toString, defLink.toString] }
       unless lnDefB.exitCode == 0 do Lean.throwError "failed to retarget def symlink B"
       let stDef2 ← runExCmd stDef1.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt defEx spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stDef2.env defEx.key).any (·.snapshot.text == "Needle := new") do
-        Lean.throwError m!"retargeted .definition returned stale excerpt: {repr ((VersoRosetta.liveSourceExcerpt? stDef2.env defEx.key).map (·.snapshot.text))}"
+      unless (VersoRosetta.liveSourceExcerpt? stDef2.env defEx).any (·.snapshot.text == "Needle := new") do
+        Lean.throwError m!"retargeted .definition returned stale excerpt: {repr ((VersoRosetta.liveSourceExcerpt? stDef2.env defEx).map (·.snapshot.text))}"
 
       -- (i2) File modified OR deleted during collectDiagnostics is reflected cleanly on subsequent capture.
       let raceFile := exDir / "race.mock"
@@ -1440,14 +1550,14 @@ run_cmd do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt raceEx spanStx
       let stRace2 ← runExCmd stRaceReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt raceEx spanStx
-      unless (VersoRosetta.liveSourceExcerpt? stRace2.env raceEx.key).any (·.snapshot.text == "new and longer") do
-        Lean.throwError m!"in-flight edit was not reflected on reprojection: {repr ((VersoRosetta.liveSourceExcerpt? stRace2.env raceEx.key).map (·.snapshot.text))}"
+      unless (VersoRosetta.liveSourceExcerpt? stRace2.env raceEx).any (·.snapshot.text == "new and longer") do
+        Lean.throwError m!"in-flight edit was not reflected on reprojection: {repr ((VersoRosetta.liveSourceExcerpt? stRace2.env raceEx).map (·.snapshot.text))}"
       discard <| runExCmd stRaceReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt delRaceEx spanStx
       let stDelRace2 ← runExCmd stRaceReg.env none do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt delRaceEx spanStx
       let delRaceMsgs ← stDelRace2.messages.toList.mapM (·.data.toString)
-      unless (VersoRosetta.liveSourceExcerpt? stDelRace2.env delRaceEx.key).isNone &&
+      unless (VersoRosetta.liveSourceExcerpt? stDelRace2.env delRaceEx).isNone &&
           delRaceMsgs.any (·.contains "live source excerpt failed:") do
         Lean.throwError m!"in-flight deletion did not fail cleanly on reprojection: {repr delRaceMsgs}"
 
@@ -1505,7 +1615,7 @@ run_cmd do
         Lean.Elab.Command.liftCoreM <| VersoRosetta.projectLiveSourceExcerpt satEx spanStx
       let sat2Msgs ← stSat2.messages.toList.mapM (·.data.toString)
       unless sat2Msgs.isEmpty &&
-          (VersoRosetta.liveSourceExcerpt? stSat2.env satEx.key).any (·.snapshot.text == "sat ok") do
+          (VersoRosetta.liveSourceExcerpt? stSat2.env satEx).any (·.snapshot.text == "sat ok") do
         Lean.throwError m!"subsequent capture after documentCleanup stayed wedged: {repr sat2Msgs}"
 
       -- (i4) Consistent bare-CR boundary in projectSourceSnapshotToEditor with and without EditorSourceIndex.
