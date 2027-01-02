@@ -177,6 +177,9 @@ def compileRenderers (snap : Rosetta.SourceSnapshot) :
   VersoRosetta.snapshotHtml snap
 
 public def main : IO Unit := do
+  unless VersoRosetta.sourceContentHash "a\r\nb\n" == Rosetta.contentHash "a\nb\n" &&
+      VersoRosetta.sourceContentHash "α\r\n😀\n" == Rosetta.contentHash "α\n😀\n" do
+    throw (IO.userError "VersoRosetta.sourceContentHash and Rosetta.contentHash diverged")
   let tomlDir ← IO.FS.realPath "../dep-pkg/modules/chapters"
   let leanDir ← IO.FS.realPath "../lean-dep/nested/modules/chapters"
   for (part, file, expectedPkg, bodyLine, refLine, refCol, expectedExcerpts) in #[
@@ -279,6 +282,9 @@ def main():
              "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.fileLines\n#check Rosetta.SourceTarget.validate\n"
              "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
              "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
+             "#check Rosetta.contentHash\n"
+             "#check Rosetta.RequestSnapshot.contentHash\n"
+             "#check Rosetta.SourceSnapshot.contentHash\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
              "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n"
              "#check Rosetta.snapshotLocation\n#check Rosetta.snapshotSymbol\n"

@@ -249,9 +249,42 @@ private def sourceSnapshotChecks : IO Unit := do
       s!"snapshot accepted an extent inconsistent with its text: {toJson wrongRange}"
   check (!(SourceSnapshot.parseJson "{").isOk) "source snapshot accepted malformed JSON"
 
+private def contentHashChecks : IO Unit := do
+  let isLowerHex (s : String) : Bool :=
+    s.length == 16 && s.all fun c => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+  for sample in #[
+      "",
+      "def x := 1\n",
+      "def x := 1\r\n",
+      "α\r\n😀\n",
+      "line1\rline2",
+      "example : (include_str \"value.txt\") = \"A\" := rfl"] do
+    let digest := Rosetta.contentHash sample
+    check (isLowerHex digest) s!"contentHash is not 16 lowercase hex chars: {repr digest}"
+    check (digest == (hash sample.crlfToLf).toBitVec.toHex)
+      s!"contentHash diverged from legacy sourceContentHash formula for {repr sample}"
+  check (Rosetta.contentHash "example : (include_str \"value.txt\") = \"A\" := rfl" == "86093bf71b42514d")
+    "contentHash golden vector mismatch"
+  check (Rosetta.contentHash "a\r\nb\r\n" == Rosetta.contentHash "a\nb\n")
+    "contentHash did not normalize CRLF to LF"
+  check (Rosetta.contentHash "a\rb" != Rosetta.contentHash "a\nb")
+    "contentHash unexpectedly normalized bare CR"
+  check (Rosetta.contentHash "def x := 1" != Rosetta.contentHash "def x := 2")
+    "contentHash did not change when text changed"
+  let reqSnap : RequestSnapshot := {
+    key := "k", context := "c", kind := .code, text := "a\r\nb"
+    languageId := "lean4", tokens := .unsupported, diagnostics := #[], queries := #[] }
+  let srcSnap : SourceSnapshot := {
+    uri := "file:///tmp/a.lean", range := range 0 0 1 1, text := "a\nb"
+    languageId := "lean4", tokens := .unsupported, diagnostics := #[], queries := #[] }
+  check (reqSnap.contentHash == Rosetta.contentHash "a\nb" &&
+      srcSnap.contentHash == reqSnap.contentHash)
+    "RequestSnapshot.contentHash / SourceSnapshot.contentHash mismatch"
+
 public def run : IO Unit := do
   pureChecks
   bundleChecks
   sourceSnapshotChecks
+  contentHashChecks
 
 end RosettaTestSuite.PureAndDocuments

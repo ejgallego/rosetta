@@ -69,10 +69,31 @@ structure RequestSnapshot where
   queries : Array QuerySnapshot
 deriving ToJson, FromJson
 
+/-- Canonical 64-bit lowercase hexadecimal fingerprint of CRLF-normalized
+source text (`text.crlfToLf`), intended for binding review records together
+with a request key / `SourceTarget` selector and context.
+
+Limits:
+- Normalizes `"\r\n"` to `"\n"` (matching Lean's `FileMap.source`); bare `"\r"`
+  is preserved.
+- Uses Lean's built-in 64-bit `String.hash`, so output is non-cryptographic and
+  not guaranteed stable across Lean toolchain upgrades.
+- Provides **no verification, freshness, or integrity guarantee**: dependencies,
+  prover options, or workspace state can change analysis results while
+  `contentHash` remains identical. -/
+def contentHash (text : String) : String :=
+  (hash text.crlfToLf).toBitVec.toHex
+
 /-- Check whether this snapshot matches the analyzable content of `request`. -/
 def RequestSnapshot.matchesRequest (snapshot : RequestSnapshot) (request : Request) : Bool :=
   snapshot.key == request.key && snapshot.context == request.context &&
     snapshot.kind == request.kind && snapshot.text == request.text
+
+/-- Canonical 64-bit lowercase hex fingerprint of `snapshot.text`
+(`Rosetta.contentHash`). Binds displayed text only (no analysis freshness or
+integrity guarantee). -/
+def RequestSnapshot.contentHash (snapshot : RequestSnapshot) : String :=
+  Rosetta.contentHash snapshot.text
 
 /-- Portable LSP analysis facts for a range inside a workspace document. -/
 structure SourceSnapshot where
@@ -84,6 +105,12 @@ structure SourceSnapshot where
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot
 deriving ToJson, FromJson
+
+/-- Canonical 64-bit lowercase hex fingerprint of `snapshot.text`
+(`Rosetta.contentHash`). Binds displayed text only (no analysis freshness or
+integrity guarantee). -/
+def SourceSnapshot.contentHash (snapshot : SourceSnapshot) : String :=
+  Rosetta.contentHash snapshot.text
 
 /-- Relocatable selector for capturing a `SourceSnapshot` from an existing
 workspace or external library document without embedding host filesystem paths. -/

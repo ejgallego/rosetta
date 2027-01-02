@@ -252,10 +252,19 @@ Lean 4's `module` system:
   (`key`, `context`, `kind`, `text`, `languageId`, `tokens`, `diagnostics`,
   `queries`) with no authored `origins`, projecting diagnostics (including
   Lean's `fullRange?` when representable inside one request) and clamping
-  oversized line columns. `SourceRange` shares an immutable `SourceIndex` across
-  slices (`CR`, `LF`, `CRLF` each count as one line break). Validate/serialize
-  with `Bundle.validate`, `Bundle.parseJson`, `Bundle.toJsonString`, and match
-  live requests via `RequestSnapshot.matchesRequest` / `Bundle.find`.
+  oversized line columns. `Rosetta.contentHash` (`RequestSnapshot.contentHash`,
+  `SourceSnapshot.contentHash`, shared with `VersoRosetta.sourceContentHash`)
+  computes a 64-bit lowercase hex fingerprint over CRLF-normalized text
+  (`text.crlfToLf`; bare `\r` preserved) for binding review records together
+  with selector/context. Because it uses Lean's built-in 64-bit `String.hash`,
+  it is non-cryptographic, not guaranteed stable across Lean toolchain
+  upgrades, and provides **no verification, freshness, or integrity guarantee**
+  (dependencies, prover options, or workspace state can change analysis results
+  while the text fingerprint remains identical). `SourceRange` shares an
+  immutable `SourceIndex` across slices (`CR`, `LF`, `CRLF` each count as one
+  line break). Validate/serialize with `Bundle.validate`, `Bundle.parseJson`,
+  `Bundle.toJsonString`, and match live requests via
+  `RequestSnapshot.matchesRequest` / `Bundle.find`.
 - **Manual syntax & keys**: Use `lspCode (context := "...")` blocks and
   `` {lspRef (context := "...")}[`expr`] `` roles (with an optional leading
   positional string key). Keyless requests require a named Lean module and

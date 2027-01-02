@@ -76,10 +76,13 @@ end ManualPrivate
 
 public section
 
-/-- Compact 64-bit content hash for raw disk files used to detect stale or modified
-authored sources. Normalizes CRLF to LF once to match Lean's `FileMap.source`. -/
+/-- Compact 64-bit content fingerprint for raw disk files used to detect stale
+or modified authored sources. Delegates to `Rosetta.contentHash` (normalizes
+CRLF to LF once to match Lean's `FileMap.source`; non-cryptographic and
+Lean-toolchain-dependent; binds text identity only with no verification or
+integrity guarantee). -/
 def sourceContentHash (text : String) : String :=
-  ManualPrivate.hashHex (hash text.crlfToLf)
+  Rosetta.contentHash text
 
 /-- Authored Lean module, content digest, and optional Lake package identity
 recorded when compiling a Manual. Contains no filesystem paths so Lake artifacts

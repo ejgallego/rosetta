@@ -42,6 +42,11 @@ Regenerate saved analysis bundles (revisions 1 and 2 are rejected):
 - Diagnostic projection and validation preserve Lean's optional
   `Lsp.Diagnostic.fullRange?` in request/slice coordinates (clearing it when it
   spans generated text or multiple requests).
+- `Rosetta.contentHash` (`RequestSnapshot.contentHash`,
+  `SourceSnapshot.contentHash`) exposes the shared 64-bit CRLF-normalized
+  source-text fingerprint (unified with `VersoRosetta.sourceContentHash`) for
+  binding review records alongside selector/context (non-cryptographic,
+  Lean-toolchain-dependent, no verification/freshness/integrity guarantee).
 
 ## Uniform process teardown
 
