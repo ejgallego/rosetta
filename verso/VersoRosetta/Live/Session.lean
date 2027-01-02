@@ -6,7 +6,6 @@ Author: Emilio J. Gallego Arias
 module
 
 public import Rosetta
-import Rosetta.FileUri
 public import Lean
 
 namespace VersoRosetta
@@ -135,86 +134,10 @@ deriving Inhabited
 
 def defaultLiveHoverTimeoutMs : Nat := 2000
 
-def maxCachedExcerpts : Nat := 256
-
-structure FileFingerprint where
-  path : System.FilePath
-  sec : Int
-  nsec : UInt32
-  byteSize : UInt64
-deriving BEq
-
-structure CachedExcerpt where
-  partition : ChainPartition
-  target : SourceTarget
-  snapshot : SourceSnapshot
-  fingerprint : FileFingerprint
-
-def resolveWorkspaceFile? (root : System.FilePath) (relPath : String) :
-    BaseIO (Option System.FilePath) := do
-  match ← (IO.FS.realPath (root / relPath)).toBaseIO with
-  | .ok canonical =>
-    if !isWithinDirectory root canonical then return none
-    match ← canonical.metadata.toBaseIO with
-    | .ok m => if m.type == .file then return some canonical else return none
-    | .error _ => return none
-  | .error _ => return none
-
-def fileFingerprintOfPath? (path : System.FilePath) : BaseIO (Option FileFingerprint) := do
-  match ← path.metadata.toBaseIO with
-  | .ok m =>
-    if m.type == .file then
-      return some { path, sec := m.modified.sec, nsec := m.modified.nsec, byteSize := m.byteSize }
-    else return none
-  | .error _ => return none
-
-def cachedExcerptFresh (root : System.FilePath) (target : SourceTarget)
-    (cached : CachedExcerpt) : BaseIO Bool := do
-  match target with
-  | .file relPath _ | .fileLines relPath _ _ =>
-    let some currentPath ← resolveWorkspaceFile? root relPath | return false
-    unless currentPath == cached.fingerprint.path do return false
-    match ← fileFingerprintOfPath? cached.fingerprint.path with
-    | some current => return current == cached.fingerprint
-    | none => return false
-  | .symbol .. | .definition .. => return false
-
-/-- Compute a verified `FileFingerprint` for workspace-relative `.file` /
-`.fileLines` snapshots, refusing to cache server-resolved `.symbol` /
-`.definition` targets (which depend on workspace indexing), non-local URIs,
-retargeted/escaping symlinks, in-flight edits, or snapshots whose on-disk slice
-no longer matches `snapshot.text`. -/
-def verifiedExcerptFingerprint? (root : System.FilePath) (target : SourceTarget)
-    (beforeFp? : Option FileFingerprint) (snapshot : SourceSnapshot) :
-    BaseIO (Option FileFingerprint) := do
-  let relPath ← match target with
-    | .file relPath _ | .fileLines relPath _ _ => pure relPath
-    | .symbol .. | .definition .. => return none
-  let some beforeFp := beforeFp? | return none
-  let some rawPath := localFileUriPath? snapshot.uri | return none
-  let canonical ← match ← (IO.FS.realPath rawPath).toBaseIO with
-    | .ok p => pure p
-    | .error _ => return none
-  let some currentPath ← resolveWorkspaceFile? root relPath | return none
-  unless currentPath == canonical && beforeFp.path == canonical do return none
-  let some fp1 ← fileFingerprintOfPath? canonical | return none
-  unless beforeFp == fp1 do return none
-  let diskText ← match ← (IO.FS.readFile canonical).toBaseIO with
-    | .ok t => pure t
-    | .error _ => return none
-  let diskIndex := SourceIndex.ofString diskText
-  let some (startByte, stopByte) := diskIndex.byteRange? snapshot.range | return none
-  unless String.Pos.Raw.extract diskText ⟨startByte⟩ ⟨stopByte⟩ == snapshot.text do
-    return none
-  let some fp2 ← fileFingerprintOfPath? canonical | return none
-  unless fp2 == fp1 do return none
-  return some fp1
-
 structure LiveSessionState where
   registrationId : Nat
   session : DocumentSession
   chain? : Option LiveChain := none
-  excerpts : Std.HashMap String CachedExcerpt := {}
 
 structure SessionSlot where
   inUse : Std.Mutex Bool
@@ -456,13 +379,16 @@ inductive AdmissionResult where
   | early (outcome : LiveRunOutcome)
   | admitted (info : AdmittedPrefix)
 
-/-- Resolve `registered.config.profile` once, validate context key and optional
-`checkProfile?`, compute language-isolated prefix admission, and apply startup
-failure latching. -/
-def admitPrefix (context : String) (registered : RegisteredLiveContext)
-    (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
+private inductive ResolvedProfileOutcome where
+  | profileRejected (msg : String)
+  | resolved (profile : ContextProfile) (languageChanged : Bool)
+
+/-- Shared profile resolution, context-key validation, optional `checkProfile?`
+guard, and language-change detection for both live prefix and live excerpt runs. -/
+private def resolveRegisteredProfile (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (coreCancels : Array IO.CancelToken)
     (checkProfile? : Option (ContextProfile → Except String Unit)) :
-    EIO ClientError AdmissionResult := do
+    EIO ClientError ResolvedProfileOutcome := do
   checkCancelled ClientError.cancelled coreCancels
   let profile ← registered.config.profile
   checkCancelled ClientError.cancelled coreCancels
@@ -474,9 +400,21 @@ def admitPrefix (context : String) (registered : RegisteredLiveContext)
     | .ok () => checkCancelled ClientError.cancelled coreCancels
     | .error msg =>
       checkCancelled ClientError.cancelled coreCancels
-      return .early (.profileRejected msg)
+      return .profileRejected msg
   checkCancelled ClientError.cancelled coreCancels
   let languageChanged := prevState.languageId?.any (· != profile.languageId)
+  return .resolved profile languageChanged
+
+/-- Resolve `registered.config.profile` once, validate context key and optional
+`checkProfile?`, compute language-isolated prefix admission, and apply startup
+failure latching. -/
+def admitPrefix (context : String) (registered : RegisteredLiveContext)
+    (prevState : LivePrefixState) (request : Request) (coreCancels : Array IO.CancelToken)
+    (checkProfile? : Option (ContextProfile → Except String Unit)) :
+    EIO ClientError AdmissionResult := do
+  let (profile, languageChanged) ← match ← resolveRegisteredProfile context registered prevState coreCancels checkProfile? with
+    | .profileRejected msg => return .early (.profileRejected msg)
+    | .resolved profile languageChanged => pure (profile, languageChanged)
   let basePrefix := if languageChanged then #[] else prevState.requests
   let (requests, isDuplicate) ← match basePrefix.find? (·.key == request.key) with
     | some prev =>
@@ -504,8 +442,8 @@ inductive SessionSelection (α : Type) where
   | ready (state : LiveSessionState) (cancel? : Option Std.CancellationToken)
 
 /-- Shared session acquisition policy: reuse a healthy, config-matching session
-(invoking `lookupCache?` when `registrationId` matches), reset caches on
-re-registration, or retire any incompatible session and start fresh. -/
+(invoking `lookupCache?` when `registrationId` matches), reset the active prefix
+chain on re-registration, or retire any incompatible session and start fresh. -/
 def ensureLiveSession (slot : SessionSlot) (registrationId : Nat) (profile : ContextProfile)
     (coreCancels : Array IO.CancelToken)
     (lookupCache? : LiveSessionState → BaseIO (Option α)) :
@@ -521,7 +459,7 @@ def ensureLiveSession (slot : SessionSlot) (registrationId : Nat) (profile : Con
             return .cacheHit hit
           pure (some existing)
         else
-          pure (some { existing with registrationId, chain? := none, excerpts := {} })
+          pure (some { existing with registrationId, chain? := none })
       else
         pure none
     | none => pure none
@@ -538,7 +476,8 @@ def ensureLiveSession (slot : SessionSlot) (registrationId : Nat) (profile : Con
   slot.stateRef.set (some state)
   return .ready state cancel?
 
-/-- Recover an exhausted scoped `.documentCleanup` failure by retrying
+/-- Recover an exhausted scoped `.documentCleanup` failure (produced by
+`Client.withDocument` during source excerpt capture) by retrying
 `retryDocumentClose` once on an alive client or retiring the wedged session,
 while always preserving the cleanup failure for the caller so subsequent
 operations never remain stuck on `.awaitingClose`. -/
@@ -560,7 +499,8 @@ private def recoverDocumentCleanup (slot : SessionSlot) (state : LiveSessionStat
 private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId : Nat)
     (profile : ContextProfile) (state : LiveSessionState)
     (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
-    (err : ClientError) (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
+    (recoverCleanup : Bool) (err : ClientError)
+    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
     EIO PostAdmissionError (α × LiveSessionState) := do
   liftClient <| closeSlotState slot state (some err)
   -- Callers invoke `recoverSessionTransportFailure` only when the transport is already dead
@@ -574,14 +514,16 @@ private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId 
   match ← (runOnce restarted).toBaseIO with
   | .ok res => return res
   | .error retryErr =>
-    recoverDocumentCleanup slot restarted retryErr
+    if recoverCleanup then
+      recoverDocumentCleanup slot restarted retryErr
     if !(← restarted.session.client.isAlive) then
       liftClient <| closeSlotState slot restarted (some retryErr)
     throw <| PostAdmissionError.ofClientError retryErr
 
 /-- Run an operation on `state` with shared recovery policy:
-1. `.documentCleanup` retries `retryDocumentClose` or retires the wedged session
-   while preserving the cleanup error (never leaving `.awaitingClose` behind).
+1. When `recoverCleanup` is enabled (scoped `Client.withDocument` callers such
+   as excerpt capture), `.documentCleanup` retries `retryDocumentClose` or
+   retires the wedged session while preserving the cleanup error.
 2. `.staleDocument` on an alive client resets the `DocumentSession` locally and
    retries once without cold-restarting the LSP server.
 3. Terminal transport death (`!alive` or `.disconnected`/`.closed`) restarts
@@ -589,15 +531,17 @@ private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId 
 def runOnSessionWithRecovery (slot : SessionSlot) (registrationId : Nat)
     (profile : ContextProfile) (state : LiveSessionState)
     (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
-    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
+    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState))
+    (recoverCleanup : Bool := false) :
     EIO PostAdmissionError (α × LiveSessionState) := do
   match ← (runOnce state).toBaseIO with
   | .ok res => return res
   | .error err =>
-    recoverDocumentCleanup slot state err
+    if recoverCleanup then
+      recoverDocumentCleanup slot state err
     let alive ← state.session.client.isAlive
     if alive && (err matches .staleDocument ..) then
-      let clearedState : LiveSessionState := { state with chain? := none, excerpts := {} }
+      let clearedState : LiveSessionState := { state with chain? := none }
       slot.activeRef.set none
       slot.stateRef.set (some clearedState)
       match ← clearedState.session.release.toBaseIO with
@@ -605,20 +549,21 @@ def runOnSessionWithRecovery (slot : SessionSlot) (registrationId : Nat)
       | .error relErr =>
         if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
           return ← recoverSessionTransportFailure slot registrationId profile clearedState
-            coreCancels cancel? relErr runOnce
+            coreCancels cancel? recoverCleanup relErr runOnce
         throw <| PostAdmissionError.ofClientError relErr
       checkCancelledPost coreCancels
       match ← (runOnce clearedState).toBaseIO with
       | .ok res => return res
       | .error retryErr =>
-        recoverDocumentCleanup slot clearedState retryErr
+        if recoverCleanup then
+          recoverDocumentCleanup slot clearedState retryErr
         if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr then
           return ← recoverSessionTransportFailure slot registrationId profile clearedState
-            coreCancels cancel? retryErr runOnce
+            coreCancels cancel? recoverCleanup retryErr runOnce
         throw <| PostAdmissionError.ofClientError retryErr
     else if !alive || isTransportRestartError err then
       recoverSessionTransportFailure slot registrationId profile state
-        coreCancels cancel? err runOnce
+        coreCancels cancel? recoverCleanup err runOnce
     else
       throw <| PostAdmissionError.ofClientError err
 
@@ -705,33 +650,39 @@ inductive LiveExcerptOutcome where
   | failed (err : ClientError) (failedCmd? : Option String) (languageId? : Option String)
       (overlayReleased : Bool)
 
-private def captureExcerptOnState (slot : SessionSlot) (state : LiveSessionState)
-    (profile : ContextProfile) (excerpt : SourceExcerptRequest) (runOptions : AnalysisOptions) :
-    EIO ClientError ((SourceExcerptSnapshot × Option FileFingerprint) × LiveSessionState) := do
-  let root := state.session.client.config.root
-  let beforeFp? ← match excerpt.target with
-    | .file relPath _ | .fileLines relPath _ _ =>
-      match ← resolveWorkspaceFile? root relPath with
-      | some p => fileFingerprintOfPath? p
-      | none => pure none
-    | .symbol .. | .definition .. => pure none
-  let hadOverlay := (← state.session.overlayUri?).isSome
-  match ← (state.session.captureExcerpt profile excerpt runOptions).toBaseIO with
-  | .ok captured =>
-    let released := hadOverlay && (← state.session.overlayUri?).isNone
-    if released then
-      slot.activeRef.set none
-      let updated := { state with chain? := none }
-      slot.stateRef.set (some updated)
-      return ((captured, beforeFp?), updated)
-    return ((captured, beforeFp?), state)
-  | .error err =>
-    let released := hadOverlay && (← state.session.overlayUri?).isNone
-    if released then
-      slot.activeRef.set none
-      slot.stateRef.set (some { state with chain? := none })
-    throw err
+/-- Run `action` under `slot` while tracking in one scoped operation whether
+any previously held warm overlay was released or invalidated across success,
+failure, recovery, restart, or cancellation. Clears `slot.activeRef` and
+`state.chain?` whenever the previously held overlay URI is no longer open,
+preserving all errors (including `.documentCleanup` and `.cleanup`). -/
+private def withOverlayInvalidationTracking (slot : SessionSlot)
+    (action : EIO PostAdmissionError α) :
+    BaseIO (Except PostAdmissionError α × Bool) := do
+  let activeBefore := (← slot.activeRef.get).map (·.analysisId)
+  let overlayUriBefore ← match ← slot.stateRef.get with
+    | some st => st.session.overlayUri?
+    | none => pure none
+  let res ← action.toBaseIO
+  let currentState? ← slot.stateRef.get
+  let overlayUriAfter ← match currentState? with
+    | some st => st.session.overlayUri?
+    | none => pure none
+  let overlayLost := match overlayUriBefore with
+    | some before => overlayUriAfter.all (· != before)
+    | none => false
+  if overlayLost then
+    slot.activeRef.set none
+    if let some st := currentState? then
+      if st.chain?.isSome then
+        slot.stateRef.set (some { st with chain? := none })
+  let activeAfter := (← slot.activeRef.get).map (·.analysisId)
+  let overlayInvalidated := overlayLost || (activeBefore.isSome && activeAfter != activeBefore)
+  return (res, overlayInvalidated)
 
+/-- Re-capture `excerpt` directly against the warm session for `context`
+(freshness is defined as the last capture; no persistent excerpt cache is kept),
+reusing the healthy matching `Client` and tracking overlay invalidation in one
+scoped operation. -/
 def analyzeLiveExcerpt (context : String) (registered : RegisteredLiveContext)
     (prevState : LivePrefixState) (excerpt : SourceExcerptRequest)
     (coreCancels : Array IO.CancelToken)
@@ -747,68 +698,31 @@ def analyzeLiveExcerpt (context : String) (registered : RegisteredLiveContext)
         return none
       checkCancelled ClientError.cancelled coreCancels
       EIO.ofExcept <| excerpt.target.validate.mapError ClientError.invalidInput
-      let profile ← registered.config.profile
-      checkCancelled ClientError.cancelled coreCancels
-      unless profile.key == context do
-        throw <| ClientError.invalidInput
-          s!"live profile key '{profile.key}' does not match registered context '{context}'"
-      if let some checkProfile := checkProfile? then
-        match checkProfile profile with
-        | .ok () => checkCancelled ClientError.cancelled coreCancels
-        | .error msg =>
-          checkCancelled ClientError.cancelled coreCancels
-          return some (.profileRejected msg)
-      checkCancelled ClientError.cancelled coreCancels
-      let languageChanged := prevState.languageId?.any (· != profile.languageId)
+      let (profile, languageChanged) ←
+        match ← resolveRegisteredProfile context registered prevState coreCancels checkProfile? with
+        | .profileRejected msg => return some (.profileRejected msg)
+        | .resolved profile languageChanged => pure (profile, languageChanged)
       if prevState.startupFailed && !languageChanged then
         return some .latched
-      let partition : ChainPartition := {
-        languageId := profile.languageId
-        provenance := profile.provenance.compress }
-      let cacheKey := (toJson excerpt.target).compress
-      let activeIdBefore := (← slot.activeRef.get).map (·.analysisId)
-      let hadOverlayBefore ← match ← slot.stateRef.get with
-        | some st => pure (← st.session.overlayUri?).isSome
-        | none => pure false
-      let didReleaseOverlay : BaseIO Bool := do
-        let activeChanged := activeIdBefore.isSome && ((← slot.activeRef.get).map (·.analysisId) != activeIdBefore)
-        let overlayGone ← match ← slot.stateRef.get with
-          | some st => pure (hadOverlayBefore && (← st.session.overlayUri?).isNone)
-          | none => pure hadOverlayBefore
-        return activeChanged || overlayGone
-      let postAdmission : EIO PostAdmissionError SourceExcerptSnapshot := do
-        let lookupCache? (existing : LiveSessionState) : BaseIO (Option SourceExcerptSnapshot) := do
-          let some cached := existing.excerpts[cacheKey]? | return none
-          unless cached.partition == partition && cached.target == excerpt.target do return none
-          unless ← cachedExcerptFresh existing.session.client.config.root excerpt.target cached do
-            return none
-          return some {
-            key := excerpt.key, context := excerpt.context
-            target := excerpt.target, snapshot := cached.snapshot }
-        match ← ensureLiveSession slot registered.registrationId profile coreCancels lookupCache? with
+      let (res, overlayReleased) ← withOverlayInvalidationTracking slot do
+        match ← ensureLiveSession slot registered.registrationId profile coreCancels
+            (fun _ => pure (none : Option SourceExcerptSnapshot)) with
         | .cacheHit hit => return hit
         | .ready state cancel? =>
           let runOptions := options.toAnalysisOptions cancel?
-          let ((captured, beforeFp?), activeState) ←
+          let (captured, _) ←
             runOnSessionWithRecovery slot registered.registrationId profile state
-              coreCancels cancel? (fun st => captureExcerptOnState slot st profile excerpt runOptions)
+              coreCancels cancel?
+              (fun st => do return (← st.session.captureExcerpt profile excerpt runOptions, st))
+              (recoverCleanup := true)
           checkCancelledPost coreCancels
-          if let some fp ← verifiedExcerptFingerprint? activeState.session.client.config.root
-              excerpt.target beforeFp? captured.snapshot then
-            let baseExcerpts :=
-              if activeState.excerpts.size ≥ maxCachedExcerpts && !activeState.excerpts.contains cacheKey then
-                {}
-              else activeState.excerpts
-            let entry : CachedExcerpt := {
-              partition, target := excerpt.target, snapshot := captured.snapshot, fingerprint := fp }
-            slot.stateRef.set (some { activeState with excerpts := baseExcerpts.insert cacheKey entry })
           return captured
-      match ← postAdmission.toBaseIO with
+      match res with
       | .ok captured =>
-        return some (.ok captured profile.languageId (← didReleaseOverlay))
+        return some (.ok captured profile.languageId overlayReleased)
       | .error { err := .cancelled _, .. } => return some .cancelled
       | .error { err, failedCmd? } =>
-        return some (.failed err failedCmd? (some profile.languageId) (← didReleaseOverlay))).toBaseIO
+        return some (.failed err failedCmd? (some profile.languageId) overlayReleased)).toBaseIO
     match outcome with
     | .ok (some result) => return result
     | .ok none => continue
@@ -851,11 +765,6 @@ previews) that degrade safely when live mode is off or no snapshot is
 available yet. -/
 def liveSourceExcerpt? (env : Environment) (key : String) : Option SourceExcerptSnapshot :=
   (SessionPrivate.liveSourceExcerptsExt.getState env)[key]?
-
-/-- Look up the most recent live `SourceSnapshot` captured for `key` in `env`
-during editor elaboration (non-persistent; never written to `.olean` files). -/
-def liveSourceSnapshot? (env : Environment) (key : String) : Option SourceSnapshot :=
-  (liveSourceExcerpt? env key).map (·.snapshot)
 
 /-- Convenience wrapper over `registerLiveContext` for prover profiles:
 passes `context` to `mkProfile` lazily so the context key is written only once. -/
@@ -905,12 +814,6 @@ def liveSessionCacheSize (context : String) : BaseIO Nat := do
   let some slot ← SessionPrivate.getSlot? context | return 0
   let some state ← slot.stateRef.get | return 0
   return state.chain?.map SessionPrivate.LiveChain.cachedSnapshotCount |>.getD 0
-
-/-- Read-only test probe returning the current cached source-excerpt count for `context`. -/
-def liveSessionExcerptCacheSize (context : String) : BaseIO Nat := do
-  let some slot ← SessionPrivate.getSlot? context | return 0
-  let some state ← slot.stateRef.get | return 0
-  return state.excerpts.size
 
 /-- Read-only test probe returning the `AnalysisId` of the published `ActiveOverlay`, if any. -/
 def liveActiveAnalysisId? (context : String) : BaseIO (Option Nat) := do

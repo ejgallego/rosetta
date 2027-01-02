@@ -51,6 +51,34 @@ private def eraseLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] (k
       SessionPrivate.liveSourceExcerptsExt.setState env (map.erase key)
     else env
 
+private def prevPrefixState (env : Environment) (context : String)
+    (registered : SessionPrivate.RegisteredLiveContext) : SessionPrivate.LivePrefixState :=
+  match (SessionPrivate.livePrefixExt.getState env)[context]? with
+  | some st =>
+    if st.registrationId == registered.registrationId then st
+    else { registrationId := registered.registrationId }
+  | none => { registrationId := registered.registrationId }
+
+private def tryEnqueueDeferred {m : Type → Type} [Monad m] [MonadEnv m]
+    [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
+    (item : DeferredLiveItem) (fallbackRef : Syntax)
+    (sourceIndex? : Option EditorSourceIndex)
+    (checkProfile? : Option (ContextProfile → Except String Unit)) : m Bool := do
+  let env ← getEnv
+  match deferredLiveExt.getState env with
+  | top :: tail =>
+    let some registered := (SessionPrivate.liveContextsExt.getState env)[item.context]? | return true
+    let originCancelTk? := (← readThe Core.Context).cancelTk?
+    if ← SessionPrivate.isAnyCancelled (collectCoreCancels originCancelTk? none) then return true
+    let entry : DeferredLiveProjection := {
+      item, fallbackRef, sourceIndex?, checkProfile?
+      registrationId := registered.registrationId
+      originCancelTk? }
+    modifyEnv fun env =>
+      deferredLiveExt.setState env (top.push entry :: tail)
+    return true
+  | [] => return false
+
 private def projectLiveSourceExcerptNow {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
     [MonadReaderOf Core.Context m] [MonadLiftT BaseIO m]
@@ -64,10 +92,7 @@ private def projectLiveSourceExcerptNow {m : Type → Type} [Monad m] [MonadEnv 
   let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels
   if ← isCancelledNow then return ()
-  let prevState : SessionPrivate.LivePrefixState :=
-    match (SessionPrivate.livePrefixExt.getState env)[excerpt.context]? with
-    | some st => if st.registrationId == registered.registrationId then st else { registrationId := registered.registrationId }
-    | none => { registrationId := registered.registrationId }
+  let prevState := prevPrefixState env excerpt.context registered
   match ← (SessionPrivate.analyzeLiveExcerpt excerpt.context registered prevState excerpt coreCancels checkProfile? : BaseIO _) with
   | .cancelled => return ()
   | .latched =>
@@ -129,10 +154,7 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
   let coreCancels := collectCoreCancels originCancelTk? (← readThe Core.Context).cancelTk?
   let isCancelledNow : BaseIO Bool := SessionPrivate.isAnyCancelled coreCancels
   if ← isCancelledNow then return ()
-  let prevState : SessionPrivate.LivePrefixState :=
-    match (SessionPrivate.livePrefixExt.getState env)[request.context]? with
-    | some st => if st.registrationId == registered.registrationId then st else { registrationId := registered.registrationId }
-    | none => { registrationId := registered.registrationId }
+  let prevState := prevPrefixState env request.context registered
   match ← (SessionPrivate.analyzeLivePrefix request.context registered prevState request coreCancels checkProfile? : BaseIO _) with
   | .cancelled => return ()
   | .failed err failedCmd? prefixMeta? =>
@@ -220,35 +242,23 @@ def projectLiveRequest {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap 
     (checkProfile? : Option (ContextProfile → Except String Unit) := none) : m Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
-  let env ← getEnv
-  match deferredLiveExt.getState env with
-  | top :: tail =>
-    let some registered := (SessionPrivate.liveContextsExt.getState env)[request.context]? | return ()
-    let originCancelTk? := (← readThe Core.Context).cancelTk?
-    if ← SessionPrivate.isAnyCancelled (collectCoreCancels originCancelTk? none) then return ()
-    let item : DeferredLiveProjection := {
-      item := .request request, fallbackRef, sourceIndex?, checkProfile?
-      registrationId := registered.registrationId
-      originCancelTk? }
-    modifyEnv fun env =>
-      deferredLiveExt.setState env (top.push item :: tail)
-    return ()
-  | [] =>
-    projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
+  if ← tryEnqueueDeferred (.request request) fallbackRef sourceIndex? checkProfile? then return ()
+  projectLiveRequestNow request fallbackRef sourceIndex? checkProfile?
 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is
-registered for `excerpt.context`, capture `excerpt` against the persistent warm
-Rosetta session (reusing a cached snapshot for workspace-relative `.file` /
-`.fileLines` targets when the canonical file path, timestamp, and size are
-unchanged; server-resolved `.symbol` / `.definition` targets always re-query
-the warm session), record the captured `SourceExcerptSnapshot` in `env` for
-read-only editor/Infoview consumers (`liveSourceExcerpt?` /
-`liveSourceSnapshot?`), and project its sanitized diagnostics and optional
-excerpt hover preview onto `fallbackRef`. Inside `withDeferredLiveProjections`,
-enqueues the excerpt in authored order alongside `projectLiveRequest` calls and
-flushes only on outermost commit. Never fails document elaboration:
-cancellations return silently and other errors clear any stale snapshot for
-`excerpt.key` and emit a warning at `fallbackRef`. -/
+registered for `excerpt.context`, re-capture `excerpt` directly against the
+persistent warm Rosetta session (freshness is the last capture; no persistent
+excerpt cache is maintained across projections), record the captured
+`SourceExcerptSnapshot` in `env` for read-only editor/Infoview consumers
+(`liveSourceExcerpt?`), and project its bounded sanitized diagnostics and
+optional excerpt hover preview onto `fallbackRef`. If the excerpt target
+collides with a static warm overlay for `excerpt.context`, the held overlay is
+released so on-demand code-block hovers safely fall back until a subsequent
+`projectLiveRequest` re-establishes the overlay. Inside
+`withDeferredLiveProjections`, enqueues the excerpt in authored order alongside
+`projectLiveRequest` calls and flushes only on outermost commit. Never fails
+document elaboration: cancellations return silently and other errors clear any
+stale snapshot for `excerpt.key` and emit a warning at `fallbackRef`. -/
 @[nospecialize]
 def projectLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m]
@@ -259,21 +269,8 @@ def projectLiveSourceExcerpt {m : Type → Type} [Monad m] [MonadEnv m] [MonadFi
     (addHover : Bool := true) : m Unit := do
   let opts ← getOptions
   unless rosetta.live.get opts && Elab.inServer.get opts do return ()
-  let env ← getEnv
-  match deferredLiveExt.getState env with
-  | top :: tail =>
-    let some registered := (SessionPrivate.liveContextsExt.getState env)[excerpt.context]? | return ()
-    let originCancelTk? := (← readThe Core.Context).cancelTk?
-    if ← SessionPrivate.isAnyCancelled (collectCoreCancels originCancelTk? none) then return ()
-    let item : DeferredLiveProjection := {
-      item := .excerpt excerpt addHover, fallbackRef, sourceIndex?, checkProfile?
-      registrationId := registered.registrationId
-      originCancelTk? }
-    modifyEnv fun env =>
-      deferredLiveExt.setState env (top.push item :: tail)
-    return ()
-  | [] =>
-    projectLiveSourceExcerptNow excerpt fallbackRef sourceIndex? checkProfile? addHover
+  if ← tryEnqueueDeferred (.excerpt excerpt addHover) fallbackRef sourceIndex? checkProfile? then return ()
+  projectLiveSourceExcerptNow excerpt fallbackRef sourceIndex? checkProfile? addHover
 
 /-- Run `action` inside a transactional live-projection scope. Inert (no-op
 wrapper) unless both `rosetta.live` and `Elab.inServer` are enabled. While

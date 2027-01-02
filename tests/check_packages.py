@@ -66,7 +66,6 @@ public meta def customExcerpt : DirectiveExpanderOf CodeConfig
     let ex ← pendingSourceExcerpt config.context (.definition "Nat.add" 1) config.key?
     projectLiveSourceExcerpt ex (← Lean.getRef)
     let _ := liveSourceExcerpt? (← Lean.getEnv) ex.key
-    let _ := liveSourceSnapshot? (← Lean.getEnv) ex.key
     ``(Block.other (Block.lspSource $(Lean.quote ex)) #[])
 
 @[directive]
@@ -139,6 +138,8 @@ open VersoRosetta
 #check VersoRosetta.EditorSourceIndex
 #check VersoRosetta.EditorSourceIndex.ofString
 #check VersoRosetta.projectSnapshotToEditor
+#check VersoRosetta.defaultMaxExcerptDiagnostics
+#check VersoRosetta.projectSourceSnapshotToEditor
 #check VersoRosetta.LiveAnalysisOptions
 #check VersoRosetta.LiveAnalysisOptions.toAnalysisOptions
 #check VersoRosetta.LiveContextConfig
@@ -146,6 +147,8 @@ open VersoRosetta
 #check VersoRosetta.registerLiveContext
 #check VersoRosetta.registerLiveProfile
 #check VersoRosetta.projectLiveRequest
+#check VersoRosetta.projectLiveSourceExcerpt
+#check VersoRosetta.liveSourceExcerpt?
 #check VersoRosetta.withDeferredLiveProjections
 #check VersoRosetta.closeLiveSession
 #check VersoRosetta.closeLiveSessions

@@ -36,6 +36,12 @@ API changes. Preserve copyright and license notices.
 
 ## Design principles
 
+- **Keep evidence and policy separate.** Rosetta owns communication, source
+  projection and faithful transport of evidence. Provers own language semantics
+  and incremental analysis. Consumers own presentation, review policy and trust
+  decisions. Preserve the source and limits of each observation. Distinguish a
+  failed or unsupported check from a successful check with no findings. An
+  empty list of findings alone cannot establish completeness.
 - **One owner per mutable resource.** `Client` owns the prover process,
   `DocumentSession` owns the warm overlay, live elaboration owns overlay writes,
   and interactive LSP handlers (`hover`, `semanticTokens`) are read-only
@@ -46,6 +52,11 @@ API changes. Preserve copyright and license notices.
   snapshots (`#doc`). Cache only to avoid redundant work over unchanged inputs
   (matching the active document chain rather than retaining historical undo
   branches that hide edits from the LSP server).
+- **Distinguish text identity from analysis freshness.** A source fingerprint
+  can tell a reviewer that the displayed text changed. Dependencies, prover
+  options or workspace state can change the result even when the text stays
+  identical. Reuse analysis across captures only when the inputs that affect
+  the result are known to be unchanged.
 - **Correctness before availability.** A missing hover (safe fallback) is
   acceptable; evidence from the wrong document, workspace, language, version,
   or prefix is not.

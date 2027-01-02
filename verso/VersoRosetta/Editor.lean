@@ -227,21 +227,18 @@ private def lineUtf16Length (text : FileMap) (line : Nat) : Nat := Id.run do
     p := p.next text.source
   return utf16
 
-/-- Return `true` if a bare `'\r'` byte appears in `text` strictly before `limitByte`. -/
-private def hasCRBefore (text : String) (limitByte : Nat) : Bool := Id.run do
+/-- Return `true` if a bare `'\r'` byte appears in `text` before (or at, when
+`inclusive` is `true`) `limitByte`. -/
+private def hasCRInPrefix (text : String) (limitByte : Nat) (inclusive : Bool) : Bool := Id.run do
   let mut p : String.Pos.Raw := 0
-  while !p.atEnd text && p.byteIdx < limitByte do
+  while !p.atEnd text && (if inclusive then p.byteIdx ≤ limitByte else p.byteIdx < limitByte) do
     if p.get text == '\r' then return true
     p := p.next text
   return false
 
 /-- Return `true` if a bare `'\r'` byte appears in `text` at or before `limitByte`. -/
-def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool := Id.run do
-  let mut p : String.Pos.Raw := 0
-  while !p.atEnd text && p.byteIdx ≤ limitByte do
-    if p.get text == '\r' then return true
-    p := p.next text
-  return false
+def Internal.hasCRUpTo (text : String) (limitByte : Nat) : Bool :=
+  hasCRInPrefix text limitByte true
 
 /-- Resolve an exact authored LSP position to its UTF-8 byte offset in `text`,
 rejecting out-of-bounds lines, columns beyond the line's UTF-16 length, and
@@ -439,16 +436,29 @@ def projectSnapshotToEditor {m : Type → Type} [Monad m] [MonadEnv m] [MonadFil
           let cur := editorSemanticTokensExt.getState env
           editorSemanticTokensExt.setState env (projectedTokens.foldl PersistentArray.push cur)
 
-/-- Project a captured `SourceSnapshot`'s sanitized diagnostics and an optional
-excerpt hover preview onto Lean's `MessageLog` and Verso's `CustomHover`
-`InfoTree` at `fallbackRef`. Suppresses projection if `fallbackRef` lies at or
-after a surviving bare CR in `FileMap.source`. -/
+/-- Default maximum number of individual diagnostics projected onto Lean's
+`MessageLog` per `projectSourceSnapshotToEditor` call before emitting an
+omitted-count summary message. -/
+def defaultMaxExcerptDiagnostics : Nat := 16
+
+private def maxMessageSeverity (a b : MessageSeverity) : MessageSeverity :=
+  match a, b with
+  | .error, _ | _, .error => .error
+  | .warning, _ | _, .warning => .warning
+  | .information, .information => .information
+
+/-- Project a captured `SourceSnapshot`'s sanitized diagnostics (bounded to at
+most `maxDiagnostics` individual entries plus an omitted-count summary when
+truncated) and an optional excerpt hover preview onto Lean's `MessageLog` and
+Verso's `CustomHover` `InfoTree` at `fallbackRef`. Suppresses projection if
+`fallbackRef` lies at or after a surviving bare CR in `FileMap.source`. -/
 @[nospecialize]
 def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
     [MonadInfoTree m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
     (context : String) (snapshot : SourceSnapshot) (fallbackRef : Syntax)
     (sourceIndex? : Option EditorSourceIndex := none)
-    (addHover : Bool := true) : m Unit := do
+    (addHover : Bool := true)
+    (maxDiagnostics : Nat := defaultMaxExcerptDiagnostics) : m Unit := do
   let afterCR ← match sourceIndex? with
     | some idx =>
       let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD idx.index.text.utf8ByteSize
@@ -456,12 +466,19 @@ def projectSourceSnapshotToEditor {m : Type → Type} [Monad m] [MonadFileMap m]
     | none =>
       let fileMap ← getFileMap
       let fallbackStop := (fallbackRef.getTailPos?).map (·.byteIdx) |>.getD fileMap.source.utf8ByteSize
-      pure (hasCRBefore fileMap.source fallbackStop)
+      pure (hasCRInPrefix fileMap.source fallbackStop false)
   if afterCR then return ()
-  for diagnostic in snapshot.diagnostics do
+  let shown := snapshot.diagnostics.extract 0 maxDiagnostics
+  for diagnostic in shown do
     let loc? := formatUriLocation? snapshot.uri (snapshot.range.start.line + diagnostic.range.start.line)
     let text := formatEditorDiagnostic context diagnostic loc?
     Lean.logAt fallbackRef (MessageData.ofFormat (.text text)) (toLeanSeverity diagnostic.severity?)
+  if snapshot.diagnostics.size > maxDiagnostics then
+    let omitted := snapshot.diagnostics.extract maxDiagnostics snapshot.diagnostics.size
+    let summarySeverity := omitted.foldl (init := MessageSeverity.information) fun acc d =>
+      maxMessageSeverity acc (toLeanSeverity d.severity?)
+    let summary := s!"[rosetta:{context}] ... and {omitted.size} more diagnostic(s) omitted"
+    Lean.logAt fallbackRef (MessageData.ofFormat (.text summary)) summarySeverity
   if addHover && fallbackRef.getRange?.isSome then
     Verso.Hover.addCustomHover fallbackRef (.markdown (sourceSnapshotHoverMarkdown context snapshot))
 

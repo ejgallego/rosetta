@@ -391,15 +391,18 @@ hovers and diagnostics use the display heuristic.
     cache lookup, or prefix recording (logging a warning and returning early on
     `.error msg`). For `Block.lspSource` / `SourceExcerptRequest` directives,
     call `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex?
-    checkProfile? addHover` (which captures via
-    `DocumentSession.captureExcerpt`, caches workspace-relative `.file` /
-    `.fileLines` snapshots in the warm session with canonical-path and
-    `(mtime, byteSize)` freshness checks while re-querying server-resolved
-    `.symbol` / `.definition` targets directly against the warm session,
-    records captured `SourceExcerptSnapshot`s in a non-persistent `EnvExtension`
-    readable via `liveSourceExcerpt? env key` / `liveSourceSnapshot? env key`
-    for read-only Infoview widgets, and projects sanitized diagnostics and an
-    optional excerpt hover preview via `projectSourceSnapshotToEditor`).
+    checkProfile? addHover` (which re-captures directly against the warm
+    session via `DocumentSession.captureExcerpt` on every projection—freshness
+    is the last capture, with no persistent excerpt cache, watchers, or timers—
+    records the captured `SourceExcerptSnapshot` in a non-persistent
+    `EnvExtension` readable via `liveSourceExcerpt? env key` for read-only
+    Infoview widgets, and projects bounded sanitized diagnostics—default
+    `defaultMaxExcerptDiagnostics := 16` with an omitted-count summary
+    preserving the highest omitted severity—plus an optional excerpt hover
+    preview via `projectSourceSnapshotToEditor`; if an excerpt collides with a
+    static warm overlay, the held overlay is released and on-demand code-block
+    hovers safely fall back until a subsequent `projectLiveRequest`
+    re-establishes the overlay).
     Transactional directive expanders can wrap body elaboration in
     `withDeferredLiveProjections (action : m (Option α))` (requiring
     `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are

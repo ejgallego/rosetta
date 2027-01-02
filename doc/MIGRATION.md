@@ -167,6 +167,15 @@ and `kill`), with no Linux `/proc` scanning:
     `checkProfile? : Option (ContextProfile → Except String Unit) := none` hook
     evaluated after profile resolution and before client startup, cache lookup,
     or prefix recording.
+  - For live external source excerpts (`Block.lspSource`), use
+    `DocumentSession.overlayUri?`, `DocumentSession.captureExcerpt`,
+    `projectSourceSnapshotToEditor` (bounded to `defaultMaxExcerptDiagnostics`
+    diagnostics per directive with an omitted-count summary),
+    `projectLiveSourceExcerpt` (re-capturing directly against the warm session
+    on every projection with no persistent excerpt cache; colliding static
+    overlays release cleanly and code hovers safely fall back until the next
+    `projectLiveRequest`), and `liveSourceExcerpt?` for read-only Infoview
+    lookup.
 - **Hover display and paths.** Render the original rev-3 bundle for rich HTML
   and faithful replay. Existing bundles need no migration. `sanitizeBundle`,
   `sanitizeSnapshot` and `sanitizeSourceSnapshot` now produce `plaintext`
