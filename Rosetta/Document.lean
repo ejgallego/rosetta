@@ -281,6 +281,9 @@ private def validateEvidence (sourceIndex : SourceIndex) (tokens : Outcome (Arra
 A standalone slice has no request keys for local targets. -/
 def SourceSnapshot.validate (snapshot : SourceSnapshot) : Except String Unit := do
   if snapshot.uri.isEmpty then throw "empty source snapshot URI"
+  if let some reason := snapshot.incompleteReason? then
+    if reason.trimAscii.isEmpty || reason.contains '\x00' then
+      throw "invalid source snapshot incompleteReason"
   if compare snapshot.range.start snapshot.range.end == .gt then throw "reversed source snapshot range"
   let sourceIndex := SourceIndex.ofString snapshot.text
   let start := snapshot.range.start

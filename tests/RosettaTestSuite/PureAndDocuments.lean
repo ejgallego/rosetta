@@ -228,6 +228,9 @@ private def sourceSnapshotChecks : IO Unit := do
   check (replay.incompleteReason? == some "missing import" && replay.diagnostics.isEmpty)
     "source snapshot replay lost a document-wide failure or invented a slice diagnostic"
   for invalid in #[{ snapshot with uri := "" }, { snapshot with range := range 5 0 4 1 },
+      { snapshot with incompleteReason? := some "" },
+      { snapshot with incompleteReason? := some "   " },
+      { snapshot with incompleteReason? := some "a\x00b" },
       { snapshot with tokens := .ok #[{ range := range 0 1 0 5, tokenType := "function", modifiers := #[] }] },
       { snapshot with queries := #[{ query with range := range 0 0 0 6 }] },
       { snapshot with queries := #[{ query with localTargets := #["other"] }] },
