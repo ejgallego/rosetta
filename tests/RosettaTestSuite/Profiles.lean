@@ -77,10 +77,17 @@ private def directProfileChecks (server : String) : EIO ClientError Unit := do
     Client.withSession (← coqClientConfig (mock "coq")) fun client =>
       client.withDocument uri "coq" text fun doc => do
         let evidence ← coqDiagnostics doc 2000
-        check (evidence.diagnostics.map (·.message) == #["coq diagnostic"] &&
+        check (evidence.incompleteReason?.isNone && evidence.diagnostics.map (·.message) == #["coq diagnostic"] &&
           evidence.completion.getObjValD "version" == toJson doc.version &&
           (evidence.completion.getObjValD "completed").getObjValD "status" == toJson #["Yes"])
           "Layer 1 Rocq did not wait for final diagnostics before asking for completion"
+    let coqFailed := { mock "coq" with initializationOptions :=
+      (mock "coq").initializationOptions.mergeObj (Json.mkObj [("coqStatus", "Failed")]) }
+    Client.withSession (← coqClientConfig coqFailed) fun client =>
+      client.withDocument uri "coq" text fun doc => do
+        let evidence ← coqDiagnostics doc 2000
+        check (evidence.incompleteReason?.isSome && evidence.diagnostics.size == 1)
+          "Rocq failed completion lost its status or diagnostics"
     Client.withSession (← clangdClientConfig (mock "clangd")) fun client => do
       client.withDocument uri "c" text fun doc => do
         let evidence ← clangdDiagnostics doc 2000

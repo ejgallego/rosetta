@@ -176,6 +176,15 @@ cancellation, deadline, IO, and cleanup failures abort with a typed
   slice-relative coordinates. Validate/serialize via `SourceSnapshot.validate`,
   `parseJson`, and `toJsonString`.
 
+A profile can set `DiagnosticEvidence.incompleteReason?` when it knows the
+document could not be fully checked. `SourceSnapshot.incompleteReason?`
+preserves this information even when the cause lies outside the selection.
+For example, a failed import on line 1 can prevent Lean from checking a
+declaration on line 20. The preview still shows line 20 and reports the
+document-wide limitation separately. Ordinary diagnostics elsewhere in the
+file stay outside the excerpt. Absence of a reason or diagnostics gives no
+guarantee that checking completed.
+
 ### Persisting excerpts in bundles
 
 Describe workspace or external library excerpts with a relocatable `SourceTarget`:
@@ -389,35 +398,33 @@ hovers and diagnostics use the display heuristic.
     with optional `(checkProfile? : Option (ContextProfile → Except String Unit)
     := none)` evaluated after profile resolution and before client startup,
     cache lookup, or prefix recording (logging a warning and returning early on
-    `.error msg`). For `Block.lspSource` / `SourceExcerptRequest` directives,
-    call `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex?
-    checkProfile? addHover` (which re-captures directly against the warm
-    session via `DocumentSession.captureExcerpt` on every projection—freshness
-    is the last capture, with no persistent excerpt cache, watchers, or timers,
-    and external file edits alone do not trigger re-elaboration—records the
-    captured `SourceExcerptSnapshot` in a non-persistent `EnvExtension`
-    readable via `liveSourceExcerpt? env request` checking
-    `SourceExcerptSnapshot.matchesRequest`, and projects bounded sanitized
-    diagnostics—default `defaultMaxExcerptDiagnostics := 16`, showing errors
-    stably before warnings and informational messages plus an omitted-count
-    summary preserving the highest omitted severity—and an optional excerpt
-    hover preview via `projectSourceSnapshotToEditor`; pass a reusable
-    `EditorSourceIndex` when projecting multiple directives in one buffer.
-    Conflicting requests sharing a key with a different context or target warn
-    without running the prover or overwriting/erasing the earlier entry, while
-    repeated identical placements are allowed. If an excerpt target or a
-    `.definition` probe on a static-overlay profile collides with the warm
-    overlay—which happens for every `.definition` probe on a static profile
-    because the probe reuses the overlay URI—the held overlay is released and
-    on-demand code-block hovers safely fall back until a subsequent
-    `projectLiveRequest` re-establishes the overlay; register separate contexts
-    when continuous code hovers alongside `.definition` excerpts are
-    important).
+    `.error msg`).
+  - **Live source excerpts.** For a `Block.lspSource` directive, call
+    `projectLiveSourceExcerpt excerpt fallbackRef sourceIndex? checkProfile? addHover`.
+    Each projection captures the target again through the warm session.
+    Editing an external file alone does not trigger re-elaboration.
+    Pass a reusable `EditorSourceIndex` for several directives in one buffer.
+    `projectSourceSnapshotToEditor` shows an optional preview and up to
+    `defaultMaxExcerptDiagnostics` (16) sanitized diagnostics, errors first
+    and stable within each severity. It summarizes omitted messages at their
+    highest severity. A document-wide incomplete-analysis warning is separate
+    from that limit.
+  - **Infoview lookup.** `liveSourceExcerpt? env request` reads the last capture
+    in the local environment, even if live mode has since been disabled. A
+    deferred projection becomes visible only after the outer commit. Lookup
+    checks the key, context and target. Conflicting uses of a key warn and
+    leave the first entry intact. Identical placements are allowed.
+  - **Overlay collisions.** Capturing a target that shares the warm overlay URI
+    releases that overlay. Every `.definition` probe on a static profile reuses
+    the overlay URI, even for an external definition. On-demand code hovers
+    fall back until the next `projectLiveRequest`. Use separate contexts if
+    code hovers must remain available alongside definition excerpts.
+  - **Deferred projections.**
     Transactional directive expanders can wrap body elaboration in
     `withDeferredLiveProjections (action : m (Option α))` (requiring
     `[MonadFinally m]`; no-op unless both `rosetta.live` and `Elab.inServer` are
-    enabled) so nested `lspCode`, `lspRef`, and custom
-    `projectLivePendingRequest` calls skip unregistered contexts, capture the
+    enabled) so nested `lspCode`, `lspRef`, `projectLiveSourceExcerpt`
+    and custom `projectLivePendingRequest` calls skip unregistered contexts, capture the
     active registration revision and originating `Core.Context.cancelTk?`,
     enqueue in authored order, flush only when the outermost scope commits
     (`some _`)—discarding still-queued entries superseded by an in-scope

@@ -7,5 +7,6 @@ import VersoRosettaTestSuite.Authoring
 import VersoRosettaTestSuite.EditorProjection
 import VersoRosettaTestSuite.RenderSanitize
 import VersoRosettaTestSuite.LiveSession
+import VersoRosettaTestSuite.LiveSourceExcerpts
 import VersoRosettaTestSuite.LiveDeferredAndChain
 import VersoRosettaTestSuite.LiveE2E

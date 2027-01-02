@@ -224,12 +224,12 @@ private def projectLiveRequestNow {m : Type → Type} [Monad m] [MonadEnv m] [Mo
 
 public section
 
-/-- Enable live Rosetta analysis of `lspCode` and `lspRef` blocks against
+/-- Enable live Rosetta analysis of `lspCode`, `lspRef` and source excerpts against
 registered prover sessions while editing inside the Lean LSP server
 (`Elab.inServer = true`). Always inert during batch builds (`lake build`). -/
 register_option rosetta.live : Bool := {
   defValue := false
-  descr := "Analyze lspCode and lspRef blocks live against registered Rosetta prover sessions while editing in the Lean server."
+  descr := "Analyze lspCode, lspRef and source excerpts with registered Rosetta prover sessions while editing in the Lean server."
 }
 
 /-- If `rosetta.live` and `Elab.inServer` are enabled and a live provider is

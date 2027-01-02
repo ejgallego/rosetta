@@ -104,6 +104,7 @@ def leanDiagnostics (doc : Document) (timeoutMs : Nat := 60000)
     | some (progress, fatal) => [("fatalError", toJson fatal), ("fileProgress", progress)]
     | none => []
   return {
+    incompleteReason? := if fatalError then some "Lean reported a fatal header or elaboration error" else none
     coverage := if fatalError then
         "Lean 4 waitForDiagnostics and push diagnostics (fatal header/elaboration error)"
       else "Lean 4 waitForDiagnostics and push diagnostics"

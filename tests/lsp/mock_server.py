@@ -414,7 +414,7 @@ while True:
         reply(request_id, {"kind": "full", "items": []})
     elif method == "coq/getDocument" and mode == "profile":
         assert options["prover"] == "coq"
-        reply(request_id, {"completed": {"status": ["Yes"]},
+        reply(request_id, {"completed": {"status": [options.get("coqStatus", "Yes")]},
                            "version": params["textDocument"]["version"]})
     elif method == "workspace/symbol":
         query = params["query"]

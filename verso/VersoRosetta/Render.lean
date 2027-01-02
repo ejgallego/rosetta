@@ -253,9 +253,14 @@ def referenceHtml {g : Doc.Genre} (text : String) (snapshot? : Option RequestSna
 def snapshotHtml {g : Doc.Genre} (snapshot : SourceSnapshot) (attrs : Array (String × String) := #[])
     (externalLink : DefinitionTarget → Option String := fun _ => none) : Code.HighlightHtmlM g Html :=
   let tokens? := some snapshot.tokens
+  let diagnostics := diagnosticList snapshot.diagnostics fun diagnostic =>
+    s!" (line {snapshot.range.start.line + diagnostic.range.start.line + 1})"
+  let diagnostics := match snapshot.incompleteReason? with
+    | none => diagnostics
+    | some reason => Html.seq #[
+        Html.element "p" #[("class", "lsp-status")] (.text s!"Analysis incomplete. {sanitizeDiagnosticText reason}"),
+        diagnostics]
   panelHtml (rangedSourceHtml snapshot.text tokens? snapshot.queries snapshot.diagnostics
-    (fun _ => none) externalLink) tokens?
-    (diagnosticList snapshot.diagnostics fun diagnostic =>
-      s!" (line {snapshot.range.start.line + diagnostic.range.start.line + 1})") attrs
+    (fun _ => none) externalLink) tokens? diagnostics attrs
 
 end VersoRosetta

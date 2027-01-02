@@ -17,6 +17,9 @@ open Lean
 structure DiagnosticEvidence where
   coverage : String
   completion : Json := .null
+  /-- Profile-reported limitation that applies even to slices with no diagnostics.
+  Absence of a reason gives no guarantee of completeness. -/
+  incompleteReason? : Option String := none
   diagnostics : Array Lsp.Diagnostic
   /-- Semantic spans in the admitted overlay. None requests standard LSP tokens. -/
   tokens? : Option (Outcome (Array SemanticSpan)) := none
@@ -341,6 +344,7 @@ private def snapshotSource (doc : Document) (range? : Option Lsp.Range)
   let queries ← queryTokens doc caps none spans options
   let snapshot : SourceSnapshot := {
     uri := doc.uri, range, text := sliceIndex.text, languageId := doc.languageId
+    incompleteReason? := evidence?.bind (·.incompleteReason?)
     tokens := projectedTokens tokens spans, diagnostics := projected.diagnosticsFor doc.uri, queries }
   options.checkCancelled
   EIO.ofExcept <| snapshot.validate.mapError ClientError.protocol

@@ -15,6 +15,7 @@ private def snapshotHtmlChecks : IO Unit := do
   let extent : Lsp.Range := ⟨⟨1, 0⟩, ⟨1, 3⟩⟩
   let snapshot : SourceSnapshot := {
     uri := "file:///workspace/sample.cpp", range := ⟨⟨8, 2⟩, ⟨9, 3⟩⟩, text := "😀\nfoo", languageId := "cpp"
+    incompleteReason? := some "missing <header> in /home/alice/proj/sample.cpp"
     tokens := .ok #[{ range := extent, tokenType := "function", modifiers := #[] }]
     diagnostics := #[{ range := extent, message := "sample warning in /home/alice/proj/sample.cpp:10", severity? := some .error }]
     queries := #[{ range := extent, hover := .ok (some ⟨"plaintext", "type <info> at /home/alice/proj/sample.cpp:10"⟩), definitions := .ok #[] }] }
@@ -26,6 +27,9 @@ private def snapshotHtmlChecks : IO Unit := do
       "data-verso-hover=\"0\"", "sample warning in sample.cpp:10 (line 10)"] do
     check ((rendered.splitOn expected).length > 1) s!"snapshot panel lost {expected}: {rendered}"
   check (!rendered.contains "/home/alice/") s!"snapshotHtml leaked host path: {rendered}"
+  check (rendered.contains "Analysis incomplete. missing &lt;header&gt; in sample.cpp" &&
+      (sanitizeSourceSnapshot snapshot).incompleteReason? == some "missing <header> in sample.cpp")
+    s!"source status lost or unsanitized: {rendered}"
   let hoverRendered := (state.dedup.get? 0).map Html.render |>.getD ""
   check (hoverRendered.contains "type &lt;info&gt; at sample.cpp:10" && !hoverRendered.contains "/home/alice/")
     s!"snapshot hover did not escape and sanitize host path: {hoverRendered}"

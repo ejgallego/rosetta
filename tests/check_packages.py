@@ -279,6 +279,8 @@ def main():
              "#check Rosetta.SourceTarget\n#check Rosetta.SourceTarget.fileLines\n#check Rosetta.SourceTarget.validate\n"
              "#check Rosetta.SourceExcerptRequest\n#check Rosetta.SourceExcerptSnapshot\n"
              "#check Rosetta.SourceExcerptSnapshot.matchesRequest\n"
+             "#check Rosetta.DiagnosticEvidence.incompleteReason?\n"
+             "#check Rosetta.SourceSnapshot.incompleteReason?\n"
              "#check Rosetta.RequestSnapshot.matchesRequest\n#check Rosetta.SourceSnapshot.parseJson\n"
              "#check Rosetta.snapshotRange\n#check Rosetta.snapshotDocument\n"
              "#check Rosetta.snapshotLocation\n#check Rosetta.snapshotSymbol\n"

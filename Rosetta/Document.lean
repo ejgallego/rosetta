@@ -80,6 +80,9 @@ structure SourceSnapshot where
   range : Lsp.Range
   text : String
   languageId : String
+  /-- A known document-wide limit on analysis, independent of slice diagnostics.
+  Older snapshots and collectors without a status omit it. -/
+  incompleteReason? : Option String := none
   tokens : Outcome (Array SemanticSpan)
   diagnostics : Array Lsp.Diagnostic
   queries : Array QuerySnapshot

@@ -42,6 +42,10 @@ Regenerate saved analysis bundles (revisions 1 and 2 are rejected):
 - Diagnostic projection and validation preserve Lean's optional
   `Lsp.Diagnostic.fullRange?` in request/slice coordinates (clearing it when it
   spans generated text or multiple requests).
+- `SourceSnapshot.incompleteReason?` carries a profile's report of incomplete
+  document analysis even when the selected lines have no diagnostics. This
+  optional rev-3 field is absent from older snapshots. Treat absence as
+  unknown. Live previews, HTML and TeX show the reason alongside the source.
 
 ## Uniform process teardown
 

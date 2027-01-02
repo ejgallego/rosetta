@@ -496,7 +496,7 @@ private def recoverDocumentCleanup (slot : SessionSlot) (state : LiveSessionStat
 private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId : Nat)
     (profile : ContextProfile) (state : LiveSessionState)
     (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
-    (recoverCleanup : Bool) (err : ClientError)
+    (err : ClientError)
     (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
     EIO PostAdmissionError (α × LiveSessionState) := do
   liftClient <| closeSlotState slot state (some err)
@@ -511,15 +511,13 @@ private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId 
   match ← (runOnce restarted).toBaseIO with
   | .ok res => return res
   | .error retryErr =>
-    if recoverCleanup then
-      recoverDocumentCleanup slot restarted retryErr
+    recoverDocumentCleanup slot restarted retryErr
     if !(← restarted.session.client.isAlive) then
       liftClient <| closeSlotState slot restarted (some retryErr)
     throw <| PostAdmissionError.ofClientError retryErr
 
 /-- Run an operation on `state` with shared recovery policy:
-1. When `recoverCleanup` is enabled (scoped `Client.withDocument` callers such
-   as excerpt capture), `.documentCleanup` retries `retryDocumentClose` or
+1. A scoped `.documentCleanup` failure retries `retryDocumentClose` or
    retires the wedged session while preserving the cleanup error.
 2. `.staleDocument` on an alive client resets the `DocumentSession` locally and
    retries once without cold-restarting the LSP server.
@@ -528,14 +526,12 @@ private def recoverSessionTransportFailure (slot : SessionSlot) (registrationId 
 def runOnSessionWithRecovery (slot : SessionSlot) (registrationId : Nat)
     (profile : ContextProfile) (state : LiveSessionState)
     (coreCancels : Array IO.CancelToken) (cancel? : Option Std.CancellationToken)
-    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState))
-    (recoverCleanup : Bool := false) :
+    (runOnce : LiveSessionState → EIO ClientError (α × LiveSessionState)) :
     EIO PostAdmissionError (α × LiveSessionState) := do
   match ← (runOnce state).toBaseIO with
   | .ok res => return res
   | .error err =>
-    if recoverCleanup then
-      recoverDocumentCleanup slot state err
+    recoverDocumentCleanup slot state err
     let alive ← state.session.client.isAlive
     if alive && (err matches .staleDocument ..) then
       let clearedState : LiveSessionState := { state with chain? := none }
@@ -546,21 +542,20 @@ def runOnSessionWithRecovery (slot : SessionSlot) (registrationId : Nat)
       | .error relErr =>
         if !(← clearedState.session.client.isAlive) || isTransportRestartError relErr then
           return ← recoverSessionTransportFailure slot registrationId profile clearedState
-            coreCancels cancel? recoverCleanup relErr runOnce
+            coreCancels cancel? relErr runOnce
         throw <| PostAdmissionError.ofClientError relErr
       checkCancelledPost coreCancels
       match ← (runOnce clearedState).toBaseIO with
       | .ok res => return res
       | .error retryErr =>
-        if recoverCleanup then
-          recoverDocumentCleanup slot clearedState retryErr
+        recoverDocumentCleanup slot clearedState retryErr
         if !(← clearedState.session.client.isAlive) || isTransportRestartError retryErr then
           return ← recoverSessionTransportFailure slot registrationId profile clearedState
-            coreCancels cancel? recoverCleanup retryErr runOnce
+            coreCancels cancel? retryErr runOnce
         throw <| PostAdmissionError.ofClientError retryErr
     else if !alive || isTransportRestartError err then
       recoverSessionTransportFailure slot registrationId profile state
-        coreCancels cancel? recoverCleanup err runOnce
+        coreCancels cancel? err runOnce
     else
       throw <| PostAdmissionError.ofClientError err
 
@@ -711,7 +706,6 @@ def analyzeLiveExcerpt (context : String) (registered : RegisteredLiveContext)
           runOnSessionWithRecovery slot registered.registrationId profile state
             coreCancels cancel?
             (fun st => do return (← st.session.captureExcerpt profile excerpt runOptions, st))
-            (recoverCleanup := true)
         checkCancelledPost coreCancels
         return captured
       match res with
@@ -759,8 +753,9 @@ def registerLiveContext {m : Type → Type} [Monad m] [MonadEnv m] [MonadLiftT B
 in `env` during editor elaboration (non-persistent; never written to `.olean`
 files). Verifies `SourceExcerptSnapshot.matchesRequest request` so a read-only
 editor or Infoview consumer can never display a snapshot captured for a
-different context or target. Degrades safely (`none`) when live mode is off, no
-snapshot is available yet, or a conflicting request used the same key. -/
+different context or target. This reads the last capture even if live mode has
+since been disabled. A deferred projection becomes visible only after the outer
+commit. Returns `none` when no matching snapshot is available. -/
 def liveSourceExcerpt? (env : Environment) (request : SourceExcerptRequest) :
     Option SourceExcerptSnapshot := do
   let entry ← (SessionPrivate.liveSourceExcerptsExt.getState env)[request.key]?

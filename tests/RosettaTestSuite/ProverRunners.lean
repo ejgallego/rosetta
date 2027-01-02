@@ -230,6 +230,7 @@ private def isabelleSessionRunnerChecks : EIO ClientError Unit :=
       "single-session Isabelle runner did not deduplicate and merge both contexts in order"
     let thySnap ← EIO.ofExcept <| (bundle.findExcerpt thyExcerpt).mapError ClientError.invalidInput
     check (thySnap.snapshot.text == "lemma add_0: True by simp" &&
+        thySnap.snapshot.incompleteReason?.isSome &&
         (thySnap.snapshot.tokens matches .unsupported))
       s!"Isabelle source theory excerpt without trailer did not report unsupported tokens: {(toJson thySnap).compress}"
     let crlfSnap ← EIO.ofExcept <| (bundle.findExcerpt crlfExcerpt).mapError ClientError.invalidInput
